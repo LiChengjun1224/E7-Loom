@@ -51,7 +51,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build portable Windows package (without extracted art packs)
+      - name: Build portable Windows package
         shell: pwsh
         run: |
           python scripts/build_rust_release.py

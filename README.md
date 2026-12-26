@@ -13,7 +13,7 @@
 - **安装版（推荐）**：`E7-Loom-*-windows-x64-setup.exe` —— 一键安装，带开始菜单 / 桌面快捷方式与卸载项（免管理员权限）。
 - **便携版**：`E7-Loom-*-windows-x64.zip` —— 解压后双击 `e7-shop-bot.exe` 直接运行。
 
-> 发行包由 GitHub Actions 基于本开源仓库直接构建，**不包含**游戏客户端提取的离线图标包（`gear-art.zip`、`skill-art.zip`、`effect-art.zip`）。全部核心功能均可正常使用；如需显示英雄/装备/技能图标，可按文末「从源码构建」使用 `scripts/collect_gear_art.ps1` 在本地生成。
+> 发行包由 GitHub Actions 基于本仓库直接构建，已内置完整英雄头像、装备、神器、专属、技能与状态图标，**下载即享完整体验**。
 
 ---
 
@@ -100,7 +100,7 @@ cargo test --locked --workspace --exclude e7-ocr
 python scripts/build_rust_release.py      # 打便携包 ZIP
 ```
 
-> 如需在本地嵌入英雄/装备/技能/状态图标，请先使用 `scripts/collect_gear_art.ps1` 从本机合法资源生成 `assets/ui/{gear,skill,effect}-art.zip` 后再构建；`crates/e7-app/build.rs` 会自动检测并嵌入。
+> 仓库已包含 `assets/ui/{gear,skill,effect}-art.zip` 离线图标包，`crates/e7-app/build.rs` 会在编译时自动嵌入。如需更新图标，可使用 `scripts/collect_gear_art.ps1` 重新生成。
 
 ## 进阶文档
 
@@ -113,7 +113,7 @@ python scripts/build_rust_release.py      # 打便携包 ZIP
 
 **尤其感谢以下两个项目与数据来源，构成了本项目智能配装与资料库的基石：**
 
-- **[百里助手 / 百里图鉴（e7bot.top）](https://e7bot.top/)**：英雄基础面板、技能说明与倍率、抓包解析与云端快照同步能力（离线图标包仅作引用，不随本仓库分发）。
+- **[百里助手 / 百里图鉴（e7bot.top）](https://e7bot.top/)**：英雄基础面板、技能说明与倍率、抓包解析、云端快照同步与部分图标资源参考。
 - **[Fribbels Epic 7 Optimizer](https://github.com/fribbels/Fribbels-Epic-7-Optimizer)**：装备导出格式、属性计算器（`StatCalculator.java`）、重铸增量规则、[Hero Library](https://fribbels.github.io/e7/hero-library.html) 数据缓存与高分穿戴参考。
 
 同时诚挚感谢所有其他参考项目与数据源：
@@ -123,4 +123,4 @@ python scripts/build_rust_release.py      # 打便携包 ZIP
 
 ## 许可与免责声明
 
-本项目源码遵循 **AGPL-3.0** 开源，完整条款见 [LICENSE](LICENSE) 与 [assets/E7M-LICENSE.txt](assets/E7M-LICENSE.txt)（Lucide 许可见 [assets/ui/LUCIDE-LICENSE.txt](assets/ui/LUCIDE-LICENSE.txt)）。游戏图标、立绘、角色名称及截图著作权归 Smilegate / Super Creative 等原权利人所有。自动化工具仅供学习交流，使用风险请自行评估。
+本项目源码遵循 **AGPL-3.0** 开源，完整条款见 [LICENSE](LICENSE) 与 [assets/E7M-LICENSE.txt](assets/E7M-LICENSE.txt)（Lucide 许可见 [assets/ui/LUCIDE-LICENSE.txt](assets/ui/LUCIDE-LICENSE.txt)）。游戏图标、立绘、角色名称及截图著作权归 Smilegate / Super Creative 等原权利人所有，仅作学习交流与玩家工具使用，如权利方要求随时配合移除。自动化工具使用风险请自行评估。

@@ -20,8 +20,3 @@ __pycache__/
 # 运行期失败截图与元数据
 failures/
 crates/e7-vision/failures/
-
-# 客户端提取的离线资源包（不开源分发，本地构建可选；可用 scripts/collect_gear_art.ps1 生成）
-assets/ui/gear-art.zip
-assets/ui/skill-art.zip
-assets/ui/effect-art.zip

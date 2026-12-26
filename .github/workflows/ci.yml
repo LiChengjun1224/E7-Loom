@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Check default workspace members (without extracted art packs)
+      - name: Check default workspace members
         run: cargo check --locked
       - name: Test e7-core
         run: cargo test --locked -p e7-core
