@@ -369,7 +369,7 @@ impl Facets<'_> {
             };
             let tint = if active { epic::GOLD } else { epic::MUTED };
             // 下拉按钮面：专属图标+文字（星级只显示星星图标）。
-            let mut face = row![].spacing(6).height(FACET_HEIGHT).align_y(Center);
+            let mut face = row![].spacing(6).height(Length::Fill).align_y(Center);
             if matches!((self.tab, slot), (0 | 3, 3) | (2, 1)) && count == 1 {
                 let grade = STARS
                     .iter()
@@ -431,6 +431,7 @@ impl Facets<'_> {
             button(
                 row![glyph('\u{e148}', 14.), text(clear_label).size(13)]
                     .spacing(6)
+                    .height(Length::Fill)
                     .align_y(Center),
             )
             .height(FACET_HEIGHT)

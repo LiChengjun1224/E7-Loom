@@ -449,18 +449,14 @@ impl Fitting {
             .collect::<Vec<_>>()
             .join("、");
         let summary_content = column![
-            row![
-                text("当前英雄参考")
-                    .size(12)
-                    .font(title_font())
-                    .color(epic::GOLD),
-                Space::new().width(Length::Fill),
-                text(format!("计分属性：{active}"))
-                    .size(11)
-                    .color(epic::MUTED),
-            ]
-            .align_y(Center),
+            text("当前英雄参考")
+                .size(12)
+                .font(title_font())
+                .color(epic::GOLD),
             text(recommendation_hint(hero)).size(12).color(epic::TEXT),
+            text(format!("计分属性：{active}"))
+                .size(11)
+                .color(epic::MUTED),
         ]
         .spacing(6);
         let summary_card = container(summary_content)

@@ -313,12 +313,21 @@ def signals(db, code, online, skills):
         else:
             crit_no += 1
         if not peaks:
+            slot_idx = sk['slot'] - 1
+            slot_rows = (
+                [line for group in skills[slot_idx]['multipliers'] for line in group['rows']]
+                if 0 <= slot_idx < len(skills)
+                else []
+            )
+            # Fribbels 的 selfHpScaling 可能混入「目标最大生命值」倍率（如萝里娜、索尔、维尔萝娜），
+            # 仅在技能倍率明确标注「自身」对应属性成长时才回退采信。
+            self_label = {'def': '自身 防御力', 'max_hp': '自身 最大生命值', 'speed': '自身 速度'}
             for key, field in (
                 ('def', 'selfDefScaling'),
                 ('max_hp', 'selfHpScaling'),
                 ('speed', 'selfSpdScaling'),
             ):
-                if reference.get(field, 0) > 0:
+                if reference.get(field, 0) > 0 and any(self_label[key] in row for row in slot_rows):
                     peaks[key] = reference[field]
         scale_sum.update(peaks)
         scale_cnt.update(peaks.keys())
