@@ -1,0 +1,47 @@
+{
+  "canvas_width": 20,
+  "canvas_height": 28,
+  "separator_height_ratio": 0.5,
+  "digits": {
+    "0": {
+      "file": "0.png",
+      "samples": 37
+    },
+    "1": {
+      "file": "1.png",
+      "samples": 4
+    },
+    "2": {
+      "file": "2.png",
+      "samples": 9
+    },
+    "3": {
+      "file": "3.png",
+      "samples": 5
+    },
+    "4": {
+      "file": "4.png",
+      "samples": 10
+    },
+    "5": {
+      "file": "5.png",
+      "samples": 7
+    },
+    "6": {
+      "file": "6.png",
+      "samples": 2
+    },
+    "7": {
+      "file": "7.png",
+      "samples": 1
+    },
+    "8": {
+      "file": "8.png",
+      "samples": 7
+    },
+    "9": {
+      "file": "9.png",
+      "samples": 3
+    }
+  }
+}

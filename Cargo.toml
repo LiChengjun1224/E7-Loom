@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/e7-core",
+    "crates/e7-vision",
+    # e7-ocr 只是**开发工具**：主程序不依赖它（价格改由内嵌数字模板读取）。
+    # 保留它是为了让 scripts/extract_digit_templates.py 在游戏 UI 改版后
+    # 还能重新生成数字模板（OCR 在那条流水线里充当一次性标注器）。
+    "crates/e7-ocr",
+    "crates/e7-app",
+]
+
+# 日常 `cargo build` / `cargo test`（不带 --workspace）只编主程序链路；
+# e7-ocr 仍可用 `-p e7-ocr` 或 `--workspace` 显式构建。
+default-members = [
+    "crates/e7-core",
+    "crates/e7-vision",
+    "crates/e7-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[profile.release]
+# 识别与 tiny-skia 需要向量化。全局改为 "s" 曾使软渲染切页从 62 ms 退化到 211 ms。
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# 只对 GPU 后端和着色器编译器优化体积，不裁减渲染功能。
+[profile.release.package.naga]
+opt-level = "s"
+
+[profile.release.package.wgpu-core]
+opt-level = "s"
+
+[profile.release.package.wgpu-hal]
+opt-level = "s"

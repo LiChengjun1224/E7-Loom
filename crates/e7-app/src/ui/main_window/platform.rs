@@ -1,0 +1,226 @@
+use super::*;
+
+/// 当设置了环境变量 `E7_STARTUP_DIAG` 时，把启动自检结果写到该路径。
+///
+/// GUI 是 windows 子系统程序、没有控制台，遇到「界面能打开但某个能力不可用」
+/// 这类问题时没有日志可查会非常难定位（本项目排查 OCR 不可用就吃过这个亏）。
+/// 把关键探测结果落到文件里，排查时直接读文件即可。
+pub(super) fn write_startup_diagnostics(installed_font: Option<String>) {
+    let Ok(path) = std::env::var("E7_STARTUP_DIAG") else {
+        return;
+    };
+
+    let price_reader = match e7_vision::DialogVerify::embedded() {
+        Ok(verify) => {
+            let (width, height) = verify.digit_canvas();
+            format!("ok（数字模板 {width}x{height}）")
+        }
+        Err(error) => format!("error: {error}"),
+    };
+
+    let report = format!(
+        "exe          : {}\ncwd          : {}\n价格识别      : {}\n字体加载      : {}\n",
+        std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "<未知>".into()),
+        std::env::current_dir()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "<未知>".into()),
+        price_reader,
+        installed_font.unwrap_or_else(|| "<未找到系统中文字体>".into()),
+    );
+
+    match std::fs::write(&path, report) {
+        Ok(()) => log::info!("[UI] 启动自检已写入 {path}"),
+        Err(error) => log::warn!("[UI] 写入启动自检失败 {path}: {error}"),
+    }
+}
+
+/// 显式加载系统中文字体，并把它设为默认 sans-serif 族。
+///
+/// **为什么必须做**：iced 的字体系统把默认族名硬编码为 `Fira Sans`
+/// （见 `iced_graphics::text::font_system()` 里的 `set_sans_serif_family("Fira Sans")`），
+/// 而 Windows 默认并不安装 Fira Sans。族名解析不到时，字形回退会落到 iced 内置的
+/// `Iced-Icons.ttf` 上——它有拉丁字形、**没有中日韩字形**，于是界面里所有中文
+/// 都渲染成豆腐块（□□□），而数字与标点正常。
+///
+/// 这与渲染后端无关（wgpu / tiny-skia 实测同样如此），必须在启动时主动补字体。
+/// 字体从系统目录读取而非编进二进制：中文字体动辄十几 MB，编进去会让 exe 体积翻倍。
+///
+/// 返回实际使用的字体族名，便于诊断页展示。
+/// 把主窗口显示出来。
+///
+/// iced 0.14 没有「显示窗口」的公开 API（0.13 的 `window::change_visibility` 已被移除），
+/// 所以主窗口用 `visible: false` 创建，收到 `Message::RevealMain` 再自己调 `ShowWindow`。
+///
+/// 为什么要绕这一圈：iced 建完窗口就立刻显示（`iced_winit` 的 open 分支末尾
+/// `set_visible(true)`），而 wgpu 首帧要等交换链初始化。空档里 Windows 先画一个只有
+/// 标题栏的半透明空壳，一两百毫秒后才刷出内容——就是「启动时整个窗口闪一下」。
+/// 抓帧实测：600 ms 时是空壳，660 ms 才有内容，约 60~100 ms。
+#[cfg(windows)]
+pub(super) fn show_main_window() {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GCLP_HBRBACKGROUND, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        SW_SHOW, SetClassLongPtrW, ShowWindow,
+    };
+
+    struct Search {
+        found: HWND,
+        fallback: HWND,
+    }
+
+    unsafe extern "system" fn find_main(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let search = unsafe { &mut *(lparam as *mut Search) };
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+        if owner != std::process::id() {
+            return 1;
+        }
+        if unsafe { IsWindowVisible(hwnd) } != 0 {
+            return 1;
+        }
+
+        let mut buffer = [0u16; 128];
+        let len = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+        if len <= 0 {
+            return 1;
+        }
+        if String::from_utf16_lossy(&buffer[..len as usize]) == MAIN_TITLE {
+            search.found = hwnd;
+            return 0;
+        }
+        // 标题可能因为编译期文案变化而匹配不上；退而求其次记下第一个候选，
+        // 保证窗口不会永远藏着（宁可显示得早一点，也不能让程序看不见）。
+        if search.fallback.is_null() {
+            search.fallback = hwnd;
+        }
+
+        1
+    }
+
+    let mut search = Search {
+        found: std::ptr::null_mut(),
+        fallback: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(find_main), (&mut search as *mut Search) as LPARAM);
+        let hwnd = if !search.found.is_null() {
+            search.found
+        } else {
+            search.fallback
+        };
+        if !hwnd.is_null() {
+            // 窗口「显示出来」到「第一帧画出来」之间，Windows 用**类背景刷**填客户区，
+            // 默认是白色——启动时那一下白闪就是这么来的。把类背景刷换成界面底色，
+            // 空档就只是一块和界面同色的区域，看起来像窗口在展开而不是闪。
+            // 颜色是 `epic_style::BG`（0x0B0F14）的 COLORREF（0x00BBGGRR）。
+            let brush = CreateSolidBrush(0x0014_0F0B);
+            if !brush.is_null() {
+                SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush as isize);
+            }
+
+            ShowWindow(hwnd, SW_SHOW);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn show_main_window() {}
+
+pub(super) fn install_cjk_font() -> Option<String> {
+    // 幂等：启动自检与正常运行都会调用，避免重复把字体塞进字体库。
+    static INSTALLED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    INSTALLED.get_or_init(load_cjk_font).clone()
+}
+
+pub(super) fn load_cjk_font() -> Option<String> {
+    // 按优先级排列：微软雅黑是 Windows Vista 起的默认中文字体，覆盖最广。
+    const CANDIDATES: &[(&str, &str)] = &[
+        (r"C:\Windows\Fonts\msyh.ttc", "Microsoft YaHei"),
+        (r"C:\Windows\Fonts\msyh.ttf", "Microsoft YaHei"),
+        (r"C:\Windows\Fonts\msyhbd.ttc", "Microsoft YaHei"),
+        (r"C:\Windows\Fonts\deng.ttf", "DengXian"),
+        (r"C:\Windows\Fonts\simhei.ttf", "SimHei"),
+        (r"C:\Windows\Fonts\simsun.ttc", "SimSun"),
+    ];
+
+    for (path, family) in CANDIDATES {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let mut font_system = iced::advanced::graphics::text::font_system()
+            .write()
+            .expect("font system lock");
+        font_system.load_font(std::borrow::Cow::Owned(bytes));
+        // 粗体是独立文件：不加载的话 `Weight::Bold` 会回退成常规体，标题没有层次。
+        if *family == "Microsoft YaHei"
+            && let Ok(bold) = std::fs::read(r"C:\Windows\Fonts\msyhbd.ttc")
+        {
+            font_system.load_font(std::borrow::Cow::Owned(bold));
+        }
+        // 把默认 sans-serif 指向刚加载的字体，否则族名仍解析到缺失的 "Fira Sans"。
+        font_system.raw().db_mut().set_sans_serif_family(*family);
+        log::info!("[UI] 已加载中文字体: {path} ({family})");
+        return Some((*family).to_string());
+    }
+
+    log::warn!("[UI] 未能找到任何系统中文字体，界面中文会显示为方块");
+    None
+}
+
+/// 启动应用；`open_overlay` 为真时启动即打开悬浮统计窗。
+pub fn run(config: BotConfig, open_overlay: bool, restart: Option<&str>) -> Result<(), String> {
+    let settings = restart.map(restart::Settings::parse).transpose()?;
+    let open_overlay = open_overlay || settings.as_ref().is_some_and(|s| s.overlay);
+    // 字体必须在任何渲染之前装好，且**与诊断开关无关**——
+    // 之前把它塞进诊断函数里，导致未设环境变量时中文全变豆腐块。
+    let installed_font = install_cjk_font();
+    write_startup_diagnostics(installed_font);
+    overlay_dock::init_trace();
+
+    // 0.14 的入口是 `daemon(boot, update, view)`：**boot 必须实现 `Fn`**（不是
+    // `FnOnce`），所以状态不能在闭包外先建好再 move 进去——在闭包内构造即可，
+    // `config` 只被不可变借用（clone 一次，启动期一次性开销）。
+    iced::daemon(
+        move || {
+            let mut app = ShopBotApp::new(config.clone());
+            if let Some(settings) = &settings {
+                settings.restore(&mut app);
+            }
+            let overlay_task = if open_overlay {
+                app.open_overlay()
+            } else {
+                Task::none()
+            };
+            let (id, open_task) = window::open(window::Settings {
+                // 先藏着，等 `Message::RevealMain`（首帧画完）再显示，
+                // 避免「半透明空壳 → 突然刷出内容」的启动闪烁。
+                visible: false,
+                size: Size::new(MAIN_WINDOW_SIZE.0, MAIN_WINDOW_SIZE.1),
+                position: Position::Centered,
+                min_size: Some(Size::new(1000.0, 680.0)),
+                resizable: true,
+                decorations: true,
+                icon: app_icon(),
+                exit_on_close_request: false,
+                ..window::Settings::default()
+            });
+            app.fitting.recover_hotspot();
+            app.main_window = Some(id);
+            (
+                app,
+                Task::batch([open_task.map(Message::MainWindowOpened), overlay_task]),
+            )
+        },
+        ShopBotApp::update,
+        ShopBotApp::view,
+    )
+    .title(ShopBotApp::title)
+    .font(include_bytes!("../../../../../assets/ui/lucide.ttf").as_slice())
+    .subscription(ShopBotApp::subscription)
+    .theme(ShopBotApp::theme)
+    .run()
+    .map_err(|e| e.to_string())
+}

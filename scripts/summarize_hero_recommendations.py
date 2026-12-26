@@ -1,0 +1,753 @@
+"""总结每位英雄的定位与装备推荐，输出推荐表与说明文档。
+
+数据来源（与主程序嵌入库同源）：
+- STOVE 角色职业、属性、全球服穿戴统计和 Epic7DB 社区均值见 `assets/hero-sources.json`。
+- 技能数据库：`assets/heroes.json.gz`（百里线上库 e7bot.top
+  `/api/client/account-heroes` 的快照，manifest 日期 2026-12-10）。
+  每位英雄的技能变体含 bonusAtt/damageIncrease 成长系数、canCrit、
+  defPen、isAoe、status/tags，基础面板含速度/命中/抗性。
+- Fribbels herodata 快照按英雄代码和技能槽核对目标数、穿透与成长。
+- 百里图鉴 `assets/hero-skills.json.gz` 提供技能效果类型和技能说明。
+
+官方分类与配装建议分开。用技能、成长和职业作初判，再核对穿戴和社区面板。
+
+输出：
+- assets/hero-recommendations.json.gz：主程序嵌入，智能推荐时使用
+  （配装方向、是否需要双暴或只堆暴伤、推荐套装与证据来源）。
+- docs/hero-recommendations.md：可读总结（每位英雄一行）。
+
+用法：python scripts/summarize_hero_recommendations.py
+英雄库更新后先运行 scripts/refresh_hero_skills.py 再刷新推荐表；主程序对表中没有的新英雄
+回退到职业/成长/能否暴击的默认规则。
+"""
+
+import collections
+import gzip
+import json
+import re
+import sys
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SAMPLES = ROOT / 'assets/hero-build-samples.json'
+
+
+def refresh_samples(db, names):
+    def collect(code):
+        url = 'https://krivpfvxi0.execute-api.us-west-2.amazonaws.com/dev/getBuilds'
+        with urllib.request.urlopen(url, names[code].encode(), timeout=25) as response:
+            records = json.load(response)['data']
+        frequency = collections.Counter()
+        count = 0
+        for record in records:
+            if record.get('unitCode') != code or record.get('invalid'):
+                continue
+            pieces = {key: int(value) for key, value in (record.get('sets') or {}).items()}
+            if sum(pieces.values()) != 6 or min(pieces.values()) < 1:
+                continue
+            count += 1
+            for key, number in pieces.items():
+                item = db['itemSets'].get(key)
+                if item and number >= item['set_number']:
+                    frequency[key] += 1
+        return code, {'count': count, 'sets': dict(frequency.most_common(5))}
+
+    codes = 'c1007 c1091 c1106 c1114 c1117 c1118 c1125 c1126 c1129 c1132 c2016 c2079 c2109'.split()
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        samples = {key: sample for key, sample in pool.map(collect, codes) if sample['count'] >= 30}
+    if not samples:
+        raise ValueError('样本不足')
+    snapshot = {'date': date.today().isoformat(), 'heroes': samples}
+    SAMPLES.write_text(json.dumps(snapshot, indent=2) + '\n', encoding='utf-8')
+
+
+STYLE_CN = {
+    'tank': '承伤',
+    'support': '高速辅助',
+    'control': '先手控制',
+    'attack': '纯攻击',
+    'defense': '防御输出',
+    'bruiser': '生命斗士',
+    'fast': '高速输出',
+    'damage': '暴击输出',
+    'opener': '极限抢速',
+    'resist': '高抗辅助',
+    'disruptor': '肉控干扰',
+    'counter': '反击斗士',
+    'drain': '吸血续航',
+    'bulky_attack': '攻血坦打',
+}
+
+# 推荐套装按定位方向给出（键名与 gear/mod.rs 的 SETS 一致）。
+SETS_BY_STYLE = {
+    'opener': ['SpeedSet', 'HitSet', 'ImmunitySet'],
+    'resist': ['SpeedSet', 'ResistSet', 'HealthSet', 'DefenseSet'],
+    'disruptor': ['SpeedSet', 'HitSet', 'HealthSet', 'ImmunitySet'],
+    'counter': ['CounterSet', 'ImmunitySet', 'HealthSet', 'CriticalSet'],
+    'drain': ['LifestealSet', 'ResistSet', 'DefenseSet', 'CriticalSet'],
+    'bulky_attack': ['AttackSet', 'SpeedSet', 'HealthSet', 'ImmunitySet', 'ResistSet'],
+    'tank': ['SpeedSet', 'HealthSet', 'ImmunitySet', 'DefenseSet', 'ResistSet'],
+    'support': ['SpeedSet', 'ImmunitySet', 'HealthSet', 'ResistSet', 'UnitySet'],
+    'control': ['SpeedSet', 'HitSet', 'ImmunitySet', 'ResistSet'],
+    'attack': ['AttackSet', 'SpeedSet', 'PenetrationSet', 'HealthSet'],
+    'defense': ['LifestealSet', 'CriticalSet', 'DefenseSet', 'ImmunitySet', 'PenetrationSet'],
+    'bruiser': ['LifestealSet', 'CriticalSet', 'HealthSet', 'ImmunitySet', 'DestructionSet'],
+    'fast': ['SpeedSet', 'CriticalSet', 'TorrentSet', 'PenetrationSet', 'LifestealSet'],
+    'damage': [
+        'DestructionSet',
+        'TorrentSet',
+        'CriticalSet',
+        'PenetrationSet',
+        'SpeedSet',
+        'RageSet',
+    ],
+}
+SET_CN = {
+    'HealthSet': '生命',
+    'DefenseSet': '防御',
+    'AttackSet': '攻击',
+    'SpeedSet': '速度',
+    'CriticalSet': '暴击',
+    'HitSet': '命中',
+    'DestructionSet': '破灭',
+    'LifestealSet': '吸血',
+    'CounterSet': '反击',
+    'ResistSet': '抵抗',
+    'UnitySet': '夹攻',
+    'RageSet': '愤怒',
+    'ImmunitySet': '免疫',
+    'PenetrationSet': '穿透',
+    'RevengeSet': '复仇',
+    'InjurySet': '伤口',
+    'ProtectionSet': '守护',
+    'TorrentSet': '激流',
+    'ReversalSet': '逆袭',
+    'RiposteSet': '回击',
+    'WarfareSet': '开战',
+    'PursuitSet': '追击',
+    'WeakeningSet': '弱化',
+    'FervorSet': '全力',
+}
+ROLE_CN = {
+    'knight': '骑士',
+    'warrior': '战士',
+    'assassin': '盗贼',
+    'ranger': '射手',
+    'mage': '魔导士',
+    'manauser': '精灵师',
+}
+ELEMENT_CN = {
+    'fire': '火焰',
+    'ice': '寒气',
+    'wind': '自然',
+    'light': '光明',
+    'dark': '黑暗',
+    'aether': '以太',
+}
+
+
+def uses_effectiveness(skills):
+    for skill in skills:
+        names = [
+            effect['name'].split('（')[0]
+            for effect in skill['effects']
+            if effect['kind'] == 'debuff'
+        ]
+        for part in skill['description'].splitlines():
+            if '根据效果命中' in part or ('转移' in part and '弱化效果' in part and '敌' in part):
+                return True
+            if '。无视效果抗性。' in part or '不会被附加' in part:
+                continue
+            if re.search(
+                r'(?:解除(?:目标|敌人|全体敌人|随机敌人|敌人的|全体敌人的|对方)?[^。]*(?:个强化|所有强化|强化效果)'
+                r'|使(?:目标|敌人|全体敌人)[^。]*强化效果[^。]*减少)',
+                part,
+            ):
+                return True
+            for name in names:
+                if name + '对方' in part or re.search(
+                    r'(?:造成|使其|使目标|附加|赋予)[^。]*' + re.escape(name), part
+                ):
+                    return True
+    return False
+
+
+DISABLE_DEBUFFS = {'晕眩', '睡眠', '恐惧'}
+# 满强化转职树新增的 85% 概率弱化（见 crates/e7-app/src/gear/specialty.rs）。
+SC_EXACT_85_DEBUFF = {'c5001'}
+
+
+def _parse_chances_in_sentence(sent, debuff_names):
+    """解析单句中针对敌人的弱化/驱散/冷却干扰效果的最大强化触发概率。"""
+    out = []
+    if '无视效果抗性' in sent and not any(
+        k in sent for k in ('若', '处于', '低于', '高于', '状态')
+    ):
+        return out
+    if '不会被附加' in sent or '免疫' in sent:
+        return out
+    if re.search(r'(?:解除自身|使自身)', sent) and not re.search(r'攻击[^。]*敌人', sent):
+        return out
+
+    matches = list(re.finditer(r'(?:各有|并各有|且有|并有|有)?(\d+)(?:\((\d+)\))?%的几率', sent))
+    if not matches:
+        for name in debuff_names:
+            if name + '对方' in sent or re.search(
+                r'(?:造成|使其|使目标|附加|赋予)[^。]*' + re.escape(name), sent
+            ):
+                out.append((name, 100))
+        if re.search(
+            r'(?:解除(?:目标|敌人|全体敌人|随机敌人|敌人的|全体敌人的|对方)?[^。]*(?:个强化|所有强化|强化效果)'
+            r'|使(?:目标|敌人|全体敌人)[^。]*强化效果[^。]*减少)',
+            sent,
+        ):
+            out.append(('驱散', 100))
+        return out
+
+    for i, m in enumerate(matches):
+        pct = int(m.group(2) or m.group(1))
+        start = m.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(sent)
+        seg = sent[start:end]
+        for name in debuff_names:
+            if name in seg:
+                # 排除类似 c1168 S3 的自身晕眩。
+                if re.search(
+                    r'(?:解除自身|使自身)[^。]*' + re.escape(name), sent
+                ) and not re.search(r'攻击(?:全体)?敌人[^。]*' + re.escape(name), sent):
+                    continue
+                out.append((name, pct))
+        if (
+            re.search(r'解除[^，。]*(?:强化|个强化|所有强化)|强化效果[^，。]*减少', seg)
+            and '自身' not in seg[:6]
+            and '我军' not in seg[:8]
+        ):
+            out.append(('驱散', pct))
+        if '冷却时间增加' in seg or '资源减少' in seg:
+            out.append(('机制干扰', pct))
+    return out
+
+
+def weakening_set_reason(skills, code):
+    """弱化套（+15% 速度、+15% 弱化发生率）：
+    1. 满强化后仍未满 100% 的无法行动类弱化（晕眩/睡眠/恐惧），回收已满 100% 英雄；
+    2. 收益明显且满强化概率刚好 85%（+15% 恰好满概率）的弱化/驱散/干扰效果。
+    """
+    if code in SC_EXACT_85_DEBUFF:
+        return '转职弱化概率 85%，有效分足够时推荐弱化套'
+    has_non100_cc = False
+    has_exact_85 = False
+    for skill in skills:
+        dnames = [
+            effect['name'].split('（')[0]
+            for effect in skill['effects']
+            if effect['kind'] == 'debuff'
+        ]
+        for sent in re.split(r'[。\n]', skill['description']):
+            for name, pct in _parse_chances_in_sentence(sent, dnames):
+                if name in DISABLE_DEBUFFS and pct < 100:
+                    has_non100_cc = True
+                if pct == 85:
+                    has_exact_85 = True
+    if has_exact_85:
+        return '弱化/驱散概率 85%（+15% 满概率），有效分足够时推荐弱化套'
+    if has_non100_cc:
+        return '可附加未满概率无法行动类弱化，有效分足够时推荐弱化套'
+    return None
+
+
+def deals_extra_damage(db, code, skills):
+    for sk in (db['heroSkills'].get(code, {}) or {}).get('skills', []) or []:
+        for v in sk.get('variants', []) or []:
+            if (v.get('damage') or {}).get('extraDamage'):
+                return True
+    for skill in skills:
+        desc = skill['description']
+        if re.search(r'(?<!降低)额外伤害(?!降低)|造成.{0,20}额外伤害', desc):
+            if '额外伤害降低' not in desc or '造成' in desc:
+                return True
+    return False
+
+
+def s3_starts_on_cooldown(skills):
+    return len(skills) >= 3 and '首次战斗开始时，技能冷却时间增加到最多' in skills[2]['description']
+
+
+def signals(db, code, online, skills):
+    info = db['characters'][code]
+    base = (db['panelPlanningHeroes'].get(code) or {}).get('base') or {}
+    scale_sum = collections.Counter()
+    scale_cnt = collections.Counter()
+    crit_yes = crit_no = 0
+    single = False
+    slots = 0
+    for sk in (db['heroSkills'].get(code, {}) or {}).get('skills', []) or []:
+        reference = online.get(f'S{sk["slot"]}') or {}
+        peaks = collections.Counter()
+        hits = []
+        slots += 1
+        for v in sk.get('variants', []) or []:
+            dmg = v.get('damage')
+            if not isinstance(dmg, dict) or not (
+                dmg.get('attRate') or any((dmg.get('bonusAtt') or {}).values())
+            ):
+                continue
+            hits.append(dmg.get('canCrit', True))
+            single |= (
+                not dmg.get('isAoe')
+                and not skills[sk['slot'] - 1]['multi_target']
+                and (dmg.get('defPen') or 0) < 1
+                and (reference.get('penetration') or 0) < 1
+            )
+            for sec in ('bonusAtt', 'damageIncrease'):
+                for k, val in (dmg.get(sec) or {}).items():
+                    if isinstance(val, (int, float)) and val > 0 and k != 'flat':
+                        peaks[k] = max(peaks[k], val)
+        if not hits:
+            continue
+        if any(hits):
+            crit_yes += 1
+        else:
+            crit_no += 1
+        if not peaks:
+            for key, field in (
+                ('def', 'selfDefScaling'),
+                ('max_hp', 'selfHpScaling'),
+                ('speed', 'selfSpdScaling'),
+            ):
+                if reference.get(field, 0) > 0:
+                    peaks[key] = reference[field]
+        scale_sum.update(peaks)
+        scale_cnt.update(peaks.keys())
+    devotion = ((info.get('devotionSkillSelf') or {}).get('type')) or ''
+    return {
+        'name': info['name'],
+        'role': info.get('role') or '',
+        'acc': (base.get('acc') or 0) * 100,
+        'sum': scale_sum,
+        'cnt': scale_cnt,
+        'crit_yes': crit_yes,
+        'crit_no': crit_no,
+        'damage_share': (crit_yes + crit_no) / max(slots, 1),
+        'speed': base.get('speed', 0),
+        'single': single,
+        'code': code,
+        'devotion': devotion,
+    }
+
+
+def dominant(s):
+    """主成长属性：先看非速度系的系数和，再看出现次数（含速度）。"""
+    for key, cn in (('def', '防御'), ('max_hp', '生命'), ('att', '攻击')):
+        if s['sum'].get(key, 0) > 0 and s['sum'][key] >= max(s['sum'].values(), default=0):
+            return cn
+    if s['cnt'].get('speed', 0) > 0 and all(
+        s['cnt'].get(k, 0) <= s['cnt']['speed'] for k in ('max_hp', 'def')
+    ):
+        return '速度'
+    for key, cn in (('max_hp', '生命'), ('def', '防御')):
+        if s['cnt'].get(key, 0) > 0:
+            return cn
+    return '职业'
+
+
+def recommend(s):
+    role = s['role']
+    crit_capable = s['crit_yes'] > 0
+    dom = dominant(s)
+    if crit_capable and s['code'] in {'c1114', 'c1117', 'c2109'}:
+        return 'counter', True
+    if crit_capable and dom == '防御' and s['code'] == 'c1129':
+        return 'drain', True
+    if s['code'] in {'c1125', 'c1126'}:
+        return 'opener', False
+    if s['code'] == 'c1118' and crit_capable:
+        return 'fast', True
+    if role == 'manauser':
+        if s['devotion'] == 'res':
+            return 'resist', False
+        if s['devotion'] == 'acc':
+            return 'disruptor', False
+        if s['devotion'] == 'cri' and crit_capable:
+            return 'damage', True
+        return 'support', False
+    if role == 'knight':
+        if not crit_capable and s['devotion'] == 'att_rate':
+            return 'bulky_attack', False
+        if s['devotion'] == 'acc':
+            return 'disruptor', False
+        if (
+            crit_capable
+            and s['sum'].get('def', 0) >= 0.8
+            and s['cnt'].get('def', 0) >= s['cnt'].get('max_hp', 0)
+        ):
+            return 'defense', True
+        if crit_capable and s['devotion'] == 'cri':
+            return ('bruiser' if dom == '生命' else 'counter'), True
+        return 'tank', False
+    # 机制：不能暴击的英雄绝不给暴击方向。
+    if not crit_capable:
+        if role in ('mage', 'ranger'):
+            return 'control', False
+        if dom == '生命':
+            return 'tank', False
+        return 'attack', False
+    # 控制型法师/射手：专精命中（devotion=acc）或基础命中达标且多为功能技能。
+    if role in ('mage', 'ranger') and s['devotion'] == 'acc':
+        return ('opener' if s['speed'] >= 120 else 'control'), False
+    if dom == '防御':
+        return 'defense', True
+    if dom == '生命':
+        return 'bruiser', True
+    if dom == '速度':
+        return 'fast', True
+    if role == 'assassin':
+        return 'fast', True
+    if role in ('mage', 'ranger') and s['acc'] >= 18 and s['damage_share'] < 0.75:
+        return 'control', False
+    return 'damage', True
+
+
+# Checked the successful-hit clauses on the linked Epic7DB skill pages. These
+# apply to key attacks, sometimes conditionally, never to the displayed panel.
+CRIT_DAMAGE_ONLY = {
+    'c1009': 'damage',
+    'c1019': 'bruiser',
+    'c1183': 'bruiser',
+    'c1191': 'fast',
+    'c2009': 'damage',
+    'c2047': 'damage',
+    'c2071': 'damage',
+    'c2076': 'bruiser',
+    'c2127': 'damage',
+    'c2129': 'bruiser',
+    'c5089': 'fast',
+    'c5110': 'damage',
+}
+
+
+def cross_check(s, initial, shares, mean):
+    """Require corroborating signals before changing a skill-based recommendation."""
+    code = s['code']
+    if code in CRIT_DAMAGE_ONLY and s['crit_yes']:
+        return CRIT_DAMAGE_ONLY[code], True
+    # For heroes missing from the community index, require both an effectiveness
+    # imprint and an unambiguous speed + hit set majority before changing style.
+    if (
+        not mean
+        and s['speed'] >= 125
+        and s['devotion'] == 'acc'
+        and shares.get('set_speed', 0) >= 45
+        and shares.get('set_acc', 0) >= 30
+    ):
+        return 'opener', False
+    if not mean or not shares:
+        return initial
+    style, crit = initial
+    atk, hp, defense, speed, chance, damage, hit, resist = mean['stats']
+    offensive = shares.get('set_cri', 0) + shares.get('set_cri_dmg', 0)
+    durable = shares.get('set_max_hp', 0) + shares.get('set_def', 0)
+    utility = shares.get('set_acc', 0) + shares.get('set_speed', 0)
+    # Additional damage, injuries, cleanse and burns are not captured by the
+    # largest direct-damage multiplier. Confirm the corresponding gearing first.
+    if code == 'c1137' and defense >= 2200 and shares.get('set_def', 0) >= 15 and damage < 190:
+        return 'defense', False
+    if code == 'c1170' and hp >= 17500 and chance >= 85 and damage >= 250 and offensive >= 20:
+        return 'bruiser', True
+    if (
+        code in {'c1159', 'c2073'}
+        and hp >= 20000
+        and speed >= 200
+        and utility >= 30
+        and damage < 215
+    ):
+        return 'support', False
+    if code in {'c1179', 'c2085', 'c5016'} and atk >= 3200 and damage < 190 and utility >= 25:
+        return 'attack', False
+    if code == 'c1148' and resist >= 150 and shares.get('set_res', 0) >= 20:
+        return 'resist', False
+    # A crit set alone is not evidence for a crit build. Require both high means,
+    # an eligible damage skill and common offensive sets, or HP-scaling knights.
+    if not crit and s['crit_yes'] and chance >= 85 and damage >= 230:
+        if dominant(s) == '生命' and s['role'] == 'knight' and durable >= 15 and hp >= 16500:
+            return 'bruiser', True
+        if offensive >= 15 or (offensive >= 10 and shares.get('set_att', 0) >= 15 and atk >= 3000):
+            if shares.get('set_vampire', 0) >= 30:
+                return 'drain', True
+            if dominant(s) == '防御':
+                return 'defense', True
+            if dominant(s) == '生命':
+                return 'bruiser', True
+            return ('fast' if speed >= 225 else 'damage'), True
+    # Low crit chance alone is ambiguous for guaranteed crits. Check damage too.
+    if chance <= 55 and damage <= 195 and offensive < 15:
+        if utility >= 40 and speed >= 265 and (hit >= 55 or crit):
+            return 'opener', False
+        if crit and hit >= 80 and utility >= 30:
+            return ('disruptor' if hp >= 17500 and speed < 230 else 'control'), False
+        if crit and durable >= 20 and (hp >= 18000 or defense >= 1900) and atk < 2600:
+            return 'tank', False
+        if crit and resist >= 95 and shares.get('set_res', 0) >= 12:
+            return 'resist', False
+        if (
+            style in {'control', 'damage', 'fast'}
+            and atk >= 3600
+            and shares.get('set_att', 0) >= 15
+        ):
+            return 'attack', False
+    return initial
+
+
+def skill_fit(skills, style, code):
+    # 每槽同类成长只取一次，避免烧魂、变身及多段描述叠加。单位为每次等价强化的偏好分。
+    growth = [0.0] * 9
+    notes = []
+    names = ['攻击力', '最大生命值', '防御力', '速度']
+    offense = style not in ('control', 'opener', 'disruptor', 'support', 'tank', 'resist')
+    for slot, skill in enumerate(skills, 1):
+        rows = [line for group in skill['multipliers'] for line in group['rows']]
+        best = [0.0] * 4
+        for line in rows:
+            m = re.match(
+                r'(生命恢复|防护罩|额外伤害|伤害加成)：([\d.]+)% 自身 (攻击力|最大生命值|防御力|速度)(?:$|\n)',
+                line,
+            )
+            if not m:
+                continue
+            kind, ratio, stat = m.groups()
+            if kind == '伤害加成' and not offense:
+                continue
+            i = names.index(stat)
+            scale = (100, 20, 100, 0.1)[i]
+            best[i] = max(best[i], min(float(ratio) / scale, 1.0) * 0.3)
+            notes.append(f'S{slot}{kind}随{stat}成长')
+        for i, weight in enumerate(best):
+            growth[i] += weight
+        if offense and any(re.match(r'基础倍率\(Attack Rate\)：[1-9]', line) for line in rows):
+            growth[0] += 0.08
+        if any(line.startswith('固定额外伤害') for line in rows):
+            notes.append('固定追加不乘双暴')
+        if any(line.startswith('生命恢复：') and line.endswith('% 伤害量') for line in rows):
+            notes.append('伤害转治疗随输出受益')
+    text = ' '.join(skill['description'] for skill in skills)
+    if (
+        re.search(r'受到攻击后?[^。]{0,26}发动反击|自身受到暴击时[^。]{0,12}发动反击', text)
+        or code == 'c2188'
+    ):
+        growth[1] += 0.12
+        growth[2] += 0.12
+        notes.append('反击重视承伤')
+    if '进行伤害分配' in text:
+        growth[1] += 0.15
+        growth[2] += 0.1
+        notes.append('分摊重视生存')
+    if '额外使用' in text and offense:
+        growth[3] += 0.08
+        notes.append('追击重视循环，不重复累计同槽倍率')
+    if style in ('opener', 'control', 'support', 'disruptor'):
+        growth[3] += 0.18
+    if style in ('tank', 'resist'):
+        growth[1] += 0.1
+        growth[2] += 0.1
+    if '单次所受伤害量上限' in text:
+        growth[1] *= 0.5
+        growth[3] += 0.12
+        notes.append('单次限伤，偏向尽快行动')
+    if '暴击时，获得额外回合' in text:
+        growth[4] = 0.35
+        notes.append('暴击触发额外回合')
+    if '发动夹攻时，使全体我军人员' in text:
+        growth[8] = 0.6
+        notes.append('夹攻触发团队拉条')
+    if re.search(r'造成[^。]{0,14}(?:出血|烧伤|炸弹)', text):
+        growth[0] += 0.25
+        growth[6] += 0.2
+        notes.append('异常伤害重视攻击，不计双暴乘区')
+    if code == 'c1133':
+        growth[0] = 0.18
+        growth[6] = 0.24
+        notes.append('先手 S3 无法暴击，神威 S1 另计')
+    if code == 'c2188':
+        growth[0] = 0.0
+    if offense and not any(growth):
+        growth[0] = 0.08
+    return [round(min(v, 0.65), 3) for v in growth], '、'.join(dict.fromkeys(notes))
+
+
+def main():
+    db = json.loads(gzip.open(ROOT / 'assets/heroes.json.gz', 'rt', encoding='utf-8').read())
+    with gzip.open(ROOT / 'assets/hero-skills.json.gz', 'rt', encoding='utf-8') as source:
+        guide = json.load(source)
+    with gzip.open(ROOT / 'assets/hero-supplement.json.gz', 'rt', encoding='utf-8') as source:
+        supplement = json.load(source)
+        online = {hero['code']: hero['skills'] for hero in supplement.values()}
+    if '--refresh-samples' in sys.argv:
+        refresh_samples(db, {hero['code']: name for name, hero in supplement.items()})
+    samples = json.loads(SAMPLES.read_text(encoding='utf-8'))
+    sources = json.loads((ROOT / 'assets/hero-sources.json').read_text(encoding='utf-8'))
+    official = sources['heroes']
+    community = sources['community']
+    set_keys = {name: key for key, name in SET_CN.items()}
+
+    def set_key(key):
+        return set_keys[db['itemSets'][key]['name'].removesuffix('套装').removesuffix('值')]
+
+    table = {}
+    rows = []
+    changed = 0
+    for code in sorted(db['characters']):
+        if code in ('m0063', 'm0171'):
+            continue
+        s = signals(db, code, online.get(code, {}), guide['heroes'][code])
+        tags = official[code]
+        s['role'] = tags['role']
+        shares = tags['sets']
+        mean = community.get(code)
+        initial = recommend(s)
+        style, crit_need = cross_check(s, initial, shares, mean)
+        max_crit = any(
+            '暴击率、暴击伤害提升至最高' in effect['description']
+            for skill in guide['heroes'][code]
+            for effect in skill['effects']
+        )
+        if max_crit:
+            crit_need = False
+        damage_only = crit_need and code in CRIT_DAMAGE_ONLY
+        changed += initial != (style, crit_need) or damage_only
+        sample = samples['heroes'].get(code)
+        evidence = ['技能']
+        if shares:
+            evidence.append('STOVE 穿戴')
+        if mean:
+            evidence.append('社区面板')
+        popular = []
+        if sample and sample['count'] >= 30:
+            evidence.append('社区套装')
+            for key, count in sample['sets'].items():
+                if count >= sample['count'] * 0.2:
+                    popular.append(set_key(key))
+        if damage_only:
+            evidence.append('主力技能命中必暴，优先暴伤')
+        if max_crit:
+            evidence.append('强化形态自带满暴击率和满暴伤，无需双暴')
+        elif style == 'defense' and not crit_need:
+            evidence.append('按防御追加伤害，无需双暴')
+        # Rank compatible sets first. High usage alone cannot give an unrelated set a bonus.
+        candidates = SETS_BY_STYLE[style]
+        if style == 'defense' and not crit_need:
+            candidates = ['DefenseSet', 'SpeedSet', 'ImmunitySet', 'ResistSet', 'HealthSet']
+        if damage_only and 'DestructionSet' not in candidates:
+            candidates = candidates + ['DestructionSet']
+        if style == 'bruiser' and s['single'] and shares.get('set_penetrate', 0) >= 15:
+            candidates = candidates + ['PenetrationSet']
+        popular.extend(
+            set_key(key)
+            for key, share in shares.items()
+            if share >= 10 and set_key(key) in candidates
+        )
+        avoid = []
+        if code == 'c2128':
+            avoid.extend(['ImmunitySet', 'ResistSet', 'ProtectionSet'])
+            evidence.append('攻击的 40% 额外转为防御，自身不受强化与弱化影响')
+        if code in {'c3123', 'c4123'}:
+            evidence.append('后排队友获得自身 100% 的效果抗性')
+        if not uses_effectiveness(guide['heroes'][code]):
+            avoid.append('HitSet')
+        if not s['single']:
+            avoid.append('PenetrationSet')
+        if damage_only and code != 'c2129':
+            avoid.append('CriticalSet')
+        # 机制特化套装置于常规推荐之后，仅在有效分足够时由求解器优先选取。
+        bonus_sets = []
+        if reason := weakening_set_reason(guide['heroes'][code], code):
+            bonus_sets.append('WeakeningSet')
+            evidence.append(reason)
+        if deals_extra_damage(db, code, guide['heroes'][code]):
+            bonus_sets.append('PursuitSet')
+            evidence.append('自带额外伤害，有效分足够时推荐追击套')
+        if s3_starts_on_cooldown(guide['heroes'][code]):
+            bonus_sets.append('WarfareSet')
+            evidence.append('S3 开局处于冷却，有效分足够时推荐开战套')
+        if code == 'c1179':
+            avoid.append('LifestealSet')
+            evidence.append('无法恢复生命，排除吸血套')
+        sets = [
+            key
+            for key in dict.fromkeys(popular + candidates + bonus_sets)
+            if key not in avoid
+            and not (damage_only and key == 'CriticalSet')
+            and (crit_need or key not in {'CriticalSet', 'DestructionSet'})
+        ]
+        growth, detail = skill_fit(guide['heroes'][code], style, code)
+        if detail:
+            evidence.append(detail)
+        table[code] = {
+            'growth': growth,
+            'role': tags['role'],
+            'element': tags['element'],
+            'style': style,
+            'crit_need': crit_need,
+            'crit_damage_only': damage_only,
+            'sets': sets,
+            'avoid': avoid,
+            'evidence': '、'.join(evidence),
+        }
+        rows.append((code, s, initial, style, crit_need, sets))
+    out = ROOT / 'assets/hero-recommendations.json.gz'
+    payload = json.dumps(table, ensure_ascii=False, separators=(',', ':')).encode()
+    out.write_bytes(gzip.compress(payload, mtime=0))
+    print(f'wrote {out} ({len(table)} heroes, {changed} corrections)')
+
+    doc = ROOT / 'docs/hero-recommendations.md'
+    lines = [
+        '# 英雄官方分类与配装建议',
+        '',
+        f'[STOVE 角色表](https://static-pubcomm.onstove.com/gameRecord/epic7/epic7_hero.json) 提供 {len(table)} 位英雄的职业和属性。'
+        f'{sources["date"]} 查询[全球服穿戴榜](https://epic7.onstove.com/zh-TW/guide/wearingStatus)，其中 {sum(bool(x["sets"]) for x in official.values())} 位有常用套装记录。',
+        '配装方向由本工具推断。百里 2026-12-10 快照提供技能，Fribbels herodata 补充伤害目标、穿透与成长。',
+        f'{sources["community_date"]} 从 [Epic7DB](https://epic7db.com/heroes) 核对 {len(community)} 位英雄的 Fribbels 玩家均值。'
+        f'另有 {samples["date"]} 的 [Fribbels Hero Library](https://fribbels.github.io/e7/hero-library.html) 套装抽样，覆盖 {len(samples["heroes"])} 位英雄、'
+        f'{sum(sample["count"] for sample in samples["heroes"].values())} 条记录。两者同源，玩家群体可能重合。',
+        '',
+        f'根据技能、常见穿戴与社区面板，调整了 {changed} 位英雄的方向或双暴需求。箭头左侧为技能初判，右侧为当前建议。'
+        f'其中 {sum(r["crit_damage_only"] for r in table.values())} 位英雄的主力技能命中必暴，按满足触发条件时的收益推荐只堆暴伤。面板保留实值，手选配装方向可覆盖。'
+        '暴击率和暴伤均值代表玩家的原始配装，可能含溢出。点击均值可查看来源。缺样本处以横线标明。',
+        '全球服仅保存占比至少 5% 的套装，表中列出前两项。占比至少 10% 且适合该方向的套装优先展示。'
+        '社区套装样本至少 30 条且成套率达到 20% 时作为备选。穿透仅推荐给有可受益单体技能的英雄。使用占比不能代替实战胜率。',
+        f'命中套依据 {guide["date"]} 的[百里技能图鉴](https://e7bot.top/)复核。仅有净化、免疫、自身负面效果或无条件无视抗性的弱化时，不主动推荐命中套。'
+        '仅驱散、退条或增加冷却的英雄可按目标手动指定命中需求。无伤害的占位记录不作为穿透依据。',
+        '运行 `python scripts/refresh_hero_sources.py` 和 `python scripts/refresh_hero_skills.py` 更新统计和技能，再运行 `python scripts/summarize_hero_recommendations.py` 离线生成。',
+        '',
+        '| 代码 | 英雄 | 官方属性 · 职业 | 配装建议 | 双暴需求 | 全球服常见套装 | 社区均值（速 / 暴击% / 暴伤%） | 备选套装 | 技能与配装依据 |',
+        '|---|---|---|---|---|---|---|---|---|',
+    ]
+    for code, s, initial, style, crit_need, sets in rows:
+        tags = official[code]
+        reference = (
+            '、'.join(f'{SET_CN[set_key(k)]} {v:g}%' for k, v in list(tags['sets'].items())[:2])
+            or '—'
+        )
+        stats = '—'
+        if mean := community.get(code):
+            values = ' / '.join(map(str, mean['stats'][3:6]))
+            stats = f'[{values}](https://epic7db.com/heroes/{mean["slug"]})'
+        direction = STYLE_CN[style]
+        if initial[0] != style:
+            direction = f'{STYLE_CN[initial[0]]} → **{direction}**'
+        need = '仅暴伤' if table[code]['crit_damage_only'] else '双暴' if crit_need else '无'
+        if initial[1] != crit_need or table[code]['crit_damage_only']:
+            need = f'{"双暴" if initial[1] else "无"} → **{need}**'
+        lines.append(
+            f'| {code} | {s["name"]} | {ELEMENT_CN[tags["element"]]} · {ROLE_CN[s["role"]]} | {direction} '
+            f'| {need} | {reference} | {stats} '
+            f'| {"、".join(SET_CN[x] for x in sets)} | {table[code]["evidence"]} |'
+        )
+    doc.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    print(f'wrote {doc} ({len(rows)} rows)')
+
+
+if __name__ == '__main__':
+    main()

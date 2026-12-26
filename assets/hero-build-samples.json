@@ -1,0 +1,135 @@
+{
+  "date": "2026-12-13",
+  "heroes": {
+    "c1007": {
+      "count": 3000,
+      "sets": {
+        "set_speed": 2826,
+        "set_torrent": 1675,
+        "set_cri": 1149,
+        "set_cri_dmg": 132,
+        "set_penetrate": 52
+      }
+    },
+    "c1091": {
+      "count": 3000,
+      "sets": {
+        "set_speed": 2636,
+        "set_res": 2016,
+        "set_immune": 451,
+        "set_max_hp": 234,
+        "set_counter": 89
+      }
+    },
+    "c1106": {
+      "count": 3000,
+      "sets": {
+        "set_speed": 2285,
+        "set_immune": 1029,
+        "set_acc": 667,
+        "set_res": 558,
+        "set_vampire": 499
+      }
+    },
+    "c1114": {
+      "count": 3000,
+      "sets": {
+        "set_counter": 1260,
+        "set_penetrate": 1176,
+        "set_cri_dmg": 1069,
+        "set_immune": 631,
+        "set_cri": 558
+      }
+    },
+    "c1117": {
+      "count": 3000,
+      "sets": {
+        "set_immune": 1418,
+        "set_counter": 1135,
+        "set_speed": 846,
+        "set_scar": 843,
+        "set_max_hp": 604
+      }
+    },
+    "c1118": {
+      "count": 3000,
+      "sets": {
+        "set_speed": 2944,
+        "set_cri": 1474,
+        "set_acc": 153,
+        "set_torrent": 114,
+        "set_penetrate": 103
+      }
+    },
+    "c1125": {
+      "count": 3000,
+      "sets": {
+        "set_speed": 2480,
+        "set_acc": 1046,
+        "set_cri": 277,
+        "set_immune": 121,
+        "set_penetrate": 107
+      }
+    },
+    "c1126": {
+      "count": 3000,
+      "sets": {
+        "set_speed": 2841,
+        "set_acc": 1402,
+        "set_cri": 161,
+        "set_immune": 92,
+        "set_max_hp": 78
+      }
+    },
+    "c1129": {
+      "count": 3000,
+      "sets": {
+        "set_vampire": 2800,
+        "set_res": 1645,
+        "set_cri": 376,
+        "set_max_hp": 313,
+        "set_def": 217
+      }
+    },
+    "c1132": {
+      "count": 3000,
+      "sets": {
+        "set_speed": 1359,
+        "set_acc": 1214,
+        "set_counter": 1019,
+        "set_res": 631,
+        "set_max_hp": 461
+      }
+    },
+    "c2016": {
+      "count": 2979,
+      "sets": {
+        "set_vampire": 2413,
+        "set_immune": 1600,
+        "set_cri": 851,
+        "set_cri_dmg": 463,
+        "set_max_hp": 210
+      }
+    },
+    "c2079": {
+      "count": 2963,
+      "sets": {
+        "set_cri_dmg": 1751,
+        "set_cri": 955,
+        "set_torrent": 815,
+        "set_vampire": 617,
+        "set_speed": 522
+      }
+    },
+    "c2109": {
+      "count": 2901,
+      "sets": {
+        "set_counter": 2716,
+        "set_immune": 1318,
+        "set_cri": 717,
+        "set_penetrate": 454,
+        "set_torrent": 148
+      }
+    }
+  }
+}

@@ -1,0 +1,58 @@
+[package]
+name = "e7-app"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "e7-shop-bot"
+path = "src/main.rs"
+
+[dependencies]
+e7-core = { path = "../e7-core" }
+e7-vision = { path = "../e7-vision" }
+# 渲染：**wgpu（GPU）优先，tiny-skia（CPU）兜底**。
+#
+# 0.13 时代这里只有 tiny-skia，原因是那版 wgpu 每个窗口不论有没有变化都重画一帧，
+# 空闲实测 99.4% 单核 / 296 MiB——一个挂在旁边刷商店的常驻工具受不了这个。
+# 0.14 改成「有变化才重绘」（`unconditional-rendering` 变成 opt-in 特性）之后，
+# 该问题不复现：同一份界面在 GPU 下整页滑动 120 fps，空放 20 秒 CPU 时间 0.0 ms。
+# 软渲染在整页动画上只有 ~16 fps（内容区单帧光栅化 62 ms），所以默认走 GPU。
+#
+# 两个特性同时开 = `iced_renderer::fallback::Compositor<wgpu, tiny-skia>`：
+# 先试 GPU，初始化失败（老显卡/无驱动/远程桌面）自动退回 CPU 画，
+# 而不是启动就崩。这也是保留 tiny-skia 的唯一理由。
+#
+# `multi-window` 自 0.14 起是默认能力（特性已移除），`auto-detect-theme` 并进核心，
+# 两个都不必再写。advanced 用于拿到字体系统句柄（见 main_window 里的 install_cjk_font）。
+iced = { version = "0.14", default-features = false, features = [
+    "wgpu",
+    "tiny-skia",
+    "fira-sans",
+    "advanced",
+    "tokio",
+    "image-without-codecs",
+    "svg",
+] }
+log = "0.4"
+# 只用于 UI 同步节流的 sleep；iced 的 tokio 特性已把它编进来，不增加体积。
+tokio = { version = "1", default-features = false, features = ["time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+sha2 = "0.10"
+zip = { version = "6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_System_SystemInformation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }

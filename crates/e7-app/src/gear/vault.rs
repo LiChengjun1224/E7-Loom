@@ -1,0 +1,2053 @@
+use super::accessories::{artifact_from_record, first, unit_identity, wearer_id};
+use super::*;
+use e7_core::storage;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub key: String,
+    pub name: String,
+}
+
+impl std::fmt::Display for Entry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} · {:.8}", self.name, self.key)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanRole {
+    #[default]
+    Primary,
+    Copy,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Plan {
+    pub hero: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    pub pieces: [String; 6],
+    #[serde(default, deserialize_with = "read_plan_stats")]
+    pub stats: Option<Stats>,
+    #[serde(default)]
+    pub overflow: Overflow,
+    pub goal: Option<Goal>,
+    #[serde(default)]
+    pub role: PlanRole,
+}
+
+impl Plan {
+    pub(crate) fn same_unit(&self, other: &Self) -> bool {
+        self.hero == other.hero && self.instance == other.instance
+    }
+
+    pub fn complete(&self) -> bool {
+        self.pieces.iter().all(|p| !p.is_empty())
+    }
+
+    pub(crate) fn is_worn(
+        &self,
+        inventory: &Inventory,
+        catalog: &Catalog,
+        indices: &HashMap<String, usize>,
+    ) -> bool {
+        self.complete()
+            && self.pieces.iter().enumerate().all(|(slot, id)| {
+                indices.get(id).is_some_and(|&position| {
+                    let piece = &inventory.items[position];
+                    piece.slot == slot
+                        && !piece.owner.is_empty()
+                        && self.instance.as_ref().map_or_else(
+                            || {
+                                catalog
+                                    .heroes
+                                    .get(&self.hero)
+                                    .is_some_and(|hero| hero.matches_export(&piece.owner))
+                            },
+                            |instance| instance == &piece.owner,
+                        )
+                })
+            })
+    }
+    pub(crate) fn imported_goal(hero: &Hero, data: &Inventory) -> Goal {
+        Goal {
+            accessories: Accessories {
+                imported: true,
+                ..Default::default()
+            },
+            imprint: Some(
+                data.imported_imprint(hero)
+                    .map(|bonus| bonus.choice)
+                    .unwrap_or_default(),
+            ),
+            ..Default::default()
+        }
+    }
+}
+
+fn read_plan_stats<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Stats>, D::Error> {
+    Option::<Vec<f64>>::deserialize(input)?
+        .map(|values| stat_array(values, 0.))
+        .transpose()
+        .map_err(serde::de::Error::custom)
+}
+
+#[derive(Clone, Debug)]
+pub struct Artifact {
+    pub name: String,
+    pub item: Option<&'static Accessory>,
+    pub owner: String,
+    pub level: Option<u8>,
+    pub limit_break: Option<u8>,
+}
+
+fn artifact_number(value: &Value, max: u8) -> Option<u8> {
+    value
+        .as_u64()
+        .and_then(|n| n.try_into().ok())
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|n| *n <= max)
+}
+
+fn limit_break(value: &Value) -> Option<u8> {
+    artifact_number(value.get("limitBreak").unwrap_or(&value["sk"]), 5)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub entry: Entry,
+    pub heroes: Vec<String>,
+    pub atlas: Vec<String>,
+    pub inventory: Option<Arc<Inventory>>,
+    pub artifacts: Vec<Artifact>,
+    pub plans: Vec<Plan>,
+    pub skipped: usize,
+    pub indices: HashMap<String, usize>,
+    imported_plans: usize,
+    pub plans_digest: Option<String>,
+    bytes: Vec<u8>,
+}
+
+pub fn folder() -> PathBuf {
+    crate::app::default_profile_path().with_file_name("gear-vault")
+}
+
+fn lock_vault(dir: &Path) -> Result<fs::File, String> {
+    storage::lock_writer(&dir.join("vault.lock")).map_err(|e| format!("无法锁定配装库：{e}"))
+}
+
+pub fn entries(dir: &Path) -> Result<Vec<Entry>, String> {
+    let mut entries: Vec<Entry> = match fs::read(dir.join("index.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "入库索引损坏")?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut seen = HashSet::new();
+    entries.retain(|entry| valid_key(&entry.key) && seen.insert(entry.key.clone()));
+    Ok(entries)
+}
+
+fn valid_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub fn last_source(dir: &Path, list: &[Entry]) -> Option<Entry> {
+    let key = sync::read_limited(&dir.join("active.json"), 1024)
+        .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok());
+    list.iter()
+        .find(|entry| Some(&entry.key) == key.as_ref())
+        .or_else(|| list.first())
+        .cloned()
+}
+
+pub fn remember_source(dir: &Path, entry: &Entry) -> Result<(), String> {
+    let _guard = lock_vault(dir)?;
+    set_active(dir, entry)
+}
+
+fn set_active(dir: &Path, entry: &Entry) -> Result<(), String> {
+    save_json(&dir.join("active.json"), &entry.key)
+}
+
+pub fn move_source(dir: &Path, key: &str, up: bool) -> Result<Vec<Entry>, String> {
+    let _guard = lock_vault(dir)?;
+    let mut list = entries(dir)?;
+    let position = list
+        .iter()
+        .position(|entry| entry.key == key)
+        .ok_or("数据源已移除")?;
+    if let Some(other) = position
+        .checked_add_signed(if up { -1 } else { 1 })
+        .filter(|index| *index < list.len())
+    {
+        if !dir.join("active.json").is_file() {
+            set_active(dir, &list[0])?;
+        }
+        list.swap(position, other);
+        save_json(&dir.join("index.json"), &list)?;
+    }
+    Ok(list)
+}
+
+pub fn remove_source(dir: &Path, key: &str) -> Result<Vec<Entry>, String> {
+    if !valid_key(key) {
+        return Err("无效的数据源编号".into());
+    }
+    let _guard = lock_vault(dir)?;
+    let original = entries(dir)?;
+    let index = dir.join("index.json");
+    let remaining: Vec<_> = original
+        .iter()
+        .filter(|entry| entry.key != key)
+        .cloned()
+        .collect();
+    if remaining.len() == original.len() {
+        return Err("数据源已移除".into());
+    }
+    let active = last_source(dir, &original).filter(|entry| entry.key == key);
+    // 更新现有索引，只删库内按摘要命名的副本，保留收藏方案。
+    save_json(&index, &remaining)?;
+    let remove = |path| match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    };
+    if active.is_some() {
+        let change = match remaining.first() {
+            Some(next) => set_active(dir, next),
+            None => remove(dir.join("active.json")),
+        };
+        if let Err(reason) = change {
+            save_json(&index, &original)?;
+            return Err(reason);
+        }
+    }
+    if let Err(reason) = remove(dir.join(format!("{key}.json"))) {
+        save_json(&index, &original)?;
+        if let Some(active) = active {
+            set_active(dir, &active)?;
+        }
+        return Err(reason);
+    }
+    Ok(remaining)
+}
+
+fn records(value: &Value) -> Vec<(Option<&String>, &Value)> {
+    match value {
+        Value::Array(rows) => rows.iter().map(|row| (None, row)).collect(),
+        Value::Object(rows) => rows.iter().map(|(key, row)| (Some(key), row)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+impl Snapshot {
+    pub fn catalog_only(catalog: &Catalog) -> Self {
+        Self {
+            atlas: catalog.heroes.keys().cloned().collect(),
+            ..Default::default()
+        }
+    }
+
+    pub fn counts(&self) -> [usize; 4] {
+        [
+            self.atlas.len(),
+            self.indices.len(),
+            self.artifacts.len(),
+            self.plans.len(),
+        ]
+    }
+
+    pub fn pending_plans(&self) -> &[Plan] {
+        if self.bytes.is_empty() {
+            &[]
+        } else {
+            &self.plans[self.imported_plans..]
+        }
+    }
+
+    pub fn merged_plans(&self, dir: &Path) -> Result<Vec<Plan>, String> {
+        let (mut plans, complete) = saved(dir, &self.entry.key)?;
+        if complete {
+            return Ok(plans);
+        }
+        // 旧档只存本地方案。首次修改后保存完整列表，避免重开时复活已删除的配装。
+        for plan in &self.plans[..self.imported_plans] {
+            if !plans
+                .iter()
+                .any(|p| p.same_unit(plan) && p.pieces == plan.pieces)
+            {
+                plans.push(plan.clone());
+            }
+        }
+        assign_roles(&mut plans);
+        Ok(plans)
+    }
+
+    pub(crate) fn align_worn_roles(&mut self, catalog: &Catalog) {
+        let Some(inventory) = self.inventory.as_deref() else {
+            return;
+        };
+        let mut worn = HashMap::new();
+        for (index, plan) in self.plans.iter().enumerate() {
+            if !plan.is_worn(inventory, catalog, &self.indices) {
+                continue;
+            }
+            let key = (&plan.hero, &plan.instance);
+            if plan.role == PlanRole::Primary {
+                worn.insert(key, index);
+            } else {
+                worn.entry(key).or_insert(index);
+            }
+        }
+        let roles: Vec<_> = self
+            .plans
+            .iter()
+            .enumerate()
+            .map(
+                |(index, plan)| match worn.get(&(&plan.hero, &plan.instance)) {
+                    Some(&primary) if primary == index => PlanRole::Primary,
+                    Some(_) => PlanRole::Copy,
+                    None => plan.role,
+                },
+            )
+            .collect();
+        for (plan, role) in self.plans.iter_mut().zip(roles) {
+            plan.role = role;
+        }
+    }
+
+    fn fill_dual(&mut self, catalog: &Catalog, from: usize) {
+        let Some(inventory) = self.inventory.as_deref() else {
+            return;
+        };
+        for plan in &mut self.plans[from..] {
+            let Some(stats) = &mut plan.stats else {
+                continue;
+            };
+            if stats[8] > 0. {
+                continue;
+            }
+            let Some(hero) = catalog.heroes.get(&plan.hero) else {
+                continue;
+            };
+            let count = plan
+                .pieces
+                .iter()
+                .filter_map(|key| self.indices.get(key))
+                .filter(|&&index| inventory.items[index].set == UNITY_SET)
+                .count();
+            let base = plan
+                .goal
+                .as_ref()
+                .unwrap_or(&Goal::default())
+                .preview_stats(hero, Some(inventory), None)
+                .map_or(hero.base[8] + hero.passive[8], |preview| preview[8]);
+            let dual = base + (count / 2) as f64 * UNITY_BONUS;
+            stats[8] = dual.min(DUAL_CAP);
+            plan.overflow.dual_attack = (dual - DUAL_CAP).max(0.);
+        }
+    }
+
+    pub fn read(path: &Path, catalog: &Catalog) -> Result<Self, String> {
+        Self::read_impl(path, catalog, None)
+    }
+
+    fn read_without_local(
+        path: &Path,
+        loadouts_dir: &Path,
+        catalog: &Catalog,
+    ) -> Result<Self, String> {
+        Self::read_impl(path, catalog, Some(loadouts_dir))
+    }
+
+    fn read_impl(
+        path: &Path,
+        catalog: &Catalog,
+        pure_loadouts_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        let mut bytes = Vec::new();
+        const LIMIT: u64 = 32 * 1024 * 1024;
+        fs::File::open(path)
+            .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
+            .map_err(|_| "无法读取入库文件")?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("文件超过 32 MiB".into());
+        }
+        let doc: Value =
+            serde_json::from_slice(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))
+                .map_err(|_| "请选择百里导出的 Fribbels 格式 TXT 或 JSON")?;
+        let mut inventory = match pure_loadouts_dir {
+            Some(dir) => Inventory::parse_export_with_local(
+                path,
+                &bytes,
+                &doc,
+                Some(loadout::Local::empty_for_dir(dir, &bytes)),
+            )?,
+            None => Inventory::parse_export(path, &bytes, &doc)?,
+        };
+        let key = inventory.as_ref().map_or_else(
+            || format!("{:x}", Sha256::digest(&bytes)),
+            |inventory| inventory.key().to_owned(),
+        );
+        let entry = Entry {
+            key,
+            name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let items = doc
+            .get("items")
+            .unwrap_or(&doc)
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let units = records(doc.get("heroes").unwrap_or(&doc["units"]));
+        let names = roster::HeroNames::new(catalog);
+        let mut heroes = Vec::with_capacity(units.len());
+        let mut copies = HashMap::with_capacity(units.len());
+        let mut owners = HashMap::new();
+        let mut skipped = 0;
+        let mut resolved = Vec::with_capacity(units.len());
+        for (fallback, unit) in units {
+            if let Some((key, instance)) = unit_identity(unit, fallback)
+                && let Some(hero) = names.resolve(&key)
+            {
+                // 临时背包只计入图鉴，不创建可穿戴实例。
+                let count = copies.entry(hero).or_insert_with(|| {
+                    heroes.push(hero.to_owned());
+                    0usize
+                });
+                if unit["temporary"] == true {
+                    continue;
+                }
+                if let Some(id) = &instance {
+                    owners.insert(id.clone(), hero);
+                }
+                *count += 1;
+                resolved.push((hero, instance, unit));
+            } else {
+                skipped += 1;
+            }
+        }
+        let mut indices = HashMap::new();
+        let mut aliases = HashMap::new();
+        if let Some(data) = &inventory {
+            indices.extend(
+                data.items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, piece)| (piece.id.clone(), index)),
+            );
+            for item in items {
+                if let (Some(alias), Some(id)) =
+                    (identifier(&item["id"]), identifier(&item["ingameId"]))
+                {
+                    aliases.insert(alias, id);
+                }
+            }
+        }
+        let mut artifacts = Vec::new();
+        let mut seen = HashSet::new();
+        let mut assigned = HashSet::new();
+        let mut loose = records(&doc["artifacts"]);
+        let mut in_items = 0;
+        for item in items {
+            if item["gear"] == "Artifact"
+                || item["type"] == "artifact"
+                || (item.get("gear").is_none() && artifact_from_record(item).is_some())
+            {
+                loose.push((None, item));
+                in_items += 1;
+            }
+        }
+        for (fallback, value) in loose {
+            let Some(item) = artifact_from_record(value) else {
+                skipped += 1;
+                continue;
+            };
+            let instance = first(value, &["ingameId", "id"]).or_else(|| fallback.cloned());
+            if instance.is_some_and(|id| !seen.insert(id)) {
+                continue;
+            }
+            let owner = wearer_id(value).unwrap_or_default();
+            let wearer = owners.contains_key(&owner).then(|| owner.clone());
+            let owner = owners
+                .get(&owner)
+                .copied()
+                .or_else(|| names.resolve(&owner))
+                .map(str::to_owned)
+                .unwrap_or(owner);
+            let level = artifact_number(value.get("enhance").unwrap_or(&value["level"]), 30);
+            if !owner.is_empty() {
+                assigned.insert((wearer.unwrap_or_else(|| owner.clone()), item.code.clone()));
+            }
+            artifacts.push(Artifact {
+                name: item.name.clone(),
+                item: Some(item),
+                owner,
+                level,
+                limit_break: limit_break(value),
+            });
+        }
+        // 从原始导出提取穿戴，不把旧版本地穿戴覆盖当作导入方案。
+        let mut worn = HashMap::<&str, Vec<&str>>::new();
+        if let Some(db) = &inventory {
+            for piece in &db.items {
+                if piece.owner.is_empty() {
+                    continue;
+                }
+                let owner = if owners.contains_key(&piece.owner) {
+                    piece.owner.as_str()
+                } else {
+                    names.resolve(&piece.owner).unwrap_or(&piece.owner)
+                };
+                worn.entry(owner).or_default().push(&piece.id);
+            }
+        }
+        let outfit = |hero: &str, instance: Option<&str>| {
+            instance.and_then(|key| worn.get(key)).or_else(|| {
+                (copies.get(hero) == Some(&1))
+                    .then(|| worn.get(hero))
+                    .flatten()
+            })
+        };
+        let mut plans = Vec::new();
+        let mut seen_plans = HashSet::new();
+        let mut add_plan = |hero: &str, instance: Option<String>, source: &Value| {
+            let values = source["items"].as_array()?;
+            if values.len() != 6 {
+                return None;
+            }
+            let mut pieces: [String; 6] = Default::default();
+            for value in values {
+                let key = identifier(value).or_else(|| first(value, &["ingameId", "id"]))?;
+                let id = if indices.contains_key(&key) {
+                    &key
+                } else {
+                    aliases.get(&key)?
+                };
+                let piece = &inventory.as_ref()?.items[*indices.get(id)?];
+                if !pieces[piece.slot].is_empty() {
+                    return None;
+                }
+                pieces[piece.slot].clone_from(id);
+            }
+            if !seen_plans.insert((hero.to_owned(), instance.clone(), pieces.clone())) {
+                return Some(());
+            }
+            let mut values = ["atk", "hp", "def", "spd", "cr", "cd", "eff", "res", "dac"]
+                .map(|field| source[field].as_f64());
+            values[8] =
+                Some(values[8].map_or(0., |rate| if rate < 1. { rate * 100. } else { rate }));
+            let (stats, overflow) = if values.iter().all(Option::is_some) {
+                let (panel, overflow) = solver::split_stats(values.map(Option::unwrap));
+                (Some(panel), overflow)
+            } else {
+                let mut unit = catalog.heroes.get(hero)?.clone();
+                unit.instance.clone_from(&instance);
+                let data = inventory.as_ref()?;
+                Plan::imported_goal(&unit, data)
+                    .preview_panel(
+                        &unit,
+                        Some(data),
+                        pieces.iter().map(|id| &data.items[indices[id]]),
+                    )
+                    .map(|(stats, overflow)| (Some(stats), overflow))
+                    .unwrap_or_default()
+            };
+            plans.push(Plan {
+                hero: hero.into(),
+                instance,
+                pieces,
+                stats,
+                overflow,
+                goal: None,
+                role: PlanRole::Primary,
+            });
+            Some(())
+        };
+        for (hero, instance, unit) in resolved {
+            for (_, build) in records(&unit["builds"]) {
+                if add_plan(hero, instance.clone(), build).is_none() {
+                    skipped += 1;
+                }
+            }
+            let refs = SLOT_KEYS.map(|slot| &unit["equipment"][slot]);
+            if refs.iter().all(|value| !value.is_null()) {
+                add_plan(hero, instance.clone(), &json!({"items":refs}));
+            } else if let Some(ids) = outfit(hero, instance.as_deref()).filter(|ids| ids.len() == 6)
+            {
+                add_plan(hero, instance.clone(), &json!({"items":ids}));
+            }
+            let value = unit
+                .get("artifact")
+                .or_else(|| unit.get("artifactName"))
+                .unwrap_or(&unit["equipment"]["Artifact"]);
+            let item = artifact_from_record(value);
+            let raw = identifier(value).or_else(|| first(value, &["name", "code"]));
+            if let Some(name) = item.map(|item| item.name.clone()).or(raw)
+                && !matches!(name.as_str(), "None" | "null" | "无" | "0")
+                && !seen.contains(&name)
+            {
+                // 实例编号优先；只给英雄名的背包记录只能抵扣一次穿戴。
+                let code = item.map_or(&name, |item| &item.code);
+                let matched = instance.is_some_and(|id| assigned.remove(&(id, code.clone())))
+                    || assigned.remove(&(hero.to_owned(), code.clone()));
+                let duplicate = first(value, &["ingameId", "id"])
+                    .filter(|id| id != code)
+                    .is_some_and(|id| !seen.insert(id));
+                if matched || duplicate {
+                    continue;
+                }
+                let level = unit
+                    .get("artifactLevel")
+                    .or_else(|| value.get("enhance"))
+                    .or_else(|| value.get("level"))
+                    .and_then(|n| artifact_number(n, 30));
+                artifacts.push(Artifact {
+                    name,
+                    item,
+                    owner: hero.to_owned(),
+                    level,
+                    limit_break: limit_break(value),
+                });
+            }
+        }
+        for (_, plan) in records(&doc["builds"]) {
+            let instance =
+                first(plan, &["unitId", "heroId", "ingameId"]).filter(|id| owners.contains_key(id));
+            if instance
+                .as_ref()
+                .and_then(|id| owners.get(id).copied())
+                .or_else(|| names.resolve(&unit_identity(plan, None)?.0))
+                .and_then(|hero| add_plan(hero, instance, plan))
+                .is_none()
+            {
+                skipped += 1;
+            }
+        }
+        skipped += items.len().saturating_sub(in_items + indices.len());
+        // 图鉴按模板去重，只有穿戴记录区分实例。空白部位不伪造装备 ID。
+        let equipped = inventory
+            .as_ref()
+            .map(|db| names.imported(db))
+            .unwrap_or_default();
+        for hero in equipped {
+            if copies.contains_key(hero.as_str()) {
+                continue;
+            }
+            if let Some(ids) = worn.get(hero.as_str()).filter(|ids| ids.len() == 6) {
+                add_plan(&hero, None, &json!({"items":ids}));
+            }
+            heroes.push(hero);
+        }
+        if heroes.is_empty() && indices.is_empty() && artifacts.is_empty() && plans.is_empty() {
+            return Err("没有可入库的个人记录".into());
+        }
+        if let Some(db) = &inventory {
+            for record in &db.worn {
+                let Some(id) = names.resolve(&record.hero) else {
+                    continue;
+                };
+                let mut hero = catalog.heroes[id].clone();
+                hero.instance.clone_from(&record.instance);
+                let mut pieces: [String; 6] = Default::default();
+                let mut conflict = false;
+                for key in outfit(id, record.instance.as_deref()).into_iter().flatten() {
+                    let piece = &db.items[indices[*key]];
+                    if !pieces[piece.slot].is_empty() {
+                        conflict = true;
+                        break;
+                    }
+                    pieces[piece.slot] = piece.id.clone();
+                }
+                if conflict
+                    || pieces.iter().all(|s| !s.is_empty())
+                    || (pieces.iter().all(String::is_empty)
+                        && record.artifact.is_none()
+                        && record.exclusive.is_none())
+                {
+                    continue;
+                }
+                if !seen_plans.insert((id.to_owned(), record.instance.clone(), pieces.clone())) {
+                    continue;
+                }
+                let panel = Plan::imported_goal(&hero, db)
+                    .preview_panel(
+                        &hero,
+                        Some(db),
+                        pieces
+                            .iter()
+                            .filter_map(|key| indices.get(key).map(|&i| &db.items[i])),
+                    )
+                    .ok();
+                plans.push(Plan {
+                    hero: id.to_owned(),
+                    instance: record.instance.clone(),
+                    pieces,
+                    stats: panel.map(|p| p.0),
+                    overflow: panel.map(|p| p.1).unwrap_or_default(),
+                    goal: None,
+                    role: PlanRole::Primary,
+                });
+            }
+        }
+        // 所属关系只来自导入文件，不让后续收藏的模拟方案反向点亮英雄。
+        if pure_loadouts_dir.is_none()
+            && let Some(data) = &mut inventory
+        {
+            data.restore_owners()?;
+        }
+        let mut snapshot = Self {
+            atlas: Vec::new(),
+            entry,
+            heroes,
+            inventory: inventory.map(Arc::new),
+            artifacts,
+            imported_plans: plans.len(),
+            plans_digest: None,
+            plans,
+            skipped,
+            indices,
+            bytes,
+        };
+        snapshot.refresh_atlas(catalog);
+        snapshot.align_worn_roles(catalog);
+        snapshot.fill_dual(catalog, 0);
+        Ok(snapshot)
+    }
+
+    pub fn refresh_atlas(&mut self, catalog: &Catalog) {
+        self.heroes.retain(|id| catalog.heroes.contains_key(id));
+        let owned: HashSet<_> = self.heroes.iter().collect();
+        self.atlas.clone_from(&self.heroes);
+        self.atlas.extend(
+            catalog
+                .heroes
+                .keys()
+                .filter(|id| !owned.contains(id))
+                .cloned(),
+        );
+    }
+
+    pub fn store(&self, dir: &Path) -> Result<Vec<Entry>, String> {
+        let _guard = lock_vault(dir)?;
+        let mut index = entries(dir)?;
+        if self.store_copy(dir, &mut index)? {
+            save_json(&dir.join("index.json"), &index)?;
+        }
+        Ok(index)
+    }
+
+    fn store_copy(&self, dir: &Path, index: &mut Vec<Entry>) -> Result<bool, String> {
+        if self.bytes.is_empty() || !valid_key(&self.entry.key) {
+            return Err("请重新选择入库文件".into());
+        }
+
+        let file = dir.join(format!("{}.json", self.entry.key));
+        if file.try_exists().map_err(|e| e.to_string())? {
+            let mut stored = fs::File::open(&file).map_err(|error| error.to_string())?;
+            let mut buffer = [0; 16 * 1024];
+            if stored.metadata().map_err(|error| error.to_string())?.len()
+                != self.bytes.len() as u64
+                || !self.bytes.chunks(buffer.len()).all(|part| {
+                    let chunk = &mut buffer[..part.len()];
+                    stored.read_exact(chunk).is_ok() && chunk == part
+                })
+            {
+                return Err("库内副本与原文件不一致，请先删除损坏的副本再重新导入".into());
+            }
+        } else {
+            storage::replace(&file, &self.bytes).map_err(|e| e.to_string())?;
+        }
+        if let Some(old) = index.iter_mut().find(|entry| entry.key == self.entry.key) {
+            if *old == self.entry {
+                return Ok(false);
+            }
+            *old = self.entry.clone();
+        } else {
+            index.insert(0, self.entry.clone());
+        }
+        Ok(true)
+    }
+
+    pub fn activate(&mut self, dir: &Path, catalog: &Catalog, saved: Vec<Plan>) {
+        // 写入后绑定刚提交的内容，避免另一个窗口恰好覆盖后读到新指纹、旧方案。
+        let bytes = serde_json::to_vec(&PlanList { plans: &saved[..] }).expect("配装已成功序列化");
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        self.activate_revision(
+            dir,
+            catalog,
+            PlanRevision {
+                plans: saved,
+                digest: Some(digest),
+            },
+        );
+    }
+
+    pub(crate) fn activate_revision(
+        &mut self,
+        dir: &Path,
+        catalog: &Catalog,
+        revision: PlanRevision,
+    ) {
+        if !self.bytes.is_empty() {
+            self.bytes = Vec::new();
+            let path = dir.join(format!("{}.json", self.entry.key));
+            if let Some(inventory) = self.inventory.as_mut()
+                && inventory.path != path
+            {
+                Arc::make_mut(inventory).path = path;
+            }
+        }
+        self.imported_plans = 0;
+        self.plans = revision.plans;
+        self.plans_digest = revision.digest;
+        self.align_worn_roles(catalog);
+        self.fill_dual(catalog, 0);
+    }
+
+    pub fn open(dir: &Path, entry: Entry, catalog: &Catalog) -> Result<Self, String> {
+        let _guard = lock_vault(dir)?;
+        Self::open_locked(dir, entry, catalog)
+    }
+
+    fn open_locked(dir: &Path, entry: Entry, catalog: &Catalog) -> Result<Self, String> {
+        if !valid_key(&entry.key) {
+            return Err("无效的数据源编号".into());
+        }
+        let path = dir.join(format!("{}.json", entry.key));
+        let mut data = Self::read(&path, catalog)?;
+        if data.entry.key != entry.key {
+            return Err("入库文件校验失败".into());
+        }
+        data.entry = entry;
+        let digest = plans_fingerprint(dir, &data.entry.key)?;
+        data.activate_revision(
+            dir,
+            catalog,
+            PlanRevision {
+                plans: data.merged_plans(dir)?,
+                digest,
+            },
+        );
+        Ok(data)
+    }
+}
+
+fn assign_roles(plans: &mut [Plan]) {
+    let mut primaries = HashSet::new();
+    for plan in plans {
+        if plan.role == PlanRole::Primary && !primaries.insert((&plan.hero, &plan.instance)) {
+            plan.role = PlanRole::Copy;
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PlanList<T = Vec<Plan>> {
+    plans: T,
+}
+
+pub fn saved(dir: &Path, key: &str) -> Result<(Vec<Plan>, bool), String> {
+    if !valid_key(key) {
+        return Err("无效的数据源编号".into());
+    }
+    match fs::read(dir.join(format!("{key}.plans"))) {
+        Ok(bytes) => {
+            if let Ok(list) = serde_json::from_slice::<PlanList>(&bytes) {
+                return Ok((list.plans, true));
+            }
+            let mut plans: Vec<Plan> = serde_json::from_slice(&bytes)
+                .or_else(|error| {
+                    if !bytes.windows(10).any(|token| token == br#""low_cost""#) {
+                        return Err(error);
+                    }
+                    let mut legacy: Vec<Value> = serde_json::from_slice(&bytes)?;
+                    for plan in &mut legacy {
+                        if let Some(goal) = plan.get_mut("goal").and_then(Value::as_object_mut) {
+                            goal.remove("low_cost");
+                        }
+                    }
+                    serde_json::from_value(Value::Array(legacy))
+                })
+                .map_err(|_| "配装库损坏")?;
+            // 旧方案若保存的是未封顶的原值，可直接拆分。已封顶的数据保留原溢出记录。
+            for plan in &mut plans {
+                if let Some(stats) = &mut plan.stats {
+                    let (panel, excess) = solver::split_stats(*stats);
+                    if panel != *stats {
+                        *stats = panel;
+                        plan.overflow.crit_rate = plan.overflow.crit_rate.max(excess.crit_rate);
+                        plan.overflow.crit_damage =
+                            plan.overflow.crit_damage.max(excess.crit_damage);
+                        plan.overflow.dual_attack =
+                            plan.overflow.dual_attack.max(excess.dual_attack);
+                    }
+                }
+            }
+            Ok((plans, false))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((Vec::new(), false)),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// 与落盘内容绑定，不能在后台任务返回后再读取可能已被其他进程更新的指纹。
+#[derive(Clone, Debug)]
+pub struct PlanRevision {
+    plans: Vec<Plan>,
+    digest: Option<String>,
+}
+
+impl Snapshot {
+    /// 导入确认期间索引、当前副本与方案必须使用同一个版本。
+    pub fn confirm(&self, dir: &Path) -> Result<(Vec<Entry>, PlanRevision), String> {
+        let _guard = lock_vault(dir)?;
+        let plans = self.merged_plans(dir)?;
+        let mut index = entries(dir)?;
+        if self.store_copy(dir, &mut index)? {
+            save_json(&dir.join("index.json"), &index)?;
+        }
+        let plans = collect(dir, &self.entry.key, plans, self.pending_plans())?;
+        let digest = plans_fingerprint(dir, &self.entry.key)?;
+        set_active(dir, &self.entry)?;
+        Ok((index, PlanRevision { plans, digest }))
+    }
+
+    pub fn collect_plans(
+        &mut self,
+        dir: &Path,
+        additions: &[Plan],
+    ) -> Result<PlanRevision, String> {
+        let _guard = lock_vault(dir)?;
+        let key = &self.entry.key;
+        if plans_fingerprint(dir, key)? != self.plans_digest {
+            return Err("配装库已在其他窗口或进程中变更，请刷新后再保存".into());
+        }
+        let plans = collect(dir, key, std::mem::take(&mut self.plans), additions)?;
+        Ok(PlanRevision {
+            plans,
+            digest: plans_fingerprint(dir, key)?,
+        })
+    }
+}
+
+fn collect(
+    dir: &Path,
+    key: &str,
+    mut plans: Vec<Plan>,
+    additions: &[Plan],
+) -> Result<Vec<Plan>, String> {
+    plans_path(dir, key)?;
+    let previous = plans.len();
+    for plan in additions {
+        if !plans.contains(plan) {
+            plans.push(plan.clone());
+        }
+    }
+    if plans.len() > previous {
+        assign_roles(&mut plans);
+        write_saved(dir, key, &plans)?;
+    }
+    Ok(plans)
+}
+
+fn plans_path(dir: &Path, key: &str) -> Result<PathBuf, String> {
+    if !valid_key(key) || !dir.join(format!("{key}.json")).is_file() {
+        return Err("库内副本已移除，请重新导入".into());
+    }
+    Ok(dir.join(format!("{key}.plans")))
+}
+
+fn apply_primary(mut plans: Vec<Plan>, mut plan: Plan) -> Vec<Plan> {
+    plan.role = PlanRole::Primary;
+    let mut primary = None;
+    let mut kept = 0;
+    plans.retain(|item| {
+        if item.role == PlanRole::Primary && item.same_unit(&plan) {
+            if primary.is_some() {
+                return false;
+            }
+            primary = Some(kept);
+        }
+        kept += 1;
+        true
+    });
+    if let Some(i) = primary {
+        plans[i] = plan;
+    } else {
+        plans.push(plan);
+    }
+    plans
+}
+
+#[cfg(test)]
+pub(crate) fn save_primary(
+    dir: &Path,
+    key: &str,
+    plans: Vec<Plan>,
+    plan: Plan,
+) -> Result<Vec<Plan>, String> {
+    let plans = apply_primary(plans, plan);
+    write_saved(dir, key, &plans)?;
+    Ok(plans)
+}
+
+pub fn save_primary_checked(
+    dir: &Path,
+    key: &str,
+    expected: Option<&str>,
+    plans: Vec<Plan>,
+    plan: Plan,
+) -> Result<Vec<Plan>, String> {
+    let plans = apply_primary(plans, plan);
+    write_saved_checked(dir, key, expected, &plans)?;
+    Ok(plans)
+}
+
+pub fn save_primaries_checked(
+    dir: &Path,
+    key: &str,
+    expected: Option<&str>,
+    mut plans: Vec<Plan>,
+    additions: Vec<Plan>,
+) -> Result<Vec<Plan>, String> {
+    for plan in additions {
+        plans = apply_primary(plans, plan);
+    }
+    write_saved_checked(dir, key, expected, &plans)?;
+    Ok(plans)
+}
+
+#[cfg(test)]
+pub(crate) fn save_copy(
+    dir: &Path,
+    key: &str,
+    mut plans: Vec<Plan>,
+    mut plan: Plan,
+) -> Result<Vec<Plan>, String> {
+    plan.role = PlanRole::Copy;
+    plans.push(plan);
+    write_saved(dir, key, &plans)?;
+    Ok(plans)
+}
+
+pub fn save_copy_checked(
+    dir: &Path,
+    key: &str,
+    expected: Option<&str>,
+    mut plans: Vec<Plan>,
+    mut plan: Plan,
+) -> Result<Vec<Plan>, String> {
+    plan.role = PlanRole::Copy;
+    plans.push(plan);
+    write_saved_checked(dir, key, expected, &plans)?;
+    Ok(plans)
+}
+
+pub fn plans_fingerprint(dir: &Path, key: &str) -> Result<Option<String>, String> {
+    if !valid_key(key) {
+        return Err("无效的数据源编号".into());
+    }
+    match fs::read(dir.join(format!("{key}.plans"))) {
+        Ok(bytes) => Ok(Some(format!("{:x}", Sha256::digest(&bytes)))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub fn write_saved_checked(
+    dir: &Path,
+    key: &str,
+    expected: Option<&str>,
+    plans: &[Plan],
+) -> Result<(), String> {
+    let _guard = lock_vault(dir)?;
+    let current = plans_fingerprint(dir, key)?;
+    if current.as_deref() != expected {
+        return Err("配装库已在其他窗口或进程中变更，请刷新后再保存".into());
+    }
+    write_saved(dir, key, plans)
+}
+
+pub fn write_saved(dir: &Path, key: &str, plans: &[Plan]) -> Result<(), String> {
+    let path = plans_path(dir, key)?;
+    save_json(&path, &PlanList { plans })
+}
+
+#[derive(Serialize, Deserialize)]
+struct PlanUndo<R = String, P = Vec<Plan>> {
+    revision: R,
+    plans: P,
+}
+
+fn plan_undo_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.plans.prev"))
+}
+
+#[derive(Debug)]
+pub struct CloudSyncResult {
+    pub entries: Vec<Entry>,
+    pub snapshot: Snapshot,
+    pub kept_copies: usize,
+    pub removed_units: usize,
+    pub unequipped_pieces: usize,
+    pub stored_units: usize,
+    pub stored_items: usize,
+}
+
+pub fn loadouts_folder() -> PathBuf {
+    crate::app::default_profile_path().with_file_name("gear-loadouts")
+}
+
+/// 一切以云同步为准：
+/// - 主配装与本地装备归属完全以云端快照覆盖；
+/// - 保留仍然有效的配装副本（`PlanRole::Copy`），并清理已售出装备槽位；
+/// - 云端已移除/卖掉的英雄及多号机同步从本地删除，其已穿戴装备自动卸下。
+pub fn sync_from_cloud(
+    vault_dir: &Path,
+    loadouts_dir: &Path,
+    cloud_path: &Path,
+    previous: Option<&Snapshot>,
+    catalog: &Catalog,
+) -> Result<CloudSyncResult, String> {
+    // 1. 直接以“纯云端”方式解析（不叠加本地 gear-loadouts，也不提前删除本地文件）。
+    let mut cloud = Snapshot::read_without_local(cloud_path, loadouts_dir, catalog)?;
+    let new_key = cloud.entry.key.clone();
+    cloud.entry.name = "cloud.json".into();
+    let names = roster::HeroNames::new(catalog);
+
+    // 指纹检查与写入共享同一把跨进程锁，网络拉取与解析在锁外完成。
+    let _guard = lock_vault(vault_dir)?;
+    let mut index = entries(vault_dir)?;
+    let active_path = vault_dir.join("active.json");
+    let active = storage::read_optional(&active_path)
+        .map_err(|e| e.to_string())?
+        .map(|bytes| serde_json::from_slice::<String>(&bytes).map_err(|_| "当前数据源记录损坏"))
+        .transpose()?;
+    let active_entry = match active.as_deref() {
+        Some(key) => Some(
+            index
+                .iter()
+                .find(|e| e.key == key)
+                .ok_or("当前数据源不在索引中")?,
+        ),
+        None => index.first(),
+    };
+    if let Some(prev) = previous
+        && valid_key(&prev.entry.key)
+        && (active_entry.is_none_or(|entry| entry.key != prev.entry.key)
+            || plans_fingerprint(vault_dir, &prev.entry.key)? != prev.plans_digest)
+    {
+        return Err("配装库已在其他窗口或进程中变更，请刷新后再同步".into());
+    }
+    let loaded_previous = if previous.is_none() {
+        active_entry
+            .cloned()
+            .map(|entry| Snapshot::open_locked(vault_dir, entry, catalog))
+            .transpose()?
+    } else {
+        None
+    };
+    let previous = previous.or(loaded_previous.as_ref());
+
+    let cloud_units: HashSet<(String, Option<String>)> = cloud
+        .inventory
+        .as_deref()
+        .map(|inv| {
+            inv.worn
+                .iter()
+                .map(|record| {
+                    let hero = names
+                        .resolve(&record.hero)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| record.hero.clone());
+                    (hero, record.instance.clone())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let stored_units = cloud
+        .inventory
+        .as_deref()
+        .map_or(0, |inv| inv.worn.iter().filter(|r| r.stored).count());
+    let stored_items = cloud
+        .inventory
+        .as_deref()
+        .map_or(0, |inv| inv.items.iter().filter(|p| p.stored).count());
+
+    let mut removed_units = 0usize;
+    let mut unequipped_pieces = 0usize;
+    let mut merged = std::mem::take(&mut cloud.plans);
+    for plan in &mut merged {
+        plan.role = PlanRole::Primary;
+    }
+    let cloud_signatures: HashSet<_> = merged
+        .iter()
+        .map(|p| (&p.hero, &p.instance, &p.pieces))
+        .collect();
+    let mut copies = Vec::new();
+
+    if let Some(prev) = previous {
+        let prev_owned: HashSet<&str> = prev.heroes.iter().map(String::as_str).collect();
+        let prev_plans = if prev.entry.key == new_key {
+            prev.plans
+                .iter()
+                .filter(|plan| plan.role == PlanRole::Copy)
+                .cloned()
+                .collect()
+        } else {
+            prev.merged_plans(vault_dir)?
+        };
+        if let Some(prev_inv) = prev.inventory.as_deref() {
+            let mut removed_records = Vec::new();
+            for record in &prev_inv.worn {
+                let hero_id = names
+                    .resolve(&record.hero)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| record.hero.clone());
+                if !cloud_units.contains(&(hero_id, record.instance.clone())) {
+                    removed_records.push(record);
+                }
+            }
+            removed_units = removed_records.len();
+            if !removed_records.is_empty() {
+                unequipped_pieces = prev_inv
+                    .items
+                    .iter()
+                    .filter(|piece| {
+                        !piece.owner.is_empty()
+                            && removed_records.iter().any(|record| {
+                                record.owns(piece)
+                                    || (record.instance.is_none()
+                                        && catalog
+                                            .heroes
+                                            .get(&record.hero)
+                                            .is_some_and(|hero| hero.matches_export(&piece.owner)))
+                            })
+                    })
+                    .count();
+            }
+        }
+        // 保留仍有效的配装副本；纯模拟（本地未拥有）副本也保留，已删除英雄/号机的副本同步清理；
+        // 副本中若包含已卖掉的装备，则清空对应槽位（6 件全失则移除该副本）。
+        for mut plan in prev_plans {
+            if plan.role != PlanRole::Copy {
+                continue;
+            }
+            let was_owned = prev_owned.contains(plan.hero.as_str());
+            if was_owned && !cloud_units.contains(&(plan.hero.clone(), plan.instance.clone())) {
+                continue;
+            }
+            for piece_id in &mut plan.pieces {
+                if !piece_id.is_empty() && !cloud.indices.contains_key(piece_id.as_str()) {
+                    piece_id.clear();
+                }
+            }
+            if plan.pieces.iter().all(String::is_empty) {
+                continue;
+            }
+            if !cloud_signatures.contains(&(&plan.hero, &plan.instance, &plan.pieces)) {
+                copies.push(plan);
+            }
+        }
+    }
+    let kept_copies = copies.len();
+    merged.append(&mut copies);
+
+    // 旧快照在新索引、方案和当前来源均提交前保持可读。任意一步出错都报告回滚状态。
+    let index_path = vault_dir.join("index.json");
+    let plans_file = vault_dir.join(format!("{new_key}.plans"));
+    let snapshot_file = vault_dir.join(format!("{new_key}.json"));
+    let local = loadouts_dir.join(format!("{new_key}.json"));
+    let _local_guard =
+        storage::lock_writer(&local.with_added_extension("lock")).map_err(|e| e.to_string())?;
+    let old_index = storage::read_optional(&index_path).map_err(|e| e.to_string())?;
+    let old_plans = storage::read_optional(&plans_file).map_err(|e| e.to_string())?;
+    let old_local = storage::read_optional(&local).map_err(|e| e.to_string())?;
+    let existed = snapshot_file.try_exists().map_err(|e| e.to_string())?;
+    let retired = previous.filter(|prev| {
+        prev.entry.key != new_key && prev.entry.name == "cloud.json" && valid_key(&prev.entry.key)
+    });
+    // 保持锁顺序为库、当前穿戴、被替换的穿戴。最后一个只在淘汰旧云端文件时需要。
+    let _retired_guard = retired
+        .map(|prev| {
+            storage::lock_writer(&loadouts_dir.join(format!("{}.json.lock", prev.entry.key)))
+        })
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    cloud.store_copy(vault_dir, &mut index)?;
+    if let Some(prev) = retired {
+        index.retain(|entry| entry.key != prev.entry.key);
+    }
+    let mut changed = Vec::with_capacity(4);
+    if !existed {
+        changed.push((&snapshot_file, None));
+    }
+    let commit = (|| -> Result<(), String> {
+        write_saved(vault_dir, &new_key, &merged)?;
+        changed.push((&plans_file, old_plans.as_deref()));
+        save_json(&index_path, &index)?;
+        changed.push((&index_path, old_index.as_deref()));
+        if let Some(bytes) = &old_local {
+            fs::remove_file(&local).map_err(|err| format!("清理本地覆盖失败：{err}"))?;
+            changed.push((&local, Some(bytes.as_slice())));
+        }
+        set_active(vault_dir, &cloud.entry)
+    })();
+    if let Err(mut reason) = commit {
+        for (path, old) in changed.into_iter().rev() {
+            let restored = match old {
+                Some(bytes) => storage::replace(path, bytes),
+                None => fs::remove_file(path),
+            };
+            if let Err(err) = restored {
+                reason.push_str(&format!("，回滚 {} 失败：{err}", path.display()));
+            }
+        }
+        return Err(reason);
+    }
+    if let Some(prev) = retired {
+        let key = &prev.entry.key;
+        for path in [
+            vault_dir.join(format!("{key}.json")),
+            vault_dir.join(format!("{key}.plans")),
+            plan_undo_path(vault_dir, key),
+            loadouts_dir.join(format!("{key}.json")),
+        ] {
+            if let Err(err) = fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!("云端同步已完成，未能清理 {}：{err}", path.display());
+            }
+        }
+    }
+    clear_plan_undo(vault_dir, &new_key);
+    cloud.activate(vault_dir, catalog, merged);
+
+    Ok(CloudSyncResult {
+        entries: index,
+        snapshot: cloud,
+        kept_copies,
+        removed_units,
+        unequipped_pieces,
+        stored_units,
+        stored_items,
+    })
+}
+
+pub fn save_plan_undo(dir: &Path, key: &str, revision: &str, plans: &[Plan]) {
+    if !valid_key(key) {
+        return;
+    }
+    if let Err(error) = save_json(&plan_undo_path(dir, key), &PlanUndo { revision, plans }) {
+        log::warn!("保存配装撤销记录失败：{error}");
+        clear_plan_undo(dir, key);
+    }
+}
+
+pub fn clear_plan_undo(dir: &Path, key: &str) {
+    if valid_key(key)
+        && let Err(error) = fs::remove_file(plan_undo_path(dir, key))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("清理撤销记录失败：{error}");
+    }
+}
+
+pub fn undo_plans(
+    dir: &Path,
+    key: &str,
+    revision: &str,
+    expected: Option<&str>,
+) -> Result<Option<Vec<Plan>>, String> {
+    if !valid_key(key) {
+        return Ok(None);
+    }
+    let _guard = lock_vault(dir)?;
+    if plans_fingerprint(dir, key)?.as_deref() != expected {
+        return Err("配装已被其他窗口修改，未覆盖新版本".into());
+    }
+    let path = plan_undo_path(dir, key);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let backup =
+        serde_json::from_slice::<PlanUndo>(&bytes).map_err(|_| "配装备份损坏，已保留原件")?;
+    if backup.revision != revision {
+        return Ok(None);
+    }
+    write_saved(dir, key, &backup.plans)?;
+    clear_plan_undo(dir, key);
+    Ok(Some(backup.plans))
+}
+
+pub fn remove_plan(
+    mut plans: Vec<Plan>,
+    saved_index: usize,
+) -> Result<(Vec<Plan>, Option<Plan>), String> {
+    if saved_index >= plans.len() {
+        return Err("配装方案不存在".into());
+    }
+    let removed = plans.remove(saved_index);
+    let promoted = if removed.role == PlanRole::Primary {
+        plans
+            .iter_mut()
+            .find(|plan| plan.same_unit(&removed) && plan.role == PlanRole::Copy)
+            .map(|plan| {
+                plan.role = PlanRole::Primary;
+                plan.clone()
+            })
+    } else {
+        None
+    };
+    Ok((plans, promoted))
+}
+
+pub fn promote_plan(mut plans: Vec<Plan>, mut chosen: Plan) -> Result<(Vec<Plan>, Plan), String> {
+    let old_primary = plans
+        .iter()
+        .position(|plan| plan.same_unit(&chosen) && plan.role == PlanRole::Primary);
+    let anchor = old_primary
+        .or_else(|| plans.iter().position(|plan| plan.same_unit(&chosen)))
+        .unwrap_or(plans.len())
+        .min(plans.len());
+    let previous = old_primary.map(|index| plans.remove(index));
+    chosen.role = PlanRole::Primary;
+    plans.insert(anchor.min(plans.len()), chosen.clone());
+    if let Some(mut old) = previous {
+        old.role = PlanRole::Copy;
+        let last = plans
+            .iter()
+            .rposition(|plan| plan.same_unit(&chosen))
+            .map_or(plans.len(), |index| index + 1);
+        plans.insert(last, old);
+    }
+    Ok((plans, chosen))
+}
+
+pub fn promote_copy(mut plans: Vec<Plan>, saved_index: usize) -> Result<(Vec<Plan>, Plan), String> {
+    if plans.get(saved_index).ok_or("配装方案不存在")?.role != PlanRole::Copy {
+        return Err("只有副本可以切换为主配装".into());
+    }
+    let chosen = plans.remove(saved_index);
+    promote_plan(plans, chosen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_roles_replace_primary_and_promote_first_copy_in_order() {
+        let root = std::env::temp_dir().join(format!("e7-plan-roles-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let key = "a".repeat(64);
+        save_json(&root.join(format!("{key}.json")), &json!({})).unwrap();
+        let plan = |tag: &str, hero: &str| Plan {
+            hero: hero.into(),
+            instance: None,
+            pieces: std::array::from_fn(|index| format!("{tag}-{index}")),
+            stats: None,
+            overflow: Overflow::default(),
+            goal: None,
+            role: PlanRole::Primary,
+        };
+        let first = save_primary(&root, &key, Vec::new(), plan("a", "c1001")).unwrap();
+        assert_eq!(first[0].role, PlanRole::Primary);
+        let with_copy_b = save_copy(&root, &key, first, plan("b", "c1001")).unwrap();
+        let with_copy_c = save_copy(&root, &key, with_copy_b, plan("c", "c1001")).unwrap();
+        let with_other = save_copy(&root, &key, with_copy_c, plan("x", "c1002")).unwrap();
+        assert_eq!(with_other.len(), 4);
+        assert_eq!(with_other[1].role, PlanRole::Copy);
+        assert_eq!(with_other[2].role, PlanRole::Copy);
+        let (switched, chosen) = promote_copy(with_other.clone(), 2).unwrap();
+        assert_eq!(chosen.pieces[0], "c-0");
+        assert_eq!(switched[0].pieces[0], "c-0");
+        assert_eq!(switched[0].role, PlanRole::Primary);
+        assert_eq!(switched[1].pieces[0], "b-0");
+        assert_eq!(switched[1].role, PlanRole::Copy);
+        assert_eq!(switched[2].pieces[0], "a-0");
+        assert_eq!(switched[2].role, PlanRole::Copy);
+        assert_eq!(switched[3].pieces[0], "x-0");
+        assert_eq!(switched[3].role, PlanRole::Copy);
+        let (remaining, promoted) = remove_plan(switched, 0).unwrap();
+        assert_eq!(promoted.unwrap().pieces[0], "b-0");
+        assert_eq!(remaining[0].pieces[0], "b-0");
+        assert_eq!(remaining[0].role, PlanRole::Primary);
+        assert_eq!(remaining[1].role, PlanRole::Copy);
+        let replaced = save_primary(&root, &key, with_other, plan("d", "c1001")).unwrap();
+        assert_eq!(replaced.len(), 4);
+        assert_eq!(replaced[0].pieces[0], "d-0");
+        assert_eq!(replaced[1].pieces[0], "b-0");
+        // Duplicate legacy primaries for the same unit are collapsed cleanly.
+        let mut dup = replaced.clone();
+        dup.push(plan("e", "c1001"));
+        let deduped = save_primary(&root, &key, dup, plan("f", "c1001")).unwrap();
+        assert_eq!(deduped.len(), 4);
+        assert_eq!(deduped[0].pieces[0], "f-0");
+        let (remaining, promoted) = remove_plan(replaced, 0).unwrap();
+        let promoted = promoted.unwrap();
+        assert_eq!(promoted.pieces[0], "b-0");
+        assert_eq!(promoted.role, PlanRole::Primary);
+        assert_eq!(remaining[0].pieces[0], "b-0");
+        assert_eq!(remaining[0].role, PlanRole::Primary);
+        assert_eq!(remaining[1].role, PlanRole::Copy);
+        assert_eq!(remaining[2].role, PlanRole::Copy);
+        let (remaining, removed_copy) = remove_plan(remaining, 1).unwrap();
+        assert!(removed_copy.is_none());
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].role, PlanRole::Primary);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn atlas_combines_explicit_and_equipped_heroes_but_excludes_build_targets() {
+        let catalog = Catalog::embedded().unwrap();
+        let path = std::env::temp_dir().join(format!("e7-atlas-{}.json", std::process::id()));
+        let doc = json!({
+            "heroes":[{"code":"c1001","id":"first"},{"code":"c1001","id":"second"}],
+            "artifacts":[{"code":"efk01","equippedById":"c1002"}],
+            "items": SLOT_KEYS.map(|slot| json!({
+                "id":slot, "gear":slot, "level":90, "enhance":15, "set":"SpeedSet",
+                "main":{"type":"Attack","value":525}, "substats":[], "equippedByName":"Jack-O"
+            })),
+            "builds":[{"code":"c2188","items":SLOT_KEYS}]
+        });
+        save_json(&path, &doc).unwrap();
+        let result = Snapshot::read(&path, &catalog);
+        fs::remove_file(path).unwrap();
+        let data = result.unwrap();
+        assert_eq!(data.heroes, ["c1001", "c1002", "c1130"]);
+        assert_eq!(
+            data.heroes,
+            roster::imported(&catalog, data.inventory.as_deref().unwrap())
+        );
+        assert_eq!(data.atlas.len(), catalog.heroes.len());
+        assert_eq!(data.atlas[..data.heroes.len()], data.heroes);
+        assert!(data.plans.iter().any(|plan| plan.hero == "c2188"));
+        assert!(data.plans.iter().any(|plan| plan.hero == "c1130"));
+    }
+
+    #[test]
+    fn atlas_and_outfits_prefer_hero_ids_and_share_unique_wearers() {
+        let catalog = Catalog::embedded().unwrap();
+        let path = std::env::temp_dir().join(format!("e7-wearers-{}.json", std::process::id()));
+        let doc = json!({
+            "heroes":[{"id":"c1005","name":"Mercedes"},{"code":"c1130","id":"jack"}],
+            "items": [
+                {"id":"weapon", "gear":"Weapon", "level":90, "enhance":15, "set":"SpeedSet",
+                    "main":{"type":"Attack","value":525}, "substats":[], "equippedByName":"Jack-O"},
+                {"id":"hat", "gear":"Helmet", "level":90, "enhance":15, "set":"SpeedSet",
+                    "main":{"type":"Health","value":100}, "substats":[], "equippedById":"c1005",
+                    "equippedByName":"Mercedes"}
+            ]
+        });
+        save_json(&path, &doc).unwrap();
+        let result = Snapshot::read(&path, &catalog);
+        fs::remove_file(path).unwrap();
+        let data = result.unwrap();
+        assert_eq!(data.heroes, ["c1005", "c1130"]);
+        assert_eq!(
+            data.heroes,
+            roster::imported(&catalog, data.inventory.as_deref().unwrap())
+        );
+        assert_eq!(data.plans.len(), 2);
+        assert!(
+            data.plans
+                .iter()
+                .any(|plan| plan.hero == "c1005" && plan.pieces[1] == "hat")
+        );
+        assert!(
+            data.plans
+                .iter()
+                .any(|plan| plan.instance.as_deref() == Some("jack") && plan.pieces[0] == "weapon")
+        );
+    }
+
+    #[test]
+    fn imported_outfits_are_complete_instance_scoped_and_idempotent() {
+        let catalog = Catalog::embedded().unwrap();
+        let root = std::env::temp_dir().join(format!("e7-worn-vault-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("source.txt");
+        let mut items = Vec::new();
+        for owner in ["a", "b", "partial", "ambiguous"] {
+            for slot in SLOT_KEYS
+                .into_iter()
+                .take(if owner == "partial" { 5 } else { 6 })
+            {
+                items.push(
+                    json!({"id":format!("{owner}-{slot}"),"gear":slot,"set":"SpeedSet",
+                    "level":90,"enhance":15,"main":{"type":"Attack","value":525},
+                    "substats":[],"equippedById":owner}),
+                );
+            }
+        }
+        let mut duplicate = items.last().unwrap().clone();
+        duplicate["id"] = json!("extra");
+        items.push(duplicate);
+        let ids = SLOT_KEYS.map(|slot| format!("a-{slot}"));
+        let equipment = SLOT_KEYS
+            .map(|slot| (slot, format!("b-{slot}")))
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        let doc = json!({"items":items,"heroes":[
+            {"code":"c1002","id":"a","artifact":"efk01","artifactLevel":0,"builds":[{"items":ids}]},
+            {"code":"c1002","id":"b","artifact":"efk01","artifactLevel":30},
+            {"code":"c1001","id":"partial"},{"code":"c1001","id":"ambiguous"},
+            {"code":"c1001","id":"explicit","equipment":equipment}
+        ]});
+        fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let snapshot = Snapshot::read(&file, &catalog).unwrap();
+        snapshot.store(&root).unwrap();
+        snapshot.store(&root).unwrap();
+        let reopened = Snapshot::open(&root, snapshot.entry.clone(), &catalog).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(snapshot.plans, reopened.plans);
+        assert_eq!(snapshot.heroes.len(), 2);
+        assert_eq!(snapshot.plans.iter().filter(|p| p.complete()).count(), 3);
+        assert!(
+            snapshot
+                .plans
+                .iter()
+                .any(|p| p.instance.as_deref() == Some("partial") && !p.complete())
+        );
+    }
+
+    #[test]
+    fn previous_plans_load_without_synthesizing_overflow() {
+        let plan: Plan = serde_json::from_value(json!({"hero":"c1001", "pieces":SLOT_KEYS,
+            "stats":[100.,100.,100.,100.,100.,350.,0.,0.]}))
+        .unwrap();
+        assert_eq!(plan.overflow, Overflow::default());
+        assert_eq!(plan.stats.unwrap()[4], 100.);
+    }
+
+    #[test]
+    fn source_order_survives_missing_selection_and_failed_deletion() {
+        let root = std::env::temp_dir().join(format!("e7-source-order-{}", std::process::id()));
+        let current = Entry {
+            key: "a".repeat(64),
+            name: "a.json".into(),
+        };
+        let other = Entry {
+            key: "b".repeat(64),
+            name: "b.json".into(),
+        };
+        save_json(&root.join("index.json"), &[&current, &other, &current]).unwrap();
+        let order = move_source(&root, &other.key, true).unwrap();
+        assert_eq!(order.len(), 2);
+        assert_eq!(last_source(&root, &order).as_ref(), Some(&current));
+        let blocked = root.join(format!("{}.json", current.key));
+        fs::create_dir(&blocked).unwrap();
+        assert!(remove_source(&root, &current.key).is_err());
+        assert_eq!(entries(&root).unwrap(), order);
+        assert_eq!(last_source(&root, &order), Some(current.clone()));
+        fs::remove_dir(blocked).unwrap();
+        let left = remove_source(&root, &current.key).unwrap();
+        assert_eq!(last_source(&root, &left).as_ref(), Some(&other));
+        assert!(remove_source(&root, &other.key).unwrap().is_empty());
+        assert!(!root.join("active.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_one_writer_can_commit_a_given_revision() {
+        let root = std::env::temp_dir().join(format!("e7-cas-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let key = "b".repeat(64);
+        fs::write(root.join(format!("{key}.json")), b"{}").unwrap();
+        let start = std::sync::Barrier::new(12);
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..12)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        write_saved_checked(&root, &key, None, &[])
+                    })
+                })
+                .collect();
+            let successes = writers
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .filter(Result::is_ok)
+                .count();
+            assert_eq!(successes, 1);
+        });
+        assert_eq!(
+            fs::read(root.join(format!("{key}.plans"))).unwrap(),
+            br#"{"plans":[]}"#
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retired_sort_is_ignored_only_in_saved_plans() {
+        let root = std::env::temp_dir().join(format!("e7-legacy-plan-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let legacy = json!({"low_cost":true, "minimum":[0,0,0,180,0,0,0,0]});
+        let plans = json!([{"hero":"c1001","pieces":SLOT_KEYS,"goal":legacy}]);
+        let key = "a".repeat(64);
+        save_json(&root.join(format!("{key}.plans")), &plans).unwrap();
+        let result = saved(&root, &key);
+        fs::remove_dir_all(root).unwrap();
+        let (plans, _) = result.unwrap();
+        assert_eq!(plans[0].goal.as_ref().unwrap().minimum[3], 180.);
+        assert!(
+            serde_json::to_value(&plans).unwrap()[0]["goal"]
+                .get("low_cost")
+                .is_none()
+        );
+        assert!(serde_json::from_value::<Goal>(legacy).is_err());
+        assert!(serde_json::from_value::<Goal>(json!({"typo":true})).is_err());
+    }
+
+    #[test]
+    fn vault_preserves_all_four_libraries_and_deduplicates_imports() {
+        let catalog = Catalog::embedded().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "e7-vault-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("inventory.txt");
+        let ids = SLOT_KEYS.map(|slot| format!("id-{slot}"));
+        let items:Vec<_>=SLOT_KEYS.iter().enumerate().map(|(index,slot)|json!({"id":ids[index],"ingameId":index+101,"gear":slot,"set":"SpeedSet","level":90,"enhance":15,"main":{"type":"Attack","value":525},"substats":[]})).collect();
+        let doc = json!({"heroes":[{"code":"c1001","id":"temp:c1001","temporary":true,"artifact":"efk01"},{"code":"c1001","artifact":"ef101","artifactLevel":0,"builds":[
+            {"items":ids,"atk":2200,"hp":15000,"def":900,"spd":180,"cr":112.5,"cd":400,"eff":11,"res":0,"dac":0.33},
+            {"items":["bad"]}]}],"items":items,"artifacts":[{"id":"loose","code":"ef101","level":"0","limitBreak":0}]});
+        fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let data = Snapshot::read(&file, &catalog).unwrap();
+        assert_eq!(data.heroes, ["c1001"]);
+        assert_eq!(data.indices.len(), 6);
+        assert_eq!(data.artifacts.len(), 2);
+        assert_eq!(data.artifacts[0].level, Some(0));
+        assert_eq!(data.artifacts[0].limit_break, Some(0));
+        assert_eq!(data.artifacts[1].limit_break, None);
+        assert_eq!(data.artifacts[1].level, Some(0));
+        assert_eq!(data.plans.len(), 2);
+        assert!(!data.plans[1].complete());
+        assert!(data.plans[1].pieces.iter().all(String::is_empty));
+        assert_eq!(&data.plans[0].stats.unwrap()[4..6], &[100., 350.]);
+        assert_eq!(
+            data.plans[0].overflow,
+            Overflow {
+                crit_rate: 12.5,
+                crit_damage: 50.,
+                dual_attack: 3.
+            }
+        );
+        assert_eq!(data.skipped, 1);
+        assert!(entries(&root).unwrap().is_empty());
+        data.store(&root).unwrap();
+        data.store(&root).unwrap();
+        assert_eq!(entries(&root).unwrap().len(), 1);
+        let mut saved = data.plans[0].clone();
+        saved.stats = Some([100., 100., 100., 100., 100., 350., 0., 0., 0.]);
+        saved.overflow.dual_attack = 0.;
+        saved.goal = Some(Goal::default());
+        let written = collect(
+            &root,
+            &data.entry.key,
+            vec![data.plans[1].clone()],
+            std::slice::from_ref(&saved),
+        )
+        .unwrap();
+        collect(&root, &data.entry.key, written, &[saved]).unwrap();
+        fs::remove_file(&file).unwrap();
+        let reopened = Snapshot::open(&root, data.entry.clone(), &catalog).unwrap();
+        assert_eq!(reopened.plans.len(), 2);
+        assert_eq!(reopened.plans[1].stats.unwrap()[8], BASE_DUAL);
+        assert_eq!(reopened.plans[1].overflow.crit_rate, 12.5);
+        assert_eq!(reopened.plans[1].overflow.crit_damage, 50.);
+        assert_eq!(reopened.artifacts.len(), 2);
+        assert_eq!(reopened.inventory.unwrap().items.len(), 6);
+        let legacy = json!([{"hero":"c1001", "pieces":ids,
+            "stats":[100.,100.,100.,100.,109.,367.,0.,0.]}]);
+        fs::write(
+            root.join(format!("{}.plans", data.entry.key)),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let reopened = Snapshot::open(&root, data.entry.clone(), &catalog).unwrap();
+        assert_eq!(&reopened.plans[0].stats.unwrap()[4..=5], &[100., 350.]);
+        assert_eq!(reopened.plans[0].overflow.crit_rate, 9.);
+        assert_eq!(reopened.plans[0].overflow.crit_damage, 17.);
+        fs::write(&file, br#"{"heroes":[{"name":"Jack-O"}]}"#).unwrap();
+        let heroes = Snapshot::read(&file, &catalog).unwrap();
+        assert_eq!(heroes.heroes, ["c1130"]);
+        assert!(
+            heroes.inventory.is_none() && heroes.artifacts.is_empty() && heroes.plans.is_empty()
+        );
+        heroes.store(&root).unwrap();
+        assert_eq!(entries(&root).unwrap().len(), 2);
+        remember_source(&root, &heroes.entry).unwrap();
+        let ordered = move_source(&root, &data.entry.key, true).unwrap();
+        assert_eq!(last_source(&root, &ordered).unwrap(), heroes.entry);
+        remember_source(&root, &data.entry).unwrap();
+        assert_eq!(ordered[0].key, data.entry.key);
+        assert_eq!(ordered, entries(&root).unwrap());
+        assert!(remove_source(&root, "../inventory").is_err());
+        remove_source(&root, &data.entry.key).unwrap();
+        assert_eq!(entries(&root).unwrap(), std::slice::from_ref(&heroes.entry));
+        assert_eq!(
+            last_source(&root, &entries(&root).unwrap()).unwrap(),
+            heroes.entry
+        );
+        assert!(file.exists() && !root.join(format!("{}.json", data.entry.key)).exists());
+        data.store(&root).unwrap();
+        let restored = Snapshot::open(&root, data.entry.clone(), &catalog).unwrap();
+        assert_eq!(restored.plans.len(), 3);
+        assert_eq!(restored.atlas.len(), catalog.heroes.len());
+        assert_eq!(restored.heroes, ["c1001"]);
+        fs::write(&file, b"{}").unwrap();
+        assert!(Snapshot::read(&file, &catalog).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cloud_sync_overwrites_primaries_keeps_copies_and_unequips_removed_units() {
+        let catalog = Catalog::embedded().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "e7-cloud-sync-vault-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vault_dir = root.join("vault");
+        let loadouts_dir = root.join("loadouts");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::create_dir_all(&loadouts_dir).unwrap();
+
+        let make_set = |tag: &str, owner: Option<&str>| -> Vec<Value> {
+            SLOT_KEYS
+                .iter()
+                .map(|slot| {
+                    let mut item = json!({
+                        "id": format!("{tag}-{slot}"),
+                        "gear": slot,
+                        "level": 90,
+                        "enhance": 15,
+                        "set": "SpeedSet",
+                        "main": {"type": "Attack", "value": 525},
+                        "substats": []
+                    });
+                    if let Some(o) = owner {
+                        item["equippedById"] = json!(o);
+                    }
+                    item
+                })
+                .collect()
+        };
+
+        // Previous local vault snapshot ("cloud.json"):
+        // - c1001 ("h1") wears set "a"
+        // - c1123 ("m1") wears set "b", c1123 ("m2") wears set "c" (will be deleted in cloud!)
+        // - c1002 ("s1") wears set "d" (will be deleted in cloud!)
+        let mut prev_items = Vec::new();
+        prev_items.extend(make_set("a", Some("h1")));
+        prev_items.extend(make_set("b", Some("m1")));
+        prev_items.extend(make_set("c", Some("m2")));
+        prev_items.extend(make_set("d", Some("s1")));
+        prev_items.extend(make_set("e", None));
+        let prev_doc = json!({
+            "heroes": [
+                {"code": "c1001", "id": "h1"},
+                {"code": "c1123", "id": "m1"},
+                {"code": "c1123", "id": "m2"},
+                {"code": "c1002", "id": "s1"}
+            ],
+            "items": prev_items
+        });
+        let prev_path = root.join("cloud.json");
+        save_json(&prev_path, &prev_doc).unwrap();
+        let mut prev_snap = Snapshot::read(&prev_path, &catalog).unwrap();
+        prev_snap.entry.name = "cloud.json".into();
+        prev_snap.store(&vault_dir).unwrap();
+        let old_key = prev_snap.entry.key.clone();
+        let mut prev_plans = prev_snap.plans.clone();
+        // Add a local copy for c1001 (survives, with 1 sold piece cleared!),
+        // a copy whose all 6 pieces were sold (dropped), a copy for deleted m2 (dropped),
+        // and a simulation copy for unowned c1130 (preserved).
+        let mut partial_sold_pieces = SLOT_KEYS.map(|s| format!("b-{s}"));
+        partial_sold_pieces[0] = "sold-weapon".into();
+        prev_plans.push(Plan {
+            hero: "c1001".into(),
+            instance: Some("h1".into()),
+            pieces: partial_sold_pieces,
+            stats: None,
+            overflow: Overflow::default(),
+            goal: Some(Goal::default()),
+            role: PlanRole::Copy,
+        });
+        prev_plans.push(Plan {
+            hero: "c1001".into(),
+            instance: Some("h1".into()),
+            pieces: SLOT_KEYS.map(|s| format!("sold-{s}")),
+            stats: None,
+            overflow: Overflow::default(),
+            goal: Some(Goal::default()),
+            role: PlanRole::Copy,
+        });
+        prev_plans.push(Plan {
+            hero: "c1123".into(),
+            instance: Some("m2".into()),
+            pieces: SLOT_KEYS.map(|s| format!("c-{s}")),
+            stats: None,
+            overflow: Overflow::default(),
+            goal: Some(Goal::default()),
+            role: PlanRole::Copy,
+        });
+        prev_plans.push(Plan {
+            hero: "c1130".into(),
+            instance: None,
+            pieces: SLOT_KEYS.map(|s| format!("e-{s}")),
+            stats: None,
+            overflow: Overflow::default(),
+            goal: Some(Goal::default()),
+            role: PlanRole::Copy,
+        });
+        write_saved(&vault_dir, &old_key, &prev_plans).unwrap();
+        remember_source(&vault_dir, &prev_snap.entry).unwrap();
+        prev_snap.activate(&vault_dir, &catalog, prev_plans);
+
+        // New cloud snapshot:
+        // - c1001 ("h1") swapped to set "e"
+        // - c1123 ("m1") still wears set "b"; m2 REMOVED!
+        // - c1002 ("s1") REMOVED!
+        // - c1118 ("w1") is in warehouse ("storage": true)!
+        // - set "a" moved to equipment storage ("storage": true)!
+        let mut cloud_items = Vec::new();
+        for mut item in make_set("a", None) {
+            item["storage"] = json!(true);
+            cloud_items.push(item);
+        }
+        cloud_items.extend(make_set("b", Some("m1")));
+        cloud_items.extend(make_set("c", None));
+        cloud_items.extend(make_set("d", None));
+        cloud_items.extend(make_set("e", Some("h1")));
+        let cloud_doc = json!({
+            "heroes": [
+                {"code": "c1001", "id": "h1"},
+                {"code": "c1123", "id": "m1"},
+                {"code": "c1118", "id": "w1", "storage": true}
+            ],
+            "items": cloud_items
+        });
+        save_json(&prev_path, &cloud_doc).unwrap();
+
+        let index_before = fs::read(vault_dir.join("index.json")).unwrap();
+        let plans_file = vault_dir.join(format!("{old_key}.plans"));
+        let good = fs::read(&plans_file).unwrap();
+        fs::write(&plans_file, b"{").unwrap();
+        assert!(sync_from_cloud(&vault_dir, &loadouts_dir, &prev_path, None, &catalog).is_err());
+        assert_eq!(fs::read(&plans_file).unwrap(), b"{");
+        assert_eq!(
+            fs::read(vault_dir.join("index.json")).unwrap(),
+            index_before
+        );
+        fs::write(&plans_file, &good).unwrap();
+        // 当前来源文件被系统占用时，测试真正进入提交后失败的回滚路径。
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let active = vault_dir.join("active.json");
+            let before = fs::read(&active).unwrap();
+            let locked = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&active)
+                .unwrap();
+            let result = sync_from_cloud(&vault_dir, &loadouts_dir, &prev_path, None, &catalog);
+            drop(locked);
+            assert!(result.is_err());
+            assert_eq!(fs::read(&active).unwrap(), before);
+            assert_eq!(fs::read(&plans_file).unwrap(), good);
+            assert_eq!(
+                fs::read(vault_dir.join("index.json")).unwrap(),
+                index_before
+            );
+            let attempted = format!("{:x}", Sha256::digest(fs::read(&prev_path).unwrap()));
+            assert!(!vault_dir.join(format!("{attempted}.json")).exists());
+            assert!(!vault_dir.join(format!("{attempted}.plans")).exists());
+        }
+        // 未传上次快照时，仍从当前来源保留副本。
+        let result =
+            sync_from_cloud(&vault_dir, &loadouts_dir, &prev_path, None, &catalog).unwrap();
+
+        assert_eq!(result.removed_units, 2); // m2 + s1
+        assert_eq!(result.unequipped_pieces, 12); // set c + set d
+        assert_eq!(result.kept_copies, 2); // c1001 partial copy + c1130 simulation copy (all-sold copy dropped!)
+        assert_eq!(result.stored_units, 1); // c1118 warehouse hero
+        assert_eq!(result.stored_items, 6); // set a in equip_storage
+        assert_eq!(result.entries.len(), 1); // replaced old cloud.json entry
+        assert_ne!(result.snapshot.entry.key, old_key);
+
+        let inv = result.snapshot.inventory.as_deref().unwrap();
+        // Deleted m2 and s1's gear must be unequipped!
+        assert!(
+            inv.items
+                .iter()
+                .filter(|p| p.id.starts_with("c-") || p.id.starts_with("d-"))
+                .all(|p| p.owner.is_empty())
+        );
+        // c1001 follows cloud (set e).
+        assert!(
+            inv.items
+                .iter()
+                .filter(|p| p.id.starts_with("e-"))
+                .all(|p| p.owner == "h1")
+        );
+        // c1118 is marked stored!
+        assert!(
+            inv.worn
+                .iter()
+                .any(|w| w.hero == "c1118" && w.instance.as_deref() == Some("w1") && w.stored)
+        );
+        // c1001 primary is overwritten with cloud (set e), copy has sold slot 0 cleared and slots 1..6 preserved!
+        assert!(result.snapshot.plans.iter().any(|p| {
+            p.hero == "c1001" && p.role == PlanRole::Primary && p.pieces[0] == "e-Weapon"
+        }));
+        assert!(result.snapshot.plans.iter().any(|p| {
+            p.hero == "c1001"
+                && p.role == PlanRole::Copy
+                && p.pieces[0].is_empty()
+                && p.pieces[1] == "b-Helmet"
+        }));
+        // Removed m2's copy is gone!
+        assert!(
+            !result
+                .snapshot
+                .plans
+                .iter()
+                .any(|p| p.hero == "c1123" && p.instance.as_deref() == Some("m2"))
+        );
+        // Unowned simulation copy (c1130) preserved!
+        assert!(
+            result
+                .snapshot
+                .plans
+                .iter()
+                .any(|p| p.hero == "c1130" && p.role == PlanRole::Copy)
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+}

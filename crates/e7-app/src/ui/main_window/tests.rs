@@ -1,0 +1,210 @@
+use super::*;
+
+pub(super) fn test_renderer() -> iced::Renderer {
+    use iced::advanced::renderer::Headless;
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(iced::Renderer::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.),
+            Some("tiny-skia"),
+        ))
+        .expect("初始化离屏渲染器")
+}
+
+#[test]
+fn preview_preserves_aspect_ratio_inside_bounds() {
+    use workspace::preview_dimensions;
+    assert_eq!(preview_dimensions(1920, 1080), (640, 360));
+    assert_eq!(preview_dimensions(1080, 1920), (270, 480));
+    assert_eq!(preview_dimensions(900, 900), (480, 480));
+    assert_eq!(preview_dimensions(2560, 1080), (640, 270));
+    assert_eq!(preview_dimensions(320, 240), (320, 240));
+    assert_eq!(preview_dimensions(1, 4096), (1, 480));
+}
+
+#[test]
+fn dialogs_stay_inside_main_window_and_clear_filters() {
+    let mut app = ShopBotApp::default();
+    let _ = app.update(Message::ShowLogDetails);
+    assert_eq!(app.panel, Some(Panel::Logs));
+    let _ = app.update(Message::FilterPanel("test".into()));
+    let _ = app.update(Message::Dismiss);
+    assert!(app.panel.is_none() && app.filter.is_empty());
+    let _ = app.update(Message::ShowWindowPicker);
+    assert_eq!(app.panel, Some(Panel::Windows));
+    assert!(app.overlay_window.is_none());
+}
+
+#[test]
+fn task_switch_clears_sale_authorization_and_logs_are_incremental() {
+    let mut app = ShopBotApp::default();
+    let _ = app.update(Message::ForgeMode(true));
+    let _ = app.update(Message::ToggleFakeMode(true));
+    let _ = app.update(Message::ForgeOption(ForgeSetting::Sell, true));
+    assert!(app.forge.sell.is_some());
+    let _ = app.update(Message::ToggleFakeMode(false));
+    assert!(app.forge.sell.is_none());
+    let mut state = RunnerShared::default();
+    state.logs.push(LogLine::now("测试".into()));
+    assert_eq!(state.take_snapshot().logs.len(), 1);
+    assert!(state.take_snapshot().logs.is_empty());
+}
+
+#[test]
+fn tabs_switch_immediately_and_preserve_purchase_targets() {
+    let mut app = ShopBotApp::default();
+    let _ = app.update(Message::CovenantTargetChanged("2".into()));
+    let _ = app.update(Message::ToggleFriendship(true));
+    for page in [Page::Gear, Page::Library, Page::Gear, Page::Stats] {
+        let _ = app.update(Message::SelectPage(page));
+        assert_eq!(app.page, page);
+        assert_eq!(
+            app.build_stop_conditions().covenant_target_purchases,
+            Some(2)
+        );
+        assert!(app.config.profile.buy_friendship);
+    }
+}
+
+#[test]
+fn navigation_stays_centered_across_pages_and_window_sizes() {
+    use iced::advanced::{Layout, layout::Limits, widget::Tree};
+
+    fn navigation(layout: Layout<'_>) -> Option<iced::Rectangle> {
+        if layout.children().len() == Page::ALL.len()
+            && layout
+                .children()
+                .all(|child| child.bounds().size() == Size::new(TAB_W, TAB_H))
+        {
+            return Some(layout.bounds());
+        }
+        layout.children().find_map(navigation)
+    }
+
+    let renderer = test_renderer();
+    let mut app = ShopBotApp::default();
+    for size in [
+        Size::new(1000., 680.),
+        Size::new(1220., 760.),
+        Size::new(1600., 900.),
+    ] {
+        let mut tree = Tree::empty();
+        for page in Page::ALL {
+            app.page = page;
+            let mut view = app.view_main();
+            tree.diff(view.as_widget());
+            let node =
+                view.as_widget_mut()
+                    .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+            let tabs = navigation(Layout::new(&node)).expect("navigation row");
+            assert_eq!(tabs.center_x(), size.width / 2., "{page:?}");
+            assert_eq!(tabs.y, 13., "{page:?}");
+        }
+    }
+}
+
+#[test]
+fn diagnostics_returns_from_window_picker_without_starting_a_check() {
+    let mut app = ShopBotApp::default();
+    assert_eq!(Page::ALL, [Page::Stats, Page::Gear, Page::Library]);
+    assert_eq!(Page::Library.label(), "资源库");
+    let _ = app.update(Message::ShowDiagnostics);
+    assert_eq!(app.panel, Some(Panel::Diagnostics));
+    assert!(!app.preview_busy && app.doctor_report.is_none());
+    let _ = app.show_panel(Panel::Windows);
+    let _ = app.show_panel(Panel::Windows);
+    assert_eq!(app.panel, Some(Panel::DiagnosticWindows));
+    let _ = app.update(Message::Dismiss);
+    assert_eq!(app.panel, Some(Panel::Diagnostics));
+    let _ = app.show_panel(Panel::Windows);
+    let _ = app.update(Message::SelectWindow(42));
+    assert_eq!(app.panel, Some(Panel::Diagnostics));
+    assert_eq!(app.selected_window, Some(42));
+    let _ = app.update(Message::Dismiss);
+    assert!(app.panel.is_none() && !app.preview_busy);
+    assert_eq!(app.page, Page::Stats);
+}
+
+#[test]
+fn displayed_budget_matches_limits_and_ignores_disabled_fields() {
+    let mut app = ShopBotApp::default();
+    let _ = app.update(Message::MaxRefreshesChanged("10".into()));
+    let _ = app.update(Message::MaxSkystonesChanged("14".into()));
+    assert_eq!(app.build_stop_conditions().refresh_budget(3), 4);
+    let _ = app.update(Message::MaxRefreshesChanged("0".into()));
+    assert_eq!(app.build_stop_conditions().refresh_budget(3), 0);
+    assert_eq!(app.build_stop_conditions().max_skystones, None);
+}
+
+/// 悬浮窗必须保持"深底浅字"，否则浅色主题下整窗文字不可见。
+///
+/// 这条测试存在的意义：`text_color` 看起来像冗余代码，容易被后来者"顺手清理"掉，
+/// 而后果是悬浮窗彻底看不见字——一个只有截图才能发现的回归。
+#[test]
+fn overlay_style_keeps_text_readable() {
+    let style = epic::overlay_style();
+
+    let background = match style.background {
+        Some(iced::Background::Color(color)) => color,
+        other => panic!("悬浮窗必须有纯色背景，实际 {other:?}"),
+    };
+    let foreground = style
+        .text_color
+        .expect("悬浮窗必须显式指定文字色，否则浅色主题下深字深底、整窗看不见字");
+
+    // 相对亮度（sRGB 系数）之差作为简易对比度指标。
+    let luminance = |color: iced::Color| 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+    let contrast = (luminance(foreground) - luminance(background)).abs();
+    assert!(
+        contrast > 0.4,
+        "悬浮窗文字与背景对比度不足（{contrast:.2}），文字会看不清"
+    );
+}
+
+/// 固定主题的文字色必须与背景形成足够对比。
+#[test]
+fn app_theme_palette_keeps_text_readable() {
+    let luminance = |color: iced::Color| 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+    let theme = epic::app_theme();
+    let palette = theme.palette();
+    let contrast = (luminance(palette.text) - luminance(palette.background)).abs();
+    assert!(
+        contrast > 0.4,
+        "固定主题的文字与背景对比度不足（{contrast:.2}）"
+    );
+}
+
+#[test]
+fn park_requests_are_idempotent_and_shop_only() {
+    let mut app = ShopBotApp {
+        is_running: true,
+        ..ShopBotApp::default()
+    };
+    app.shared.lock().unwrap().running = true;
+    for (fake, forge, expected) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        app.fake_mode = fake;
+        app.forge_mode = forge;
+        let _ = app.update(Message::TogglePark);
+        let _ = app.update(Message::TogglePark);
+        assert_eq!(app.shared.lock().unwrap().park_requested, expected);
+    }
+    app.shared.lock().unwrap().parked = true;
+    let _ = app.update(Message::TogglePark);
+    assert!(!app.shared.lock().unwrap().park_requested);
+}
+
+#[test]
+fn parked_blank_frame_cannot_reach_runner() {
+    for value in [0, 128, 255] {
+        let frame = ::image::RgbImage::from_pixel(320, 180, ::image::Rgb([value; 3]));
+        assert!(runner::check_park_frame(frame).is_err());
+    }
+    let frame = ::image::RgbImage::from_fn(320, 180, |x, y| ::image::Rgb([x as u8, y as u8, 127]));
+    assert!(runner::check_park_frame(frame).is_ok());
+}

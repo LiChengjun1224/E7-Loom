@@ -1,0 +1,698 @@
+mod accessories;
+mod analysis;
+pub mod baili;
+pub mod battle;
+mod branches;
+pub use branches::{Blend, Link, RankedBuild};
+pub mod capture;
+mod catalog;
+pub mod cloud;
+mod equipment;
+mod imprint;
+mod loadout;
+pub mod mcp;
+mod mechanics;
+pub mod roster;
+pub mod skills;
+mod solver;
+pub mod specialty;
+mod traits;
+pub use traits::{Tag, Tags};
+pub mod sync;
+pub mod vault;
+
+#[cfg(test)]
+pub use accessories::artifacts;
+pub use accessories::{Accessories, Accessory, Worn};
+pub use catalog::{Catalog, Hero};
+pub use imprint::{Imprint, ImprintChoice};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+pub(crate) use solver::set_shortage;
+pub use solver::{
+    Analysis, Build, ConversionHint, ConversionKind, Goal, Objective, Overflow, PLAN_LIMIT,
+    PLAN_LIMIT_MAX, PLAN_LIMIT_MIN, Style, analyze, effective_hp, solve,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const BASE_DUAL: f64 = 3.;
+pub const UNITY_BONUS: f64 = 8.;
+pub const DUAL_CAP: f64 = 30.;
+// 生效上限。超过后不再提高面板，并把溢出量计入有效分折减；当前穿戴只展示，不受筛选限制。
+pub const CRIT_CAPS: [f64; 2] = [100., 350.];
+pub const UNITY_SET: usize = 10;
+pub type Stats = [f64; 9];
+
+fn stat_array<T>(mut entries: Vec<T>, last: T) -> Result<[T; 9], &'static str> {
+    if entries.len() == 8 {
+        entries.push(last);
+    }
+    entries
+        .try_into()
+        .map_err(|_| "属性数组需要 9 项，兼容旧版 8 项")
+}
+
+fn read_stats<'de, D, T>(input: D) -> Result<[T; 9], D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    stat_array(Vec::deserialize(input)?, T::default()).map_err(serde::de::Error::custom)
+}
+
+fn hero_alias(name: &str) -> &str {
+    if name.eq_ignore_ascii_case("Jack-O") {
+        "Jack-O'"
+    } else if name.eq_ignore_ascii_case("Mercedes") || name == "玫勒赛德丝" {
+        // c0002 与 c1005 中英文同名。仅有名字时采用 Fribbels 参考表的编号。
+        "c0002"
+    } else {
+        name
+    }
+}
+
+impl Hero {
+    fn matches_export(&self, key: &str) -> bool {
+        // 已选实例的装备只能由穿戴记录认领，不能按英雄名同时认领。
+        self.instance.is_none() && self.matches_identity(key)
+    }
+
+    fn matches_identity(&self, key: &str) -> bool {
+        let key = hero_alias(key);
+        self.id == key || self.name == key || self.english.eq_ignore_ascii_case(key)
+    }
+}
+
+pub const LABELS: [&str; 9] = [
+    "攻击",
+    "生命",
+    "防御",
+    "速度",
+    "暴击",
+    "暴伤",
+    "命中",
+    "抗性",
+    "夹攻率",
+];
+pub const ROLES: [&str; 6] = [
+    "knight", "warrior", "assassin", "ranger", "mage", "manauser",
+];
+pub const SLOTS: [&str; 6] = ["武器", "头盔", "护甲", "项链", "戒指", "鞋子"];
+pub const MAIN_OPTIONS: [&[usize]; 3] = [
+    &[4, 5, 8, 9, 10, 0, 1, 2],
+    &[6, 7, 8, 9, 10, 0, 1, 2],
+    &[3, 8, 9, 10, 0, 1, 2],
+];
+
+#[cfg(windows)]
+pub fn browse(exports_only: bool) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let mut buffer = [0u16; 32768];
+    let filter: Vec<_> = if exports_only {
+        "百里 / Fribbels 装备导出\0*.txt;*.json\0\0"
+    } else {
+        "百里 / Fribbels 装备导出\0*.txt;*.json\0抓包文件\0*.pcap;*.pcapng\0百里离线英雄库\0*.apk\0\0"
+    }
+        .encode_utf16()
+        .collect();
+    let mut request = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: buffer.as_mut_ptr(),
+        nMaxFile: buffer.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut request) } == 0 {
+        return None;
+    }
+    Some(
+        std::ffi::OsString::from_wide(&buffer[..buffer.iter().position(|byte| *byte == 0)?]).into(),
+    )
+}
+
+#[cfg(not(windows))]
+pub fn browse(_exports_only: bool) -> Option<PathBuf> {
+    None
+}
+const SLOT_KEYS: [&str; 6] = ["Weapon", "Helmet", "Armor", "Necklace", "Ring", "Boots"];
+pub const ATTRS: [&str; 11] = [
+    "Attack",
+    "Health",
+    "Defense",
+    "Speed",
+    "CriticalHitChancePercent",
+    "CriticalHitDamagePercent",
+    "EffectivenessPercent",
+    "EffectResistancePercent",
+    "AttackPercent",
+    "HealthPercent",
+    "DefensePercent",
+];
+pub const SETS: [(&str, &str, u8); 24] = [
+    ("HealthSet", "生命", 2),
+    ("DefenseSet", "防御", 2),
+    ("AttackSet", "攻击", 4),
+    ("SpeedSet", "速度", 4),
+    ("CriticalSet", "暴击", 2),
+    ("HitSet", "命中", 2),
+    ("DestructionSet", "破灭", 4),
+    ("LifestealSet", "吸血", 4),
+    ("CounterSet", "反击", 4),
+    ("ResistSet", "抵抗", 2),
+    ("UnitySet", "夹攻", 2),
+    ("RageSet", "愤怒", 4),
+    ("ImmunitySet", "免疫", 2),
+    ("PenetrationSet", "穿透", 2),
+    ("RevengeSet", "复仇", 4),
+    ("InjurySet", "伤口", 4),
+    ("ProtectionSet", "守护", 4),
+    ("TorrentSet", "激流", 2),
+    ("ReversalSet", "逆袭", 4),
+    ("RiposteSet", "回击", 4),
+    ("WarfareSet", "开战", 4),
+    ("PursuitSet", "追击", 2),
+    ("WeakeningSet", "弱化", 4),
+    ("FervorSet", "全力", 2),
+];
+
+pub fn save_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    e7_core::storage::replace(path, &bytes).map_err(|e| format!("无法保存：{e}"))
+}
+
+#[derive(Clone, Debug)]
+pub struct GearStat {
+    pub index: usize,
+    pub amount: f64,
+    pub percent: bool,
+}
+
+impl GearStat {
+    fn key(&self) -> usize {
+        if self.percent && self.index < 3 {
+            self.index + 8
+        } else {
+            self.index
+        }
+    }
+}
+
+impl Serialize for GearStat {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl std::fmt::Display for GearStat {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} {}{}",
+            LABELS[self.index],
+            self.amount,
+            if self.percent { "%" } else { "" }
+        )
+    }
+}
+
+fn serialize_substats<S: serde::Serializer>(
+    stats: &[GearStat],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(
+        &stats
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" · "),
+    )
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Piece {
+    #[serde(skip)]
+    pub reforge: Option<Vec<f64>>,
+    #[serde(skip)]
+    pub mods: u8,
+    #[serde(skip)]
+    pub stored: bool,
+    #[serde(skip)]
+    stable: bool,
+    pub id: String,
+    pub model: Option<equipment::Model>,
+    pub slot: usize,
+    pub set: usize,
+    pub level: u16,
+    pub grade: u8,
+    pub enhance: u8,
+    pub main: GearStat,
+    #[serde(serialize_with = "serialize_substats")]
+    pub subs: Vec<GearStat>,
+    pub owner: String,
+    pub locked: bool,
+    #[serde(skip)]
+    values: [f64; 11],
+}
+
+fn identifier(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !text.trim().is_empty() && text != "0" => Some(text.clone()),
+        Value::Number(number) if number.as_u64() != Some(0) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+impl Piece {
+    fn grade(value: &Value) -> u8 {
+        ["rank", "grade", "quality", "rarity"]
+            .iter()
+            .filter_map(|key| identifier(&value[key]))
+            .find_map(|name| match name.trim().to_ascii_lowercase().as_str() {
+                "1" | "normal" | "common" | "普通" => Some(1),
+                "2" | "good" | "uncommon" | "优秀" | "高级" => Some(2),
+                "3" | "rare" | "稀有" => Some(3),
+                "4" | "heroic" | "英雄" => Some(4),
+                "5" | "epic" | "史诗" | "传说" => Some(5),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn equipment_score(&self) -> u32 {
+        let contribution = |stat: &GearStat, main: bool| {
+            let rates = if main {
+                [
+                    0.0498, 0.0093, 0.0844, 0.588, 0.435, 0.375, 0.4, 0.4, 0.4, 0.4, 0.4,
+                ]
+            } else {
+                [0.0972, 0.02, 0.135, 2., 1.6, 1.14, 1., 1., 1., 1., 1.]
+            };
+            stat.amount * rates[stat.key()]
+        };
+        (contribution(&self.main, true)
+            + self
+                .subs
+                .iter()
+                .map(|stat| contribution(stat, false))
+                .sum::<f64>())
+        .round() as u32
+    }
+
+    fn parse(value: &Value, index: usize) -> Option<Self> {
+        let slot = SLOT_KEYS.iter().position(|key| value["gear"] == *key)?;
+        let set = SETS.iter().position(|entry| value["set"] == entry.0)?;
+        let mut values = [0.; 11];
+        let mut stat = |entry: &Value| -> Option<GearStat> {
+            let attr = ATTRS.iter().position(|key| entry["type"] == *key)?;
+            let amount = entry["value"].as_f64()?;
+            if !(0.0..=10000.).contains(&amount) || values[attr] != 0. {
+                return None;
+            }
+            values[attr] = amount;
+            Some(GearStat {
+                index: attr % 8,
+                amount,
+                percent: attr >= 4,
+            })
+        };
+        let main = stat(&value["main"])?;
+        let substats = value["substats"].as_array()?;
+        if substats.len() > 4 {
+            return None;
+        }
+        let subs = substats.iter().map(&mut stat).collect::<Option<Vec<_>>>()?;
+        let id = identifier(&value["ingameId"])
+            .or_else(|| identifier(&value["id"]))
+            .unwrap_or_else(|| format!("#{}", index + 1));
+        let owner = [
+            "equippedByName",
+            "equippedById",
+            "equippedBy",
+            "equippedId",
+            "unitId",
+            "unit",
+        ]
+        .iter()
+        .find_map(|field| identifier(&value[field]))
+        .unwrap_or_default();
+        let locked = ["locked", "ingameLocked", "isLocked"].iter().any(|field| {
+            !matches!(&value[field], Value::Null | Value::Bool(false))
+                && value[field] != 0
+                && value[field] != "false"
+        });
+        Some(Self {
+            id,
+            reforge: Self::reforge_values(value, &main, &subs),
+            mods: substats.iter().enumerate().fold(0u8, |m, (i, stat)| {
+                if stat["modified"] == true || stat["modified"] == 1 {
+                    m | (1 << i)
+                } else {
+                    m
+                }
+            }),
+            stable: identifier(&value["ingameId"]).is_some(),
+            stored: value["storage"] == true || value["storage"] == 1,
+            model: equipment::resolve(value, slot),
+            slot,
+            set,
+            level: value["level"].as_u64()?.try_into().ok()?,
+            grade: Self::grade(value),
+            enhance: value["enhance"].as_u64()?.try_into().ok()?,
+            main,
+            subs,
+            values,
+            owner,
+            locked,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Inventory {
+    pub audit: analysis::Audit,
+    local: loadout::Local,
+    pub items: Vec<Piece>,
+    pub worn: Vec<Worn>,
+    pub skipped: usize,
+    pub path: PathBuf,
+}
+
+impl Inventory {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(32 * 1024 * 1024 + 1).read_to_end(&mut bytes))
+            .map_err(|_| "无法读取装备文件")?;
+        if bytes.len() > 32 * 1024 * 1024 {
+            return Err("装备文件超过 32 MiB".into());
+        }
+        let doc: Value =
+            serde_json::from_slice(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))
+                .map_err(|_| "请使用 Fribbels 导出的 JSON 或 gear.txt")?;
+        Self::from_export(path, &bytes, &doc)?
+            .ok_or_else(|| "没有可识别的装备或英雄穿戴记录".into())
+    }
+
+    pub(crate) fn from_export(
+        path: &Path,
+        bytes: &[u8],
+        doc: &Value,
+    ) -> Result<Option<Self>, String> {
+        let mut inventory = Self::parse_export(path, bytes, doc)?;
+        if let Some(data) = &mut inventory {
+            data.restore_owners()?;
+        }
+        Ok(inventory)
+    }
+
+    fn parse_export(path: &Path, bytes: &[u8], doc: &Value) -> Result<Option<Self>, String> {
+        Self::parse_export_with_local(path, bytes, doc, None)
+    }
+
+    fn parse_export_with_local(
+        path: &Path,
+        bytes: &[u8],
+        doc: &Value,
+        local: Option<loadout::Local>,
+    ) -> Result<Option<Self>, String> {
+        let list = doc["items"]
+            .as_array()
+            .or_else(|| doc.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let worn = Worn::read(doc, list);
+        let instances = worn
+            .iter()
+            .filter_map(|record| record.instance.as_deref())
+            .collect();
+        let (imported_artifacts, mut imported_owners) =
+            Self::imported_accessories(doc, list, &worn);
+        let mut audit = analysis::Audit {
+            imported_artifacts,
+            panel_rows: worn.iter().filter(|r| r.panel.is_some()).count(),
+            skill_rows: worn.iter().map(|r| r.skill_rows).sum(),
+            verified_skills: worn.iter().flat_map(|r| &r.skills).flatten().count(),
+            ..Default::default()
+        };
+        let mut ids = std::collections::HashSet::new();
+        let mut items: Vec<_> = list
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                if entry["main"]["value"].as_f64().is_some_and(|v| v <= 0.) {
+                    if let Some(p) = Piece::parse(entry, index) {
+                        audit.quarantined.insert(p.id);
+                    }
+                    audit.invalid_main += 1;
+                    return None;
+                }
+                let mut piece = Piece::parse(entry, index)?;
+                if piece.enhance > 15 || piece.subs.iter().any(|s| s.amount <= 0.) {
+                    audit.quarantined.insert(piece.id);
+                    return None;
+                }
+                audit.stored += usize::from(piece.stored);
+                audit.reforges += usize::from(piece.reforge.is_some());
+                audit.modified += usize::from(piece.mods != 0);
+                Worn::resolve_owner_code(&worn, &instances, entry, &mut piece);
+                Some(piece)
+            })
+            .filter(|piece| ids.insert(piece.id.clone()))
+            .collect();
+        let owners = Worn::equipment_owners(&worn);
+        for piece in &mut items {
+            if let Some(owner) = owners.get(&(piece.slot, piece.id.as_str()))
+                && (piece.owner.is_empty() || *owner == "归属冲突")
+            {
+                piece.owner = (*owner).to_owned();
+            }
+            if !piece.owner.is_empty()
+                && !instances.contains(piece.owner.as_str())
+                && !imported_owners.contains(&piece.owner)
+            {
+                imported_owners.insert(piece.owner.clone());
+            }
+        }
+        if items.is_empty()
+            && audit.imported_artifacts.is_empty()
+            && !worn.iter().any(Worn::has_accessory)
+        {
+            return Ok(None);
+        }
+        audit.invalid_other = list.len() - items.len() - audit.invalid_main;
+        audit.conflicts = items.iter().filter(|p| p.owner == "归属冲突").count();
+        imported_owners.retain(|owner| !instances.contains(owner.as_str()));
+        audit.imported_owners = Some(imported_owners);
+        let local = match local {
+            Some(local) => local,
+            None => loadout::Local::load(bytes)?,
+        };
+        Ok(Some(Self {
+            audit,
+            local,
+            skipped: list.len() - items.len(),
+            worn,
+            items,
+            path: path.to_owned(),
+        }))
+    }
+}
+
+pub fn cli(args: &[String]) -> Result<(), String> {
+    if matches!(args, [command] if command == "mcp") {
+        return mcp::serve();
+    }
+    let catalog = Catalog::load()?;
+    let output = match args {
+        [cmd, path, dest] if cmd == "snapshot" => {
+            let bytes = sync::read_limited(Path::new(path), 64 * 1024 * 1024)
+                .ok_or_else(|| "无法读取源文件或文件超过 64 MiB".to_string())?;
+            let doc: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let (mut converted, skipped) =
+                capture::convert_account_data(&doc["rawSnapshot"]["accountData"])?;
+            let input = doc["equipment"].as_array().ok_or("缺少百里装备清单")?;
+            let expected = input
+                .iter()
+                .filter_map(|row| row["equipUid"].as_str())
+                .collect::<std::collections::HashSet<_>>();
+            let ids_out = ["items", "artifacts", "exclusives"]
+                .into_iter()
+                .flat_map(|k| converted[k].as_array().into_iter().flatten())
+                .filter_map(|row| row["ingameId"].as_str().or_else(|| row["id"].as_str()))
+                .collect::<std::collections::HashSet<_>>();
+            if expected.len() != input.len() || expected != ids_out || skipped > 0 {
+                return Err("装备、神器或专属清单与快照不一致，未写入".into());
+            }
+            let ids = doc["heroes"]
+                .as_array()
+                .ok_or("缺少百里英雄清单")?
+                .iter()
+                .filter_map(|h| h["unitUid"].as_str())
+                .collect::<std::collections::HashSet<_>>();
+            let listed_temp = ids
+                .iter()
+                .filter(|id| id.starts_with("temp:"))
+                .copied()
+                .collect::<std::collections::HashSet<_>>();
+            let listed_normal = ids
+                .iter()
+                .filter(|id| !id.starts_with("temp:"))
+                .copied()
+                .collect::<std::collections::HashSet<_>>();
+            converted["heroes"].as_array_mut().unwrap().retain(|h| {
+                h["temporary"] == true
+                    || h["id"]
+                        .as_str()
+                        .is_some_and(|id| listed_normal.contains(id))
+            });
+            let heroes = converted["heroes"].as_array().unwrap();
+            let normal = heroes.iter().filter(|h| h["temporary"] != true).count();
+            let temps = heroes
+                .iter()
+                .filter(|h| h["temporary"] == true)
+                .filter_map(|h| h["id"].as_str())
+                .collect::<std::collections::HashSet<_>>();
+            if listed_normal.is_empty()
+                || normal != listed_normal.len()
+                || (!listed_temp.is_empty() && temps != listed_temp)
+            {
+                return Err("英雄清单与原始快照不一致".into());
+            }
+            let raw = serde_json::to_vec(&converted).map_err(|e| e.to_string())?;
+            let data =
+                Inventory::from_export(Path::new(dest), &raw, &converted)?.ok_or("快照没有装备")?;
+            let dest_path = Path::new(dest);
+            e7_core::storage::create_new(dest_path, &raw).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!("目标文件已存在：{}", dest_path.display())
+                } else {
+                    err.to_string()
+                }
+            })?;
+            json!({"converted":data.items.len(),"skipped":skipped,"audit":data.audit,"heroes":data.worn.len()})
+        }
+        [cmd, path] if cmd == "use-snapshot" || cmd == "check-snapshot" => {
+            let data = vault::Snapshot::read(Path::new(path), &catalog)?;
+            let inv = data.inventory.as_ref().ok_or("未包含库存")?;
+            if inv.items.is_empty() || data.heroes.is_empty() {
+                return Err("空库存".into());
+            }
+            let mut restored = 0;
+            let mut matching = 0;
+            let mut skills = [0usize; 3];
+            let mut attached = [0usize; 3];
+            let full = data.plans.iter().filter(|p| p.complete()).count();
+            for plan in data.plans.iter().filter(|p| p.complete()) {
+                let Some(mut hero) = catalog.heroes.get(&plan.hero).cloned() else {
+                    continue;
+                };
+                hero.instance.clone_from(&plan.instance);
+                let mut goal = vault::Plan::imported_goal(&hero, inv);
+                let Some(build) = inv.restore_build(&hero, &goal, &plan.pieces, &data.indices)
+                else {
+                    continue;
+                };
+                restored += 1;
+                if build.accessories.artifact.is_some() {
+                    attached[0] += 1;
+                }
+                if build.accessories.exclusive_value.is_some() {
+                    attached[1] += 1;
+                }
+                if build.imprint.is_some() {
+                    attached[2] += 1;
+                }
+                if inv.current_build(&hero).is_some_and(|b| {
+                    b.stats == build.stats
+                        && b.pieces.iter().zip(&plan.pieces).all(|(p, id)| p.id == *id)
+                }) {
+                    matching += 1;
+                }
+                goal.battle.template = true;
+                for n in 1..=3 {
+                    if goal
+                        .formula(inv, &hero, n)
+                        .is_some_and(|f| f.estimate(&build) > 0.)
+                    {
+                        skills[n as usize - 1] += 1;
+                    }
+                }
+            }
+            if cmd == "use-snapshot" {
+                if restored != full
+                    || matching != restored
+                    || inv.skipped > 0
+                    || inv.audit.conflicts > 0
+                {
+                    return Err("配装、穿戴或库存校验未通过，未切换".into());
+                }
+                let dir = vault::folder();
+                data.store(&dir)?;
+                let active = vault::Snapshot::open(&dir, data.entry.clone(), &catalog)?;
+                let inventory = active.inventory.as_deref().ok_or("未包含库存")?;
+                mcp::switch_inventory(inventory)?;
+                vault::remember_source(&dir, &data.entry)?;
+                sync::Source::library().remember()?;
+            }
+            json!({"items":inv.items.len(),"heroes":data.heroes.len(),"artifacts":data.artifacts.len(),"plans":data.plans.len(),"full":full,"restored":restored,"matching":matching,"attached":attached,"skill_counts":skills,"audit":inv.audit})
+        }
+        [cmd, path] if cmd == "audit" => Inventory::load(Path::new(path))?.audit_report(&catalog),
+        [cmd] if cmd == "heroes" => {
+            json!({"date":catalog.date,"complete":catalog.complete(),"heroes":catalog.heroes,"stat_order":LABELS,"sets":SETS})
+        }
+        [cmd, rest @ ..] if cmd == "update" && rest.len() <= 1 => {
+            let (updated, status) = catalog.update(rest.first().map(Path::new))?;
+            json!({"status":status,"date":updated.date,"total":updated.heroes.len(),"complete":updated.complete()})
+        }
+        [cmd, path, id, rest @ ..] if cmd == "solve" && rest.len() <= 1 => {
+            let hero = catalog.heroes.get(id).ok_or("未知英雄 ID")?;
+            let goal = rest
+                .first()
+                .map(|input| serde_json::from_str::<Goal>(input))
+                .transpose()
+                .map_err(|error| error.to_string())?
+                .unwrap_or_default();
+            let inventory = Inventory::load(Path::new(path))?;
+            let results = solve(&inventory, hero, &goal)?;
+            let damage = goal
+                .damage_skill
+                .and_then(|n| goal.formula(&inventory, hero, n))
+                .map(|formula| {
+                    results
+                        .iter()
+                        .map(|plan| formula.estimate(plan))
+                        .collect::<Vec<_>>()
+                });
+            json!({"damage_estimates":damage,"hero":hero,"goal":goal,"style":goal.style.unwrap_or_else(||hero.recommended()),"skipped":inventory.skipped,"stat_order":LABELS,"slots":SLOTS,"results":results})
+        }
+        [cmd, path] if cmd == "capture" && path == "pull" => report_json(&capture::finish_pull()?),
+        [cmd, path] if cmd == "capture" => {
+            report_json(&capture::finish_capture(Path::new(path), "pcap-file")?)
+        }
+        [cmd, path] if cmd == "cloud" && path == "sync" => report_json(&cloud::sync()?),
+        _ => {
+            return Err(
+                "gear heroes | gear update [百里助手.apk] | gear capture <抓包.pcap> | gear capture pull | gear cloud sync | gear solve <gear.txt> <英雄ID> [目标JSON]"
+                    .into(),
+            );
+        }
+    };
+    println!("{output}");
+    Ok(())
+}
+
+fn report_json(report: &capture::Report) -> Value {
+    json!({
+        "heroes": report.heroes,
+        "items": report.items,
+        "artifacts": report.artifacts,
+        "exclusives": report.exclusives,
+        "skipped": report.skipped,
+        "notes": report.notes,
+        "output": report.path,
+    })
+}

@@ -1,0 +1,27 @@
+# GraphFlow 本地图谱缓存（可重建，体积十几 MB）
+graphflow-out/
+.graphflow/
+.graphflow-cache/
+
+# 便携发布包产物（体积大、可随时用 scripts/build_rust_release.py 重出）
+release/
+
+# 编译产物
+target/
+local-resources/
+
+# 本地编辑器 / 智能体配置
+.claude/
+
+# Python 字节码缓存
+__pycache__/
+*.py[cod]
+
+# 运行期失败截图与元数据
+failures/
+crates/e7-vision/failures/
+
+# 客户端提取的离线资源包（不开源分发，本地构建可选；可用 scripts/collect_gear_art.ps1 生成）
+assets/ui/gear-art.zip
+assets/ui/skill-art.zip
+assets/ui/effect-art.zip

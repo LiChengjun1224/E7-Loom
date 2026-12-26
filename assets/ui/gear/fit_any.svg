@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke-linejoin="round">
+  <title>不限</title>
+  <path id="loop" d="M32 32C25 22 22 18 16 18C2 18 2 46 16 46C27 46 37 18 48 18C62 18 62 46 48 46C42 46 39 42 32 32Z" stroke="#14161b" stroke-width="13"/>
+  <path d="M32 32C25 22 22 18 16 18C2 18 2 46 16 46C27 46 37 18 48 18C62 18 62 46 48 46C42 46 39 42 32 32Z" stroke="#fff" stroke-width="8"/>
+</svg>

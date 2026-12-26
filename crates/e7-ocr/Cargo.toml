@@ -1,0 +1,10 @@
+[package]
+name = "e7-ocr"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic"] }

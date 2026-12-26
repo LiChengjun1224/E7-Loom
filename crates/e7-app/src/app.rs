@@ -1,0 +1,60 @@
+use std::path::PathBuf;
+
+use e7_core::config::BotConfig;
+
+pub fn gear_file() -> Option<PathBuf> {
+    let mut args = std::env::args_os().skip(1);
+    let path = PathBuf::from(args.next()?);
+    let extension = path.extension()?;
+    (args.next().is_none()
+        && ["txt", "json"]
+            .iter()
+            .any(|ext| extension.eq_ignore_ascii_case(ext))
+        && path.is_file())
+    .then_some(path)
+}
+
+/// 默认配置文件路径
+pub fn default_profile_path() -> PathBuf {
+    if let Ok(val) = std::env::var("E7_SHOP_BOT_PROFILE") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs_or_home().join(".e7-shop-bot").join("profile.json")
+}
+
+fn dirs_or_home() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            return PathBuf::from(profile);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home);
+    }
+    PathBuf::from(".")
+}
+
+/// 加载配置
+pub fn load_config() -> BotConfig {
+    let path = default_profile_path();
+    if path.exists() || path.with_extension("json.bak").exists() {
+        match e7_core::config::load_profile(&path) {
+            Ok(config) => return config,
+            Err(e) => {
+                log::warn!("配置文件加载失败，使用默认配置: {e}");
+            }
+        }
+    }
+    BotConfig::default()
+}
+
+pub const REOPEN_GUI: &str = "--reopen-gui";
+
+/// 重启只恢复界面参数，不进入命令行自动化入口。
+pub fn launch_gui(open_overlay: bool, restart: Option<&str>) -> Result<(), String> {
+    crate::ui::run(load_config(), open_overlay, restart)
+}
