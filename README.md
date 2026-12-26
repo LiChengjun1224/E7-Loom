@@ -13,8 +13,6 @@
 - **安装版（推荐）**：`E7-Loom-*-windows-x64-setup.exe` —— 一键安装，带开始菜单 / 桌面快捷方式与卸载项（免管理员权限）。
 - **便携版**：`E7-Loom-*-windows-x64.zip` —— 解压后双击 `e7-shop-bot.exe` 直接运行。
 
-> 发行包由 GitHub Actions 基于本仓库直接构建，已内置完整英雄头像、装备、神器、专属、技能与状态图标，**下载即享完整体验**。
-
 ---
 
 ## 核心特色：智能配装器
@@ -99,8 +97,6 @@ cargo build --release --locked -p e7-app
 cargo test --locked --workspace --exclude e7-ocr
 python scripts/build_rust_release.py      # 打便携包 ZIP
 ```
-
-> 仓库已包含 `assets/ui/{gear,skill,effect}-art.zip` 离线图标包，`crates/e7-app/build.rs` 会在编译时自动嵌入。如需更新图标，可使用 `scripts/collect_gear_art.ps1` 重新生成。
 
 ## 进阶文档
 
