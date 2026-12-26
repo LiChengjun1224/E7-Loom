@@ -27,12 +27,23 @@ jobs:
         run: |
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           if (-not $tag) { throw "Missing release tag" }
+          $ver = $tag.TrimStart("v")
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "asset=E7-Loom-$tag-windows-x64.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip=E7-Loom-$tag-windows-x64.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_base=E7-Loom-$tag-windows-x64-setup" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup=E7-Loom-$tag-windows-x64-setup.exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - uses: actions/checkout@v4
         with:
           ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Checkout workflow packaging script
+        uses: actions/checkout@v4
+        with:
+          path: packaging
+          sparse-checkout: |
+            scripts/installer.iss
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -44,10 +55,43 @@ jobs:
         shell: pwsh
         run: |
           python scripts/build_rust_release.py
-          $asset = "${{ steps.meta.outputs.asset }}"
-          Copy-Item "release/e7-shop-bot-rs-portable.zip" "release/$asset" -Force
-          $hash = (Get-FileHash "release/$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $asset" | Set-Content -Path "release/$asset.sha256" -Encoding ascii -NoNewline
+          $zip = "${{ steps.meta.outputs.zip }}"
+          Copy-Item "release/e7-shop-bot-rs-portable.zip" "release/$zip" -Force
+          $hash = (Get-FileHash "release/$zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content -Path "release/$zip.sha256" -Encoding ascii -NoNewline
+
+      - name: Build Windows installer (.exe) with Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found" }
+
+          python -m pip install --quiet pillow
+          $ico = Join-Path $PWD "release\app_icon.ico"
+          python -c "from PIL import Image; im=Image.open('assets/ui/app_icon.png').convert('RGBA'); im.save(r'$ico', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+
+          $iss = if (Test-Path "scripts/installer.iss") { "scripts/installer.iss" } else { "packaging/scripts/installer.iss" }
+          $srcDir = Join-Path $PWD "release\e7-shop-bot-rs-portable"
+          $outDir = Join-Path $PWD "release"
+          & $iscc `
+            "/DMyAppVersion=${{ steps.meta.outputs.version }}" `
+            "/DMySourceDir=$srcDir" `
+            "/DMyOutputDir=$outDir" `
+            "/DMyOutputBaseFilename=${{ steps.meta.outputs.setup_base }}" `
+            "/DMyIconFile=$ico" `
+            $iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with $LASTEXITCODE" }
+
+          $setup = "${{ steps.meta.outputs.setup }}"
+          $hash = (Get-FileHash "release/$setup" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $setup" | Set-Content -Path "release/$setup.sha256" -Encoding ascii -NoNewline
 
       - name: Upload assets to GitHub Release
         shell: pwsh
@@ -55,9 +99,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
-          $asset = "${{ steps.meta.outputs.asset }}"
+          $zip = "${{ steps.meta.outputs.zip }}"
+          $setup = "${{ steps.meta.outputs.setup }}"
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
             gh release create $tag --title "E7-Loom $tag" --generate-notes
           }
-          gh release upload $tag "release/$asset" "release/$asset.sha256" --clobber
+          gh release upload $tag `
+            "release/$zip" "release/$zip.sha256" `
+            "release/$setup" "release/$setup.sha256" `
+            --clobber

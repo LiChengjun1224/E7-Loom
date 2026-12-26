@@ -8,9 +8,12 @@
 
 ## 下载使用
 
-前往 **[Releases 最新版本](https://github.com/3352152798/E7-Loom/releases/latest)** 下载 `E7-Loom-*-windows-x64.zip`（附 `.sha256` 校验文件），解压后双击 `e7-shop-bot.exe` 即可运行，无需安装 Python 或其他运行时。
+前往 **[Releases 最新版本](https://github.com/3352152798/E7-Loom/releases/latest)** 按需下载（均附 `.sha256` 校验文件），无需安装 Python 或其他运行时：
 
-> 发行便携包由 GitHub Actions 基于本开源仓库直接构建，**不包含**游戏客户端提取的离线图标包（`gear-art.zip`、`skill-art.zip`、`effect-art.zip`）。全部核心功能均可正常使用；如需显示英雄/装备/技能图标，可按文末「从源码构建」使用 `scripts/collect_gear_art.ps1` 在本地生成。
+- **安装版（推荐）**：`E7-Loom-*-windows-x64-setup.exe` —— 一键安装，带开始菜单 / 桌面快捷方式与卸载项（免管理员权限）。
+- **便携版**：`E7-Loom-*-windows-x64.zip` —— 解压后双击 `e7-shop-bot.exe` 直接运行。
+
+> 发行包由 GitHub Actions 基于本开源仓库直接构建，**不包含**游戏客户端提取的离线图标包（`gear-art.zip`、`skill-art.zip`、`effect-art.zip`）。全部核心功能均可正常使用；如需显示英雄/装备/技能图标，可按文末「从源码构建」使用 `scripts/collect_gear_art.ps1` 在本地生成。
 
 ---
 
