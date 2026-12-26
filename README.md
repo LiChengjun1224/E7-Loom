@@ -1,5 +1,8 @@
 # E7-Loom（Orbis · 第七史诗助手）
 
+[![CI](https://github.com/3352152798/E7-Loom/actions/workflows/ci.yml/badge.svg)](https://github.com/3352152798/E7-Loom/actions/workflows/ci.yml)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
+
 基于 Rust 与 `iced` 构建的《第七史诗》（Epic Seven）Windows 桌面辅助与配装工具，提供离线智能配装、资源库管理、伤害试算、秘密商店自动刷新、阿蒂娜的铁匠之路自动化与本地 MCP 服务。
 
 ![主界面预览](docs/ui-main.png)
