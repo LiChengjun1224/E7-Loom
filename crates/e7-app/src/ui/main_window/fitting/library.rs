@@ -317,6 +317,7 @@ impl State {
         Facets {
             tab: self.tab,
             filters: &self.filters,
+            open: self.open_facet,
             toggle: |slot| message(Command::FacetMenu(slot)),
             choose: |slot, value| message(Command::Facet(slot, value)),
             clear: message(Command::Clear),
@@ -327,6 +328,7 @@ impl State {
 pub(super) struct Facets<'a> {
     pub tab: usize,
     pub filters: &'a [Selection],
+    pub open: Option<usize>,
     pub toggle: fn(usize) -> Message,
     pub choose: fn(usize, String) -> Message,
     pub clear: Message,
@@ -385,11 +387,24 @@ impl Facets<'_> {
             face = face
                 .push(Space::new().width(Length::Fill))
                 .push(glyph('\u{e071}', 13.).color(epic::SUBTLE));
+            let is_open = self.open == Some(slot);
+            let wide_menu = matches!((self.tab, slot), (1, 1) | (3, 4));
             let face = button(face)
                 .width(self.width())
+                .height(FACET_HEIGHT)
                 .padding([0, 10])
                 .on_press((self.toggle)(slot))
-                .style(|_, status| epic::button_style(ButtonKind::Secondary, status));
+                .style(move |_, status| {
+                    let mut style = epic::button_style(ButtonKind::Secondary, status);
+                    if is_open {
+                        style.border.color = epic::BORDER_HI;
+                        if !wide_menu {
+                            style.border.radius.bottom_left = 0.;
+                            style.border.radius.bottom_right = 0.;
+                        }
+                    }
+                    style
+                });
             let face: Element<'static, Message> = if count > 1 {
                 let items: Vec<_> = self.filters[slot].iter().cloned().collect();
                 tooltip(
@@ -416,9 +431,9 @@ impl Facets<'_> {
             button(
                 row![glyph('\u{e148}', 14.), text(clear_label).size(13)]
                     .spacing(6)
-                    .height(FACET_HEIGHT)
                     .align_y(Center),
             )
+            .height(FACET_HEIGHT)
             .padding([0, 10])
             .on_press(self.clear.clone())
             .style(|_, status| epic::button_style(ButtonKind::Secondary, status)),
@@ -570,9 +585,15 @@ impl Facets<'_> {
         Some(
             container(body)
                 .width(self.width())
-                .padding(1)
+                .padding(iced::Padding {
+                    top: 0.,
+                    right: 1.,
+                    bottom: 1.,
+                    left: 1.,
+                })
                 .style(|theme| {
                     let mut style = epic::well_style(theme);
+                    style.border.color = epic::BORDER_HI;
                     style.border.radius = 0.into();
                     style
                 })

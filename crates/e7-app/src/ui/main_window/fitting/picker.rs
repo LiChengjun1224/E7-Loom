@@ -404,6 +404,7 @@ impl ShopBotApp {
         let facets = library::Facets {
             tab: 0,
             filters: &state.filters,
+            open: state.open,
             toggle: |slot| message(Command::Toggle(slot)),
             choose: |slot, value| message(Command::Choose(slot, value)),
             clear: message(Command::Clear),
@@ -423,7 +424,7 @@ impl ShopBotApp {
             .id("panel-search")
             .on_input(|query| message(Command::Search(query)))
             .style(epic::input_style)
-            .padding([8, 10])
+            .padding([7, 10])
             .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(18.)))
             .size(13);
         if let [(hero, owned)] = heroes.as_slice() {
@@ -563,9 +564,9 @@ impl ShopBotApp {
                 [6, 8],
             ));
         }
-        let mut layout = column![heading, search_bar, content]
-            .spacing(12)
-            .padding([18, 22]);
+        // 将筛选栏与结果层包进零间距列，确保下拉菜单紧贴按钮底边（grid 自带 top 间距）。
+        let body = column![search_bar, content].height(Length::Fill);
+        let mut layout = column![heading, body].spacing(12).padding([18, 22]);
 
         if state.batch {
             let select_all_label = if all_visible_selected {
@@ -861,15 +862,29 @@ mod tests {
         let bounds = layout.bounds();
         assert!(bounds.width <= size.width + 0.5);
         assert!(bounds.height <= size.height + 0.5);
-        // MouseArea forwards its child container's layout node directly, so child(0) is the column.
+        // MouseArea forwards its child container's layout node directly, so child(0) is the column:
+        // heading, zero-gap filter+content group, footer.
         let col = layout.child(0);
-        assert_eq!(col.children().count(), 4);
+        assert_eq!(col.children().count(), 3);
         let header = col.child(0).bounds();
-        let filter_row = col.child(1).bounds();
-        let grid = col.child(2).bounds();
-        let footer = col.child(3).bounds();
+        let body = col.child(1);
+        let filter_row = body.child(0).bounds();
+        let grid = body.child(1).bounds();
+        let footer = col.child(2).bounds();
         assert!(header.y + header.height <= filter_row.y + 0.5);
-        assert!(filter_row.y + filter_row.height <= grid.y + 0.5);
+        assert!(
+            (filter_row.y + filter_row.height - grid.y).abs() <= 0.5,
+            "dropdown results must sit flush under filter bar: filter bottom={}, grid top={}",
+            filter_row.y + filter_row.height,
+            grid.y
+        );
+        let first_facet = body.child(0).child(0).child(0).bounds();
+        assert!(
+            (first_facet.y + first_facet.height - (filter_row.y + filter_row.height)).abs() <= 0.5,
+            "facet button bottom must align with search bar bottom: button={}, row={}",
+            first_facet.y + first_facet.height,
+            filter_row.y + filter_row.height
+        );
         assert!(grid.height > 200.);
         assert!(grid.y + grid.height <= footer.y + 0.5);
         assert!(footer.y + footer.height <= size.height + 0.5);
