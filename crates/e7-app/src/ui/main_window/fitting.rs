@@ -4596,12 +4596,11 @@ impl ShopBotApp {
                             epic::list_item_style(active, status)
                         }
                     });
+                let area = mouse_area(card);
                 let cell: Element<'_, Message> = if mode == SetPicker::Required && count > 0 {
-                    mouse_area(card)
-                        .on_right_press(action(Event::RemoveSet(index)))
-                        .into()
+                    area.on_right_press(action(Event::RemoveSet(index))).into()
                 } else {
-                    card.into()
+                    area.into()
                 };
                 line = line.push(cell);
                 filled += 1;

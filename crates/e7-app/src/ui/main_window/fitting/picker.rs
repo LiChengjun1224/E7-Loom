@@ -632,12 +632,11 @@ impl ShopBotApp {
             .height(Length::Fill)
             .style(epic::group_style)
             .into();
-        if let Some(slot) = state.open {
-            mouse_area(panel)
-                .on_press(message(Command::Toggle(slot)))
-                .into()
-        } else {
-            panel
+        // 根元素类型必须恒定：切换 Container/MouseArea 会让 iced 重建整棵树，导致打开筛选框时刷新页面、滚动归零并失焦。
+        let area = mouse_area(panel);
+        match state.open {
+            Some(slot) => area.on_press(message(Command::Toggle(slot))).into(),
+            None => area.into(),
         }
     }
 }
@@ -862,7 +861,7 @@ mod tests {
         let bounds = layout.bounds();
         assert!(bounds.width <= size.width + 0.5);
         assert!(bounds.height <= size.height + 0.5);
-        // Column inside container has 4 children: heading, filter+search row, grid, footer.
+        // MouseArea forwards its child container's layout node directly, so child(0) is the column.
         let col = layout.child(0);
         assert_eq!(col.children().count(), 4);
         let header = col.child(0).bounds();
@@ -874,5 +873,23 @@ mod tests {
         assert!(grid.height > 200.);
         assert!(grid.y + grid.height <= footer.y + 0.5);
         assert!(footer.y + footer.height <= size.height + 0.5);
+    }
+
+    #[test]
+    fn opening_a_filter_menu_keeps_the_widget_tree_stable() {
+        let catalog = Arc::new(Catalog::embedded().unwrap());
+        let mut app = ShopBotApp::default();
+        app.fitting.catalog = Some(catalog);
+        let _ = app.gear_event(Event::Heroes);
+        let tag = |app: &ShopBotApp| app.hero_picker().as_widget().tag();
+        let closed = tag(&app);
+        for slot in 0..app.fitting.picker.filters.len() {
+            let _ = app.picker_event(Command::Toggle(slot));
+            assert_eq!(app.fitting.picker.open, Some(slot));
+            assert_eq!(tag(&app), closed);
+            let _ = app.picker_event(Command::Toggle(slot));
+            assert_eq!(app.fitting.picker.open, None);
+            assert_eq!(tag(&app), closed);
+        }
     }
 }

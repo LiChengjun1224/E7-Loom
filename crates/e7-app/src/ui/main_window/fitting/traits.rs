@@ -365,7 +365,7 @@ impl Fitting {
         body.into()
     }
 
-    fn hero_tags(&self, goal: &Goal) -> Element<'static, Message> {
+    pub(super) fn hero_tags(&self, goal: &Goal) -> Element<'static, Message> {
         let Some(hero) = self.current() else {
             return text("请先选择英雄").into();
         };
@@ -467,6 +467,9 @@ impl Fitting {
             .padding([10, 12])
             .width(Length::Fill)
             .style(epic::well_style);
+        // 保持 top_section (Stack) 与 bottom (MouseArea) 标签恒定，避免开关下拉时重建子树。
+        let mut top_section = stack![body];
+        let mut bottom = mouse_area(summary_card);
         if self.reference_menu && !builds.is_empty() {
             let mut choices = column![].spacing(2);
             for (i, build) in builds.iter().enumerate() {
@@ -517,13 +520,10 @@ impl Fitting {
             .height(Length::Fill)
             .align_y(iced::Alignment::End)
             .padding(iced::Padding::default().bottom(HEIGHT as f32));
-            let top_section = stack![body, iced::widget::opaque(backdrop), layer];
-            let bottom = mouse_area(summary_card).on_press(dismiss);
-            return column![top_section, section_rule(), bottom]
-                .spacing(12)
-                .into();
+            top_section = top_section.push(iced::widget::opaque(backdrop)).push(layer);
+            bottom = bottom.on_press(dismiss);
         }
-        column![body, section_rule(), summary_card]
+        column![top_section, section_rule(), bottom]
             .spacing(12)
             .into()
     }

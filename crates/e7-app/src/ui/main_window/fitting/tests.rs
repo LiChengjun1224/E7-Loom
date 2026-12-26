@@ -1531,10 +1531,19 @@ fn tag_page_navigation_does_not_change_goal_until_added() {
         .iter()
         .position(|b| b.name == "速控")
         .unwrap();
+    let child_tags = |app: &ShopBotApp| {
+        let goal = app.fitting.goal();
+        let el = app.fitting.hero_tags(&goal);
+        let tree = iced::advanced::widget::Tree::new(el.as_widget());
+        (tree.children[0].tag, tree.children[2].tag)
+    };
+    let closed_tags = child_tags(&app);
     let _ = app.gear_event(Event::ReferenceMenu(true));
     assert!(app.fitting.reference_menu);
+    assert_eq!(child_tags(&app), closed_tags);
     let _ = app.gear_event(Event::ReferenceMenu(false));
     assert!(!app.fitting.reference_menu);
+    assert_eq!(child_tags(&app), closed_tags);
     let _ = app.gear_event(Event::ReferenceMenu(true));
     let _ = app.gear_event(Event::ReferenceBuild(control));
     assert!(!app.fitting.reference_menu);
