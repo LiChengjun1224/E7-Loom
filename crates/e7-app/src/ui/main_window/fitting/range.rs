@@ -303,7 +303,7 @@ impl Range {
                 return true;
             }
             Edit::Defense(v) if v.len() <= 4 && v.bytes().all(|b| b.is_ascii_digit()) => {
-                self.defense = v
+                self.defense = v;
             }
             Edit::Objective(n) if n <= 3 => self.objective = n,
             _ => return false,
@@ -1375,7 +1375,7 @@ impl Fitting {
         }
         match (hero.id.as_str(), focus) {
             ("c1109", 3) => {
-                rows.push(choice("斗志已满（额外穿透）", b.full_spirit, Edit::FullSpirit).into())
+                rows.push(choice("斗志已满（额外穿透）", b.full_spirit, Edit::FullSpirit).into());
             }
             ("c2038", 3) => rows.push(
                 row![
@@ -1386,7 +1386,7 @@ impl Fitting {
                 .into(),
             ),
             ("c2103", 1) if b.soulburn && equipped.is_some_and(|(_, index, _)| index == 1) => {
-                rows.push(choice("首次烧魂", b.first_burn, Edit::FirstBurn).into())
+                rows.push(choice("首次烧魂", b.first_burn, Edit::FirstBurn).into());
             }
             ("c1162", 2) => rows.push(field(
                 "前排队友生命",

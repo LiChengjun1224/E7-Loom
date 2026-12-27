@@ -396,6 +396,7 @@ impl ShopBotApp {
                 self.fitting.menu = None;
                 self.fitting.reset_confirm = false;
                 self.close_library_facets();
+                self.fitting.close_source_manager();
                 self.page = page;
                 if page == Page::Library {
                     return Task::batch([

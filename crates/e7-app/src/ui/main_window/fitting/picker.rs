@@ -808,7 +808,7 @@ mod tests {
         use iced::advanced::{Layout, layout, widget::Tree};
         let mut app = ShopBotApp::default();
         let catalog = Arc::new(Catalog::embedded().unwrap());
-        app.fitting.catalog = Some(catalog.clone());
+        app.fitting.catalog = Some(catalog);
         let doc = serde_json::json!({
             "heroes": [
                 {"code": "c1001", "id": "u1", "artifact": "ef101"},

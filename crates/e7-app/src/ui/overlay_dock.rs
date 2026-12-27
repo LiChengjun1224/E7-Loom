@@ -367,7 +367,6 @@ mod win {
         GetRgnBox, GetWindowRgn, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
         MonitorFromPoint, MonitorFromWindow, SetWindowRgn,
     };
-    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LBUTTON,
     };
@@ -637,9 +636,7 @@ mod win {
     }
 
     fn scale_of(hwnd: HWND) -> f32 {
-        // SAFETY: 句柄有效。
-        let dpi = unsafe { GetDpiForWindow(hwnd) };
-        if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+        e7_vision::windows::window_dpi(hwnd as usize as u64) as f32 / 96.0
     }
 
     fn window_rect(hwnd: HWND) -> Rect {
@@ -1062,9 +1059,7 @@ mod win {
         }
 
         fn scale(&self) -> f32 {
-            // SAFETY: 句柄有效。
-            let dpi = unsafe { GetDpiForWindow(self.hwnd) };
-            if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+            scale_of(self.hwnd)
         }
 
         /// 某形态对应的窗口物理尺寸。

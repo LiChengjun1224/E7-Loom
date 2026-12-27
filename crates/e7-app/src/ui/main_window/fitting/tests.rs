@@ -1,6 +1,7 @@
 use super::*;
 use crate::ui::main_window::tests::test_renderer;
 use iced::advanced::renderer::Headless;
+use iced::widget::column;
 
 #[test]
 fn exclusions_use_all_available_space_before_showing_a_count() {
@@ -3049,7 +3050,7 @@ fn recommendations_deduplicate_current_gear_regardless_of_order_or_bonuses() {
         team: false,
         grade: 7,
     });
-    let mut diff_pieces = inventory.items.clone();
+    let mut diff_pieces = inventory.items;
     diff_pieces[0].id = "different-weapon".into();
     let diff = make(diff_pieces);
 
