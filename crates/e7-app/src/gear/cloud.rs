@@ -178,19 +178,29 @@ pub fn output_path() -> PathBuf {
     capture::capture_dir().join("cloud.json")
 }
 
-/// 拉取云端最近一次帐号快照，转换后写入 `cloud.json` 并返回报告。
-pub fn sync() -> Result<Report, String> {
+/// 在会话锁内完成下载、校验和入库，避免登录切换时写入其他帐号的快照。
+pub fn sync_inventory(
+    previous: Option<&vault::Snapshot>,
+    catalog: &Catalog,
+) -> Result<(Report, vault::CloudSyncResult), String> {
     let _guard = session_guard()?;
     let mut session = session().ok_or("请先登录百里帐号")?;
-    let account_data = fetch_snapshot(&mut session)
+    let (mut doc, mut report) = capture::prepare_export(&download(&mut session)?)?;
+    doc["cloudAccount"] = json!(format!("{:x}", Sha256::digest(session.user_id.as_bytes())));
+    report.path = output_path();
+    let synced = vault::commit_cloud(&doc, &report.path, previous, catalog)?;
+    Ok((report, synced))
+}
+
+fn download(session: &mut Session) -> Result<Value, String> {
+    fetch_snapshot(session)
         .or_else(|failure| {
             if failure.code == "SYNC_GENERATION_CHANGED" {
-                return fetch_snapshot(&mut session);
+                return fetch_snapshot(session);
             }
             Err(failure)
         })
-        .map_err(|failure| failure.render())?;
-    capture::save_export(&account_data, output_path())
+        .map_err(|failure| failure.render())
 }
 
 fn fetch_snapshot(session: &mut Session) -> Result<Value, Failure> {

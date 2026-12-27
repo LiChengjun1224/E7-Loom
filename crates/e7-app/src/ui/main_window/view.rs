@@ -38,9 +38,7 @@ impl ShopBotApp {
                     .center(Length::Fill),
             );
         }
-        if matches!(self.page, Page::Gear | Page::Library)
-            && let Some(notices) = self.gear_notices()
-        {
+        if let Some(notices) = self.gear_notices() {
             layers = layers.push(notices);
         }
         layers.into()

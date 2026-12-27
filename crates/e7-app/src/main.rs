@@ -13,6 +13,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod app_update;
 mod cli;
 mod diagnostics;
 mod gear;

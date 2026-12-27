@@ -35,10 +35,16 @@ impl ShopBotApp {
                 ]
                 .align_y(iced::Alignment::Center)
                 .spacing(10);
-                (
-                    brand.into(),
-                    icon_action('\u{e3b2}', label, action, ButtonKind::Secondary).into(),
-                )
+                let overlay = icon_action('\u{e3b2}', label, action, ButtonKind::Secondary);
+                let right: Element<'_, Message> = if let Some(update) = self.app_update_button() {
+                    row![update, overlay]
+                        .spacing(8)
+                        .align_y(iced::Alignment::Center)
+                        .into()
+                } else {
+                    overlay.into()
+                };
+                (brand.into(), right)
             }
             Page::Gear => (self.gear_import(), self.gear_mcp()),
             Page::Library => (

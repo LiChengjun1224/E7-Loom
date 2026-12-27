@@ -72,6 +72,11 @@ pub enum Event {
     Loaded(Result<Arc<Catalog>, String>),
     Check(bool),
     Updated(Result<(Arc<Catalog>, String), String>),
+    CheckApp(bool),
+    AppChecked(bool, Result<Option<crate::app_update::ReleaseInfo>, String>),
+    ApplyUpdate,
+    UpdateTick,
+    UpdateReady(Result<PathBuf, crate::app_update::DownloadError>),
     Browse,
     AnimationCleanup,
     NoticeHover(u64, bool),
@@ -167,6 +172,9 @@ pub(super) struct Fitting {
     equipped: Option<Build>,
     partial_worn: Option<[Option<gear::Piece>; 6]>,
     checking: bool,
+    app_checking: bool,
+    update_progress: Option<Arc<crate::app_update::DownloadProgress>>,
+    pub(super) available_update: Option<crate::app_update::ReleaseInfo>,
     status: String,
     hero: String,
     instance: Option<Hero>,
@@ -235,6 +243,12 @@ pub(super) struct Fitting {
 }
 
 impl Fitting {
+    pub(super) fn cancel_update(&mut self) {
+        if let Some(progress) = self.update_progress.take() {
+            progress.cancel();
+        }
+    }
+
     pub(super) fn busy_for_restart(&self) -> bool {
         self.hotspot.busy()
             || self.capture_busy
@@ -242,6 +256,7 @@ impl Fitting {
             || self.running
             || self.library.busy
             || self.cloud_stage != cloud::Stage::Idle
+            || self.update_progress.is_some()
     }
 
     fn importing_capture(&self) -> bool {
@@ -632,6 +647,11 @@ impl ShopBotApp {
         } else {
             Subscription::none()
         };
+        let update_poll = if self.fitting.update_progress.is_some() {
+            iced::time::every(Duration::from_millis(200)).map(|_| action(Event::UpdateTick))
+        } else {
+            Subscription::none()
+        };
         let files = if self.page == Page::Library && self.panel.is_none() {
             iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Window(window::Event::FileDropped(path)) => {
@@ -697,7 +717,7 @@ impl ShopBotApp {
         } else {
             Subscription::none()
         };
-        Subscription::batch([hotspot, files, weekly, sync, cleanup])
+        Subscription::batch([hotspot, update_poll, files, weekly, sync, cleanup])
     }
 
     pub(super) fn gear_event(&mut self, event: Event) -> Task<Message> {
@@ -777,6 +797,10 @@ impl ShopBotApp {
                 state.polling = false;
                 state.running = false;
                 state.checking = false;
+                state.app_checking = false;
+                if let Some(progress) = state.update_progress.take() {
+                    progress.cancel();
+                }
                 state.capture_busy = false;
                 state.cloud_stage = cloud::Stage::Idle;
                 state.cloud_confirm = false;
@@ -819,13 +843,142 @@ impl ShopBotApp {
                 return Task::none();
             }
             Event::Check(force) => {
-                if force || state.catalog.as_ref().is_some_and(|db| db.due()) {
-                    return state.sync(None);
+                let catalog = if force || state.catalog.as_ref().is_some_and(|db| db.due()) {
+                    state.sync(None)
+                } else {
+                    Task::none()
+                };
+                if force {
+                    let app = self.gear_event(Event::CheckApp(true));
+                    return Task::batch([catalog, app]);
+                }
+                return catalog;
+            }
+            Event::CheckApp(manual) => {
+                if state.app_checking || state.update_progress.is_some() {
+                    return Task::none();
+                }
+                state.app_checking = true;
+                return background(move || {
+                    Event::AppChecked(manual, crate::app_update::check_latest())
+                });
+            }
+            Event::AppChecked(manual, result) => {
+                state.app_checking = false;
+                match result {
+                    Ok(Some(release)) => {
+                        let tag = release.tag.clone();
+                        let message = if release.can_self_update() {
+                            format!("发现新版本 {tag}，点击「更新 {tag}」即可应用内更新")
+                        } else {
+                            format!("发现新版本 {tag}，点击「下载 {tag}」前往 GitHub 下载")
+                        };
+                        state.available_update = Some(release);
+                        state.notify(Notice::Warning, message);
+                    }
+                    Ok(None) => {
+                        state.available_update = None;
+                        if manual {
+                            state.notify(
+                                Notice::Success,
+                                format!("当前已是最新版本 v{}", crate::app_update::CURRENT_VERSION),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        if manual {
+                            state.notify(Notice::Failure, format!("检查软件更新失败：{error}"));
+                        }
+                    }
                 }
                 return Task::none();
             }
+            Event::ApplyUpdate => {
+                if let Some(progress) = &state.update_progress {
+                    if progress.phase() != crate::app_update::Phase::Verifying {
+                        progress.cancel();
+                    }
+                    return Task::none();
+                }
+                let Some(release) = state.available_update.clone() else {
+                    return Task::none();
+                };
+                if !release.can_self_update() {
+                    match crate::app_update::open_releases_page(&release.html_url) {
+                        Ok(()) => state.notify(
+                            Notice::Success,
+                            "已打开 GitHub 下载页面（便携版请手动下载替换）",
+                        ),
+                        Err(error) => state.notify(Notice::Failure, error),
+                    }
+                    return Task::none();
+                }
+                if self.is_running
+                    || self.preview_busy
+                    || self.export_busy
+                    || self.fitting.busy_for_restart()
+                {
+                    self.fitting
+                        .notify(Notice::Warning, "请先停止当前任务或操作，再安装更新");
+                    return Task::none();
+                }
+                let progress = Arc::new(crate::app_update::DownloadProgress::new());
+                let worker_progress = Arc::clone(&progress);
+                self.fitting.update_progress = Some(progress);
+                self.fitting.notify(
+                    Notice::Warning,
+                    format!("正在下载 {}（再次点击按钮可取消并保留进度）", release.tag),
+                );
+                return background(move || {
+                    Event::UpdateReady(crate::app_update::download_and_verify(
+                        &release,
+                        worker_progress,
+                    ))
+                });
+            }
+            Event::UpdateTick => return Task::none(),
+            Event::UpdateReady(result) => {
+                state.update_progress = None;
+                let path = match result {
+                    Ok(path) => path,
+                    Err(crate::app_update::DownloadError::Cancelled) => {
+                        state.notify(Notice::Warning, "已取消下载，下次点击可断点续传");
+                        return Task::none();
+                    }
+                    Err(crate::app_update::DownloadError::Failed(error)) => {
+                        state.notify(Notice::Failure, error);
+                        return Task::none();
+                    }
+                };
+                if self.is_running
+                    || self.preview_busy
+                    || self.export_busy
+                    || self.fitting.busy_for_restart()
+                {
+                    self.fitting.notify(
+                        Notice::Warning,
+                        "安装包已校验就绪，请先停止当前任务后再点击更新",
+                    );
+                    return Task::none();
+                }
+                if let Err(error) = crate::app_update::launch_installer(&path) {
+                    self.fitting.notify(Notice::Failure, error);
+                    return Task::none();
+                }
+                self.fitting.stop_hotspot();
+                self.request_stop();
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    std::process::exit(0);
+                });
+                return iced::exit::<Message>();
+            }
             Event::Updated(result) => {
                 state.checking = false;
+                state.app_checking = false;
+                if let Some(progress) = state.update_progress.take() {
+                    progress.cancel();
+                }
                 match result {
                     Ok((catalog, note)) => {
                         let previous = state.current().cloned();
@@ -1265,18 +1418,10 @@ impl ShopBotApp {
                 state.cloud_stage = cloud::Stage::Sync;
                 state.cloud_note.clear();
                 let previous = state.library.active.clone();
-                let vault_dir = gear::vault::folder();
-                let loadouts_dir = gear::vault::loadouts_folder();
                 return background(move || {
                     let result = (|| {
-                        let report = gear::cloud::sync()?;
-                        let synced = gear::vault::sync_from_cloud(
-                            &vault_dir,
-                            &loadouts_dir,
-                            &report.path,
-                            previous.as_deref(),
-                            catalog.as_ref(),
-                        )?;
+                        let (report, synced) =
+                            gear::cloud::sync_inventory(previous.as_deref(), catalog.as_ref())?;
                         Ok((report, Arc::new(synced)))
                     })();
                     Event::CloudSynced(result)
@@ -2812,6 +2957,44 @@ fn push_notice(
 }
 
 impl ShopBotApp {
+    pub(super) fn app_update_button(&self) -> Option<Element<'_, Message>> {
+        let release = self.fitting.available_update.as_ref()?;
+        let (icon, label, on_press) = if let Some(progress) = &self.fitting.update_progress {
+            let can_cancel = progress.phase() != crate::app_update::Phase::Verifying;
+            (
+                '\u{e148}',
+                progress.label(),
+                can_cancel.then(|| action(Event::ApplyUpdate)),
+            )
+        } else if release.can_self_update() {
+            (
+                '\u{e0b6}',
+                format!("更新 {}", release.tag),
+                Some(action(Event::ApplyUpdate)),
+            )
+        } else {
+            (
+                '\u{e0bd}',
+                format!("下载 {}", release.tag),
+                Some(action(Event::ApplyUpdate)),
+            )
+        };
+        Some(
+            button(
+                row![
+                    glyph(icon, 14.0).color(epic::GOLD),
+                    text(label).size(12).font(title_font()).color(epic::GOLD)
+                ]
+                .spacing(6)
+                .align_y(Center),
+            )
+            .style(|_, status| epic::button_style(ButtonKind::Secondary, status))
+            .on_press_maybe(on_press)
+            .padding([6, 10])
+            .into(),
+        )
+    }
+
     pub(super) fn gear_notices(&self) -> Option<Element<'_, Message>> {
         if self.fitting.notices.is_empty() {
             return None;
@@ -5224,26 +5407,64 @@ impl ShopBotApp {
         ]
         .spacing(if compact { 6 } else { 12 })
         .height((size.height * 0.59).clamp(392., 478.));
-        let update_label = if state.checking {
-            "检查中…"
-        } else {
-            "检查更新"
-        };
+        let (update_label, update_icon, update_kind, update_accent, update_msg) =
+            if let Some(progress) = &state.update_progress {
+                let can_cancel = progress.phase() != crate::app_update::Phase::Verifying;
+                (
+                    progress.label(),
+                    '\u{e148}',
+                    ButtonKind::Secondary,
+                    Some(epic::GOLD),
+                    can_cancel.then(|| action(Event::ApplyUpdate)),
+                )
+            } else if let Some(release) = &state.available_update {
+                let (verb, icon) = if release.can_self_update() {
+                    ("更新", '\u{e0b6}')
+                } else {
+                    ("下载", '\u{e0bd}')
+                };
+                (
+                    format!("{verb} {}", release.tag),
+                    icon,
+                    ButtonKind::Secondary,
+                    Some(epic::GOLD),
+                    Some(action(Event::ApplyUpdate)),
+                )
+            } else if state.checking || state.app_checking {
+                (
+                    "检查中…".to_owned(),
+                    '\u{e148}',
+                    ButtonKind::Ghost,
+                    None,
+                    None,
+                )
+            } else {
+                (
+                    "检查更新".to_owned(),
+                    '\u{e148}',
+                    ButtonKind::Ghost,
+                    None,
+                    Some(action(Event::Check(true))),
+                )
+            };
+        let mut update_glyph = glyph(update_icon, 15.0);
+        let mut update_text = text(update_label).size(12).font(title_font());
+        if let Some(color) = update_accent {
+            update_glyph = update_glyph.color(color);
+            update_text = update_text.color(color);
+        }
         let update = button(
-            container(
-                row![
-                    glyph('\u{e148}', 15.0),
-                    text(update_label).size(12).font(title_font())
-                ]
-                .spacing(6)
-                .align_y(Center),
-            )
-            .center_x(Length::Fill),
+            container(row![update_glyph, update_text].spacing(6).align_y(Center))
+                .center_x(Length::Fill),
         )
-        .width(88)
-        .style(|_, status| epic::button_style(ButtonKind::Ghost, status))
-        .on_press_maybe((!state.checking).then(|| action(Event::Check(true))))
-        .padding([4, 8]);
+        .width(if state.available_update.is_some() {
+            Length::Shrink
+        } else {
+            Length::Fixed(88.0)
+        })
+        .style(move |_, status| epic::button_style(update_kind, status))
+        .on_press_maybe(update_msg)
+        .padding([4, 10]);
         let complete = db.complete();
         let info = if complete == db.heroes.len() {
             format!("英雄库 {}  ·  {} 位", db.date, db.heroes.len())

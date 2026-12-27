@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const SOURCE: &str = "https://e7bot.top/api/client/account-heroes";
 const SECONDARY: &str = "https://raw.githubusercontent.com/fribbels/Fribbels-Epic-7-Optimizer/main/data/cache/herodata.json";
-const UPDATED: &str = "2026-12-10";
+pub(super) const UPDATED: &str = "2026-12-10";
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const WEEK: u64 = 7 * 24 * 60 * 60;
 const EXCLUDED_IDS: [&str; 2] = ["m0063", "m0171"];
@@ -690,6 +690,17 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
 }
 
 fn refresh_primary(old: &Catalog, apk: Option<&Path>) -> Result<Option<Catalog>, String> {
+    let Some((date, bytes)) = metadata(&old.date, &old.digest, apk)? else {
+        return Ok(None);
+    };
+    primary(&bytes, &date).map(Some)
+}
+
+pub(super) fn metadata(
+    current_date: &str,
+    digest: &str,
+    apk: Option<&Path>,
+) -> Result<Option<(String, Vec<u8>)>, String> {
     let mut archive = apk
         .map(|path| {
             fs::File::open(path)
@@ -736,10 +747,10 @@ fn refresh_primary(old: &Catalog, apk: Option<&Path>) -> Result<Option<Catalog>,
     {
         return Err("未知数据版本".into());
     }
-    if date < old.date.as_str() {
+    if date < current_date {
         return Err(format!("{date} 早于本地库，未降级"));
     }
-    if hash == old.digest {
+    if hash == digest {
         return Ok(None);
     }
     let bytes = read(
@@ -751,7 +762,7 @@ fn refresh_primary(old: &Catalog, apk: Option<&Path>) -> Result<Option<Catalog>,
     {
         return Err("英雄库校验失败".into());
     }
-    primary(&bytes, date).map(Some)
+    Ok(Some((date.to_owned(), bytes)))
 }
 
 #[cfg(test)]

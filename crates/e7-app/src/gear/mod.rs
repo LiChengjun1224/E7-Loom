@@ -599,7 +599,15 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             json!({"converted":data.items.len(),"skipped":skipped,"audit":data.audit,"heroes":data.worn.len()})
         }
         [cmd, path] if cmd == "use-snapshot" || cmd == "check-snapshot" => {
-            let data = vault::Snapshot::read(Path::new(path), &catalog)?;
+            let data = if cmd == "use-snapshot" {
+                vault::Snapshot::read_without_local(
+                    Path::new(path),
+                    &vault::loadouts_folder(),
+                    &catalog,
+                )?
+            } else {
+                vault::Snapshot::read(Path::new(path), &catalog)?
+            };
             let inv = data.inventory.as_ref().ok_or("未包含库存")?;
             if inv.items.is_empty() || data.heroes.is_empty() {
                 return Err("空库存".into());
@@ -654,11 +662,10 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                     return Err("配装、穿戴或库存校验未通过，未切换".into());
                 }
                 let dir = vault::folder();
-                data.store(&dir)?;
+                data.clone().confirm_latest(&dir, &catalog)?;
                 let active = vault::Snapshot::open(&dir, data.entry.clone(), &catalog)?;
                 let inventory = active.inventory.as_deref().ok_or("未包含库存")?;
                 mcp::switch_inventory(inventory)?;
-                vault::remember_source(&dir, &data.entry)?;
                 sync::Source::library().remember()?;
             }
             json!({"items":inv.items.len(),"heroes":data.heroes.len(),"artifacts":data.artifacts.len(),"plans":data.plans.len(),"full":full,"restored":restored,"matching":matching,"attached":attached,"skill_counts":skills,"audit":inv.audit})
@@ -696,7 +703,9 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         [cmd, path] if cmd == "capture" => {
             report_json(&capture::finish_capture(Path::new(path), "pcap-file")?)
         }
-        [cmd, path] if cmd == "cloud" && path == "sync" => report_json(&cloud::sync()?),
+        [cmd, path] if cmd == "cloud" && path == "sync" => {
+            report_json(&cloud::sync_inventory(None, &catalog)?.0)
+        }
         _ => {
             return Err(
                 "gear heroes | gear update [百里助手.apk] | gear capture <抓包.pcap> | gear capture pull | gear cloud sync | gear solve <gear.txt> <英雄ID> [目标JSON]"

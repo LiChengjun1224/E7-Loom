@@ -660,7 +660,8 @@ fn tile(data: &Snapshot, catalog: &Catalog, tab: usize, index: usize) -> Element
         }
     } else {
         if !data.plans[index].complete() {
-            badges = badges.push(text("部分穿戴").size(12).color(epic::MUTED));
+            let label = data.plans[index].missing_label();
+            badges = badges.push(text(label).size(12).color(epic::MUTED));
         }
         for set in active_sets(data, &data.plans[index]) {
             badges = badges.push(icon(20 + set, 22));
@@ -780,7 +781,7 @@ fn ghost_plan_tile(
     let mut badges = row![].spacing(8).align_y(Center);
     if !plan.complete() {
         badges = badges.push(
-            text("部分穿戴")
+            text(plan.missing_label())
                 .size(12)
                 .color(epic::MUTED.scale_alpha(alpha)),
         );
@@ -1207,12 +1208,12 @@ fn load(
                 },
             };
             Source::selected(path.clone())?;
-            let data = Snapshot::read(&path, catalog()?)?;
+            let data = Snapshot::read_without_local(&path, &vault::loadouts_folder(), catalog()?)?;
             return Ok(Some(Loaded::Preview(Arc::new(data))));
         }
         Command::Confirm => {
             let data = previous.ok_or("没有待入库数据")?;
-            let (entries, revision) = data.confirm(dir)?;
+            let (entries, revision) = (*data).clone().confirm_latest(dir, catalog()?)?;
             return Ok(Some(Loaded::Saved {
                 entries,
                 revision: Arc::new(revision),
@@ -2785,18 +2786,28 @@ impl ShopBotApp {
             .style(|_, status| epic::button_style(ButtonKind::Secondary, status))
             .into()
         }))
-        .extend((data.skipped > 0).then(|| {
-            tooltip(
-                text(format!("跳过 {} 条", data.skipped))
-                    .size(12)
-                    .color(epic::MUTED),
-                text("已跳过格式异常或未识别条目").size(12),
-                tooltip::Position::Bottom,
-            )
-            .padding(6)
-            .style(epic::well_style)
-            .into()
-        }))
+        .extend(
+            (data.skipped > 0 || !data.import_notes.is_empty()).then(|| {
+                let reason = if data.import_notes.is_empty() {
+                    "已跳过格式异常或未识别条目".to_string()
+                } else {
+                    data.import_notes.join("、")
+                };
+                let label = if data.skipped == 0 {
+                    "采集提示".to_owned()
+                } else {
+                    format!("跳过 {} 条", data.skipped)
+                };
+                tooltip(
+                    text(label).size(12).color(epic::MUTED),
+                    text(reason).size(12),
+                    tooltip::Position::Bottom,
+                )
+                .padding(6)
+                .style(epic::well_style)
+                .into()
+            }),
+        )
         .spacing(16)
         .align_y(Center);
         let page = page.push(header);
@@ -3313,7 +3324,7 @@ fn search_text(data: &Snapshot, catalog: &Catalog, tab: usize, index: usize) -> 
                 }
             } else {
                 text.push_str(if !data.plans[index].complete() {
-                    " 部分穿戴"
+                    data.plans[index].missing_label()
                 } else {
                     " 6 件装备"
                 });

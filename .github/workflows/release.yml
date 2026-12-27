@@ -33,10 +33,28 @@ jobs:
           "zip=E7-Loom-$tag-windows-x64.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "setup_base=E7-Loom-$tag-windows-x64-setup" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "setup=E7-Loom-$tag-windows-x64-setup.exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $giteeOwner = "${{ vars.GITEE_OWNER }}".Trim()
+          $giteeRepo = "${{ vars.GITEE_REPO }}".Trim()
+          $mirrorBase = if ($giteeOwner -and $giteeRepo) { "https://gitee.com/$giteeOwner/$giteeRepo/releases/download" } else { "" }
+          "mirror_base=$mirrorBase" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - uses: actions/checkout@v4
         with:
           ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Verify Cargo.toml version matches tag
+        shell: pwsh
+        run: |
+          $expected = "${{ steps.meta.outputs.version }}"
+          $toml = Get-Content "Cargo.toml" -Raw
+          if ($toml -notmatch '(?ms)\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            throw "Could not parse workspace version from Cargo.toml"
+          }
+          $actual = $Matches[1]
+          if ($actual -ne $expected) {
+            throw "Version mismatch: tag is v$expected but Cargo.toml workspace version is $actual"
+          }
+          Write-Host "Version check passed: $actual"
 
       - name: Checkout workflow packaging script
         uses: actions/checkout@v4
@@ -53,6 +71,8 @@ jobs:
 
       - name: Build portable Windows package
         shell: pwsh
+        env:
+          E7_UPDATE_MIRROR_BASE: ${{ steps.meta.outputs.mirror_base }}
         run: |
           python scripts/build_rust_release.py
           $zip = "${{ steps.meta.outputs.zip }}"
@@ -109,3 +129,73 @@ jobs:
             "release/$zip" "release/$zip.sha256" `
             "release/$setup" "release/$setup.sha256" `
             --clobber
+
+      - name: Sync installer assets to Gitee Release
+        if: ${{ vars.GITEE_OWNER != '' && vars.GITEE_REPO != '' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: ${{ vars.GITEE_OWNER }}
+          GITEE_REPO: ${{ vars.GITEE_REPO }}
+          GITEE_BRANCH: ${{ vars.GITEE_BRANCH || 'main' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:GITEE_TOKEN) {
+            Write-Warning "GITEE_TOKEN secret is not configured; skipping Gitee Release sync."
+            exit 0
+          }
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $setup = "${{ steps.meta.outputs.setup }}"
+          $setupSha = "$setup.sha256"
+          $owner = $env:GITEE_OWNER.Trim()
+          $repo = $env:GITEE_REPO.Trim()
+          $token = $env:GITEE_TOKEN
+          $api = "https://gitee.com/api/v5/repos/$owner/$repo"
+
+          # 1. 查找或创建同 tag 的 Gitee Release
+          $release = $null
+          try {
+            $release = Invoke-RestMethod -Method Get -Uri "$api/releases/tags/$tag`?access_token=$token"
+          } catch {
+            $status = $_.Exception.Response.StatusCode.value__
+            if ($status -ne 404) { throw }
+          }
+          if (-not $release -or -not $release.id) {
+            $notes = (gh release view $tag --json body --jq .body 2>$null)
+            if (-not $notes) { $notes = "E7-Loom $tag" }
+            $payload = @{
+              access_token     = $token
+              tag_name         = $tag
+              name             = "E7-Loom $tag"
+              body             = [string]$notes
+              target_commitish = $env:GITEE_BRANCH
+              prerelease       = $false
+            } | ConvertTo-Json -Depth 4
+            $release = Invoke-RestMethod -Method Post -Uri "$api/releases" `
+              -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($payload))
+          }
+          $releaseId = $release.id
+          if (-not $releaseId) { throw "Failed to resolve Gitee release id for $tag" }
+          Write-Host "Using Gitee release ID: $releaseId ($tag)"
+
+          # 2. 仅同步安装包和校验文件，节省 Gitee 仓库 1 GB 总附件额度
+          $existing = @(Invoke-RestMethod -Method Get -Uri "$api/releases/$releaseId/attach_files?access_token=$token")
+          foreach ($name in @($setup, $setupSha)) {
+            $path = Join-Path $PWD "release\$name"
+            if (-not (Test-Path -LiteralPath $path)) { throw "Missing asset: $path" }
+            foreach ($old in ($existing | Where-Object { $_.name -eq $name })) {
+              Invoke-RestMethod -Method Delete -Uri "$api/releases/$releaseId/attach_files/$($old.id)?access_token=$token" | Out-Null
+            }
+            $resp = & curl.exe --fail-with-body -sS -X POST "$api/releases/$releaseId/attach_files" `
+              -F "access_token=$token" `
+              -F "file=@$path"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Gitee upload failed for ${name}: $resp"
+            }
+            $parsed = $resp | ConvertFrom-Json
+            if (-not $parsed.browser_download_url) {
+              throw "Gitee upload response missing browser_download_url for ${name}: $resp"
+            }
+            Write-Host "Synced to Gitee: $($parsed.browser_download_url)"
+          }

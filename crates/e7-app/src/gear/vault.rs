@@ -46,6 +46,14 @@ impl Plan {
         self.hero == other.hero && self.instance == other.instance
     }
 
+    pub(crate) fn missing_label(&self) -> &'static str {
+        if self.role == PlanRole::Copy && self.stats.is_none() {
+            "装备失效"
+        } else {
+            "部分穿戴"
+        }
+    }
+
     pub fn complete(&self) -> bool {
         self.pieces.iter().all(|p| !p.is_empty())
     }
@@ -127,7 +135,9 @@ pub struct Snapshot {
     pub artifacts: Vec<Artifact>,
     pub plans: Vec<Plan>,
     pub skipped: usize,
+    pub import_notes: Vec<String>,
     pub indices: HashMap<String, usize>,
+    cloud_account: Option<String>,
     imported_plans: usize,
     pub plans_digest: Option<String>,
     bytes: Vec<u8>,
@@ -357,7 +367,7 @@ impl Snapshot {
         Self::read_impl(path, catalog, None)
     }
 
-    fn read_without_local(
+    pub(crate) fn read_without_local(
         path: &Path,
         loadouts_dir: &Path,
         catalog: &Catalog,
@@ -375,12 +385,37 @@ impl Snapshot {
         fs::File::open(path)
             .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
             .map_err(|_| "无法读取入库文件")?;
-        if bytes.len() as u64 > LIMIT {
+        Self::from_bytes(path, bytes, catalog, pure_loadouts_dir)
+    }
+
+    fn from_bytes(
+        path: &Path,
+        mut bytes: Vec<u8>,
+        catalog: &Catalog,
+        pure_loadouts_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        if bytes.len() > 32 * 1024 * 1024 {
             return Err("文件超过 32 MiB".into());
         }
-        let doc: Value =
+        let mut doc: Value =
             serde_json::from_slice(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))
                 .map_err(|_| "请选择百里导出的 Fribbels 格式 TXT 或 JSON")?;
+        let mut import_notes = Vec::new();
+        if pure_loadouts_dir.is_some() {
+            if doc.get("items").is_some_and(|items| !items.is_array())
+                || doc
+                    .get("heroes")
+                    .is_some_and(|heroes| !heroes.is_array() && !heroes.is_object())
+            {
+                return Err("装备或英雄清单格式异常，请重新导出".into());
+            }
+            if capture::normalize_import(&mut doc, &mut import_notes) {
+                bytes = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
+                if bytes.len() > 32 * 1024 * 1024 {
+                    return Err("转换后的装备文件超过 32 MiB".into());
+                }
+            }
+        }
         let mut inventory = match pure_loadouts_dir {
             Some(dir) => Inventory::parse_export_with_local(
                 path,
@@ -408,6 +443,23 @@ impl Snapshot {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
+        if pure_loadouts_dir.is_some() {
+            let mut ids = HashSet::new();
+            if items
+                .iter()
+                .filter_map(|item| first(item, &["ingameId", "id"]))
+                .any(|id| !ids.insert(id))
+            {
+                return Err("装备实例编号重复，请重新导出".into());
+            }
+            if items
+                .iter()
+                .any(|row| SLOT_KEYS.iter().any(|key| row["gear"] == *key))
+                && inventory.as_ref().is_none_or(|inv| inv.items.is_empty())
+            {
+                return Err("文件没有可用装备，请检查导出数据".into());
+            }
+        }
         let units = records(doc.get("heroes").unwrap_or(&doc["units"]));
         let names = roster::HeroNames::new(catalog);
         let mut heroes = Vec::with_capacity(units.len());
@@ -427,8 +479,11 @@ impl Snapshot {
                 if unit["temporary"] == true {
                     continue;
                 }
-                if let Some(id) = &instance {
-                    owners.insert(id.clone(), hero);
+                if let Some(id) = &instance
+                    && owners.insert(id.clone(), hero).is_some()
+                    && pure_loadouts_dir.is_some()
+                {
+                    return Err("英雄实例编号重复，请重新导出".into());
                 }
                 *count += 1;
                 resolved.push((hero, instance, unit));
@@ -711,10 +766,12 @@ impl Snapshot {
             heroes,
             inventory: inventory.map(Arc::new),
             artifacts,
+            cloud_account: doc["cloudAccount"].as_str().map(str::to_owned),
             imported_plans: plans.len(),
             plans_digest: None,
             plans,
             skipped,
+            import_notes,
             indices,
             bytes,
         };
@@ -737,6 +794,7 @@ impl Snapshot {
         );
     }
 
+    #[cfg(test)]
     pub fn store(&self, dir: &Path) -> Result<Vec<Entry>, String> {
         let _guard = lock_vault(dir)?;
         let mut index = entries(dir)?;
@@ -908,18 +966,19 @@ pub struct PlanRevision {
 }
 
 impl Snapshot {
-    /// 导入确认期间索引、当前副本与方案必须使用同一个版本。
-    pub fn confirm(&self, dir: &Path) -> Result<(Vec<Entry>, PlanRevision), String> {
-        let _guard = lock_vault(dir)?;
-        let plans = self.merged_plans(dir)?;
-        let mut index = entries(dir)?;
-        if self.store_copy(dir, &mut index)? {
-            save_json(&dir.join("index.json"), &index)?;
-        }
-        let plans = collect(dir, &self.entry.key, plans, self.pending_plans())?;
-        let digest = plans_fingerprint(dir, &self.entry.key)?;
-        set_active(dir, &self.entry)?;
-        Ok((index, PlanRevision { plans, digest }))
+    pub(crate) fn confirm_latest(
+        self,
+        dir: &Path,
+        catalog: &Catalog,
+    ) -> Result<(Vec<Entry>, PlanRevision), String> {
+        let saved = replace_inventory(dir, &loadouts_folder(), self, None, catalog, None)?;
+        Ok((
+            saved.entries,
+            PlanRevision {
+                plans: saved.snapshot.plans,
+                digest: saved.snapshot.plans_digest,
+            },
+        ))
     }
 
     pub fn collect_plans(
@@ -1108,23 +1167,54 @@ pub fn loadouts_folder() -> PathBuf {
     crate::app::default_profile_path().with_file_name("gear-loadouts")
 }
 
-/// 一切以云同步为准：
-/// - 主配装与本地装备归属完全以云端快照覆盖；
-/// - 保留仍然有效的配装副本（`PlanRole::Copy`），并清理已售出装备槽位；
-/// - 云端已移除/卖掉的英雄及多号机同步从本地删除，其已穿戴装备自动卸下。
-pub fn sync_from_cloud(
+#[cfg(test)]
+fn sync_from_cloud(
     vault_dir: &Path,
     loadouts_dir: &Path,
     cloud_path: &Path,
     previous: Option<&Snapshot>,
     catalog: &Catalog,
 ) -> Result<CloudSyncResult, String> {
-    // 1. 直接以“纯云端”方式解析（不叠加本地 gear-loadouts，也不提前删除本地文件）。
-    let mut cloud = Snapshot::read_without_local(cloud_path, loadouts_dir, catalog)?;
-    let new_key = cloud.entry.key.clone();
-    cloud.entry.name = "cloud.json".into();
-    let names = roster::HeroNames::new(catalog);
+    let snapshot = Snapshot::read_without_local(cloud_path, loadouts_dir, catalog)?;
+    replace_inventory(
+        vault_dir,
+        loadouts_dir,
+        snapshot,
+        previous,
+        catalog,
+        Some(cloud_path),
+    )
+}
 
+pub(super) fn commit_cloud(
+    doc: &Value,
+    path: &Path,
+    previous: Option<&Snapshot>,
+    catalog: &Catalog,
+) -> Result<CloudSyncResult, String> {
+    let loadouts = loadouts_folder();
+    let bytes = serde_json::to_vec(doc).map_err(|e| e.to_string())?;
+    let snapshot = Snapshot::from_bytes(path, bytes, catalog, Some(&loadouts))?;
+    replace_inventory(
+        &folder(),
+        &loadouts,
+        snapshot,
+        previous,
+        catalog,
+        Some(path),
+    )
+}
+
+fn replace_inventory(
+    vault_dir: &Path,
+    loadouts_dir: &Path,
+    mut cloud: Snapshot,
+    previous: Option<&Snapshot>,
+    catalog: &Catalog,
+    cloud_path: Option<&Path>,
+) -> Result<CloudSyncResult, String> {
+    let new_key = cloud.entry.key.clone();
+    let names = roster::HeroNames::new(catalog);
     // 指纹检查与写入共享同一把跨进程锁，网络拉取与解析在锁外完成。
     let _guard = lock_vault(vault_dir)?;
     let mut index = entries(vault_dir)?;
@@ -1158,23 +1248,39 @@ pub fn sync_from_cloud(
         None
     };
     let previous = previous.or(loaded_previous.as_ref());
-
     let cloud_units: HashSet<(String, Option<String>)> = cloud
         .inventory
-        .as_deref()
-        .map(|inv| {
-            inv.worn
-                .iter()
-                .map(|record| {
-                    let hero = names
-                        .resolve(&record.hero)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| record.hero.clone());
-                    (hero, record.instance.clone())
-                })
-                .collect()
+        .iter()
+        .flat_map(|inv| &inv.worn)
+        .map(|r| {
+            (
+                names.resolve(&r.hero).unwrap_or(&r.hero).to_owned(),
+                r.instance.clone(),
+            )
         })
-        .unwrap_or_default();
+        .collect();
+    let previous = previous.filter(|prev| {
+        // 老数据源没有云端账号标识，仅在实例相交时迁移手动方案。
+        if prev.entry.key == new_key {
+            return true;
+        }
+        if let (Some(old), Some(new)) = (&prev.cloud_account, &cloud.cloud_account) {
+            return old == new;
+        }
+        prev.indices
+            .keys()
+            .any(|id| !id.starts_with('#') && cloud.indices.contains_key(id))
+            || prev.inventory.iter().flat_map(|inv| &inv.worn).any(|old| {
+                old.instance
+                    .as_ref()
+                    .is_some_and(|id| !id.starts_with('@') && !id.starts_with("temp:"))
+                    && cloud_units.contains(&(
+                        names.resolve(&old.hero).unwrap_or(&old.hero).to_owned(),
+                        old.instance.clone(),
+                    ))
+            })
+    });
+
     let stored_units = cloud
         .inventory
         .as_deref()
@@ -1187,26 +1293,20 @@ pub fn sync_from_cloud(
     let mut removed_units = 0usize;
     let mut unequipped_pieces = 0usize;
     let mut merged = std::mem::take(&mut cloud.plans);
-    for plan in &mut merged {
-        plan.role = PlanRole::Primary;
-    }
+    let pending = merged.split_off(cloud.imported_plans);
+    assign_roles(&mut merged);
     let cloud_signatures: HashSet<_> = merged
         .iter()
         .map(|p| (&p.hero, &p.instance, &p.pieces))
         .collect();
     let mut copies = Vec::new();
-
+    // 同一文件重新入库时，数据源可能已从索引移除，但手动保存的方案仍属于该文件。
+    let (mut prev_plans, _) = saved(vault_dir, &new_key)?;
+    let same_file_count = prev_plans.len();
     if let Some(prev) = previous {
-        let prev_owned: HashSet<&str> = prev.heroes.iter().map(String::as_str).collect();
-        let prev_plans = if prev.entry.key == new_key {
-            prev.plans
-                .iter()
-                .filter(|plan| plan.role == PlanRole::Copy)
-                .cloned()
-                .collect()
-        } else {
-            prev.merged_plans(vault_dir)?
-        };
+        if prev.entry.key != new_key {
+            prev_plans.extend(saved(vault_dir, &prev.entry.key)?.0);
+        }
         if let Some(prev_inv) = prev.inventory.as_deref() {
             let mut removed_records = Vec::new();
             for record in &prev_inv.worn {
@@ -1237,29 +1337,65 @@ pub fn sync_from_cloud(
                     .count();
             }
         }
-        // 保留仍有效的配装副本；纯模拟（本地未拥有）副本也保留，已删除英雄/号机的副本同步清理；
-        // 副本中若包含已卖掉的装备，则清空对应槽位（6 件全失则移除该副本）。
-        for mut plan in prev_plans {
-            if plan.role != PlanRole::Copy {
-                continue;
-            }
-            let was_owned = prev_owned.contains(plan.hero.as_str());
-            if was_owned && !cloud_units.contains(&(plan.hero.clone(), plan.instance.clone())) {
-                continue;
-            }
-            for piece_id in &mut plan.pieces {
-                if !piece_id.is_empty() && !cloud.indices.contains_key(piece_id.as_str()) {
-                    piece_id.clear();
-                }
-            }
-            if plan.pieces.iter().all(String::is_empty) {
-                continue;
-            }
-            if !cloud_signatures.contains(&(&plan.hero, &plan.instance, &plan.pieces)) {
-                copies.push(plan);
+    }
+    // 只继承用户方案。穿戴、持有、装备及其属性都来自本次快照。
+    for (index, mut plan) in prev_plans.into_iter().enumerate() {
+        if plan.role != PlanRole::Copy && plan.goal.is_none() {
+            continue;
+        }
+        plan.role = PlanRole::Copy;
+        if plan.instance.is_some()
+            && !cloud_units.contains(&(plan.hero.clone(), plan.instance.clone()))
+        {
+            plan.instance = None;
+        }
+        for (slot, id) in plan.pieces.iter_mut().enumerate() {
+            let current = cloud
+                .indices
+                .get(id)
+                .and_then(|&i| cloud.inventory.as_ref()?.items.get(i));
+            if current.is_none_or(|piece| {
+                piece.slot != slot || (index >= same_file_count && id.starts_with('#'))
+            }) {
+                id.clear();
             }
         }
+        if plan.goal.is_none()
+            && plan.complete()
+            && cloud_signatures.contains(&(&plan.hero, &plan.instance, &plan.pieces))
+        {
+            continue;
+        }
+        plan.stats = None;
+        plan.overflow = Overflow::default();
+        if plan.complete()
+            && let Some(inv) = cloud.inventory.as_deref()
+            && let Some(mut hero) = catalog.heroes.get(&plan.hero).cloned()
+        {
+            hero.instance.clone_from(&plan.instance);
+            let goal = plan
+                .goal
+                .clone()
+                .unwrap_or_else(|| Plan::imported_goal(&hero, inv));
+            if let Ok((stats, overflow)) = goal.preview_panel(
+                &hero,
+                Some(inv),
+                plan.pieces.iter().map(|id| &inv.items[cloud.indices[id]]),
+            ) {
+                plan.stats = Some(stats);
+                plan.overflow = overflow;
+            }
+        }
+        if !copies.contains(&plan) {
+            copies.push(plan);
+        }
     }
+    for plan in pending {
+        if !merged.contains(&plan) && !copies.contains(&plan) {
+            merged.push(plan);
+        }
+    }
+    assign_roles(&mut merged);
     let kept_copies = copies.len();
     merged.append(&mut copies);
 
@@ -1274,8 +1410,16 @@ pub fn sync_from_cloud(
     let old_plans = storage::read_optional(&plans_file).map_err(|e| e.to_string())?;
     let old_local = storage::read_optional(&local).map_err(|e| e.to_string())?;
     let existed = snapshot_file.try_exists().map_err(|e| e.to_string())?;
+    let old_export = cloud_path
+        .map(storage::read_optional)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .flatten();
     let retired = previous.filter(|prev| {
-        prev.entry.key != new_key && prev.entry.name == "cloud.json" && valid_key(&prev.entry.key)
+        cloud_path.is_some()
+            && prev.entry.key != new_key
+            && prev.entry.name == "cloud.json"
+            && valid_key(&prev.entry.key)
     });
     // 保持锁顺序为库、当前穿戴、被替换的穿戴。最后一个只在淘汰旧云端文件时需要。
     let _retired_guard = retired
@@ -1288,7 +1432,7 @@ pub fn sync_from_cloud(
     if let Some(prev) = retired {
         index.retain(|entry| entry.key != prev.entry.key);
     }
-    let mut changed = Vec::with_capacity(4);
+    let mut changed: Vec<(&Path, Option<&[u8]>)> = Vec::with_capacity(5);
     if !existed {
         changed.push((&snapshot_file, None));
     }
@@ -1300,6 +1444,11 @@ pub fn sync_from_cloud(
         if let Some(bytes) = &old_local {
             fs::remove_file(&local).map_err(|err| format!("清理本地覆盖失败：{err}"))?;
             changed.push((&local, Some(bytes.as_slice())));
+        }
+        if let Some(path) = cloud_path {
+            storage::replace(path, &cloud.bytes)
+                .map_err(|err| format!("保存云端快照失败：{err}"))?;
+            changed.push((path, old_export.as_deref()));
         }
         set_active(vault_dir, &cloud.entry)
     })();
@@ -1821,6 +1970,77 @@ mod tests {
     }
 
     #[test]
+    fn new_import_rebuilds_inventory_and_rechecks_saved_equipment() {
+        let root = std::env::temp_dir().join(format!("e7-latest-import-{}", std::process::id()));
+        let vault = root.join("vault");
+        let loadouts = root.join("local");
+        let path = root.join("gear.txt");
+        let catalog = Catalog::embedded().unwrap();
+        let rows = SLOT_KEYS.map(|slot| json!({"gear":slot, "ingameId":slot,
+            "main":{"type":"Attack","value":500}, "level":85,"enhance":15,"set":"SpeedSet","substats":[]}));
+        let mut doc =
+            json!({"heroes":[{"id":"a","code":"c1001"},{"id":"b","code":"c1002"}],"items":rows});
+        let read = |data: &Value| {
+            Snapshot::from_bytes(
+                &path,
+                serde_json::to_vec(data).unwrap(),
+                &catalog,
+                Some(&loadouts),
+            )
+        };
+        let first = read(&doc).unwrap();
+        let mut saved = Plan {
+            hero: "c1001".into(),
+            instance: Some("a".into()),
+            pieces: SLOT_KEYS.map(String::from),
+            stats: Some([999.; 9]),
+            overflow: Default::default(),
+            goal: Some(Goal::default()),
+            role: PlanRole::Copy,
+        };
+        let mut first = replace_inventory(&vault, &loadouts, first, None, &catalog, None)
+            .unwrap()
+            .snapshot;
+        first.plans.push(saved.clone());
+        write_saved(&vault, &first.entry.key, &first.plans).unwrap();
+        doc["heroes"].as_array_mut().unwrap().pop();
+        doc["items"][0]["main"]["value"] = json!(525);
+        let latest =
+            replace_inventory(&vault, &loadouts, read(&doc).unwrap(), None, &catalog, None)
+                .unwrap()
+                .snapshot;
+        assert_eq!(latest.heroes, ["c1001"]);
+        assert_eq!(
+            latest.inventory.as_ref().unwrap().items[0].main.amount,
+            525.
+        );
+        assert!(latest.plans[0].stats.is_some());
+        assert_ne!(latest.plans[0].stats, saved.stats);
+        doc["items"].as_array_mut().unwrap().remove(0);
+        let latest =
+            replace_inventory(&vault, &loadouts, read(&doc).unwrap(), None, &catalog, None)
+                .unwrap()
+                .snapshot;
+        assert_eq!(latest.indices.len(), 5);
+        saved.pieces[0].clear();
+        saved.stats = None;
+        assert_eq!(latest.plans, [saved]);
+        let again = replace_inventory(&vault, &loadouts, read(&doc).unwrap(), None, &catalog, None)
+            .unwrap()
+            .snapshot;
+        assert_eq!(again.plans, latest.plans);
+        assert!(!again.plans[0].complete());
+        assert_eq!(again.plans[0].missing_label(), "装备失效");
+        doc["items"][1]["ingameId"] = doc["items"][0]["ingameId"].clone();
+        assert!(read(&doc).is_err());
+        assert_eq!(
+            last_source(&vault, &entries(&vault).unwrap()),
+            Some(again.entry)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn cloud_sync_overwrites_primaries_keeps_copies_and_unequips_removed_units() {
         let catalog = Catalog::embedded().unwrap();
         let root = std::env::temp_dir().join(format!(
@@ -1884,7 +2104,7 @@ mod tests {
         let old_key = prev_snap.entry.key.clone();
         let mut prev_plans = prev_snap.plans.clone();
         // Add a local copy for c1001 (survives, with 1 sold piece cleared!),
-        // a copy whose all 6 pieces were sold (dropped), a copy for deleted m2 (dropped),
+        // a copy whose all 6 pieces were sold, a copy for deleted m2,
         // and a simulation copy for unowned c1130 (preserved).
         let mut partial_sold_pieces = SLOT_KEYS.map(|s| format!("b-{s}"));
         partial_sold_pieces[0] = "sold-weapon".into();
@@ -1975,8 +2195,23 @@ mod tests {
                 .share_mode(1)
                 .open(&active)
                 .unwrap();
-            let result = sync_from_cloud(&vault_dir, &loadouts_dir, &prev_path, None, &catalog);
+            let candidate =
+                Snapshot::read_without_local(&prev_path, &loadouts_dir, &catalog).unwrap();
+            let previous_export = root.join("previous-export.json");
+            save_json(&previous_export, &prev_doc).unwrap();
+            let result = replace_inventory(
+                &vault_dir,
+                &loadouts_dir,
+                candidate,
+                None,
+                &catalog,
+                Some(&previous_export),
+            );
             drop(locked);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&fs::read(previous_export).unwrap()).unwrap(),
+                prev_doc
+            );
             assert!(result.is_err());
             assert_eq!(fs::read(&active).unwrap(), before);
             assert_eq!(fs::read(&plans_file).unwrap(), good);
@@ -1994,7 +2229,16 @@ mod tests {
 
         assert_eq!(result.removed_units, 2); // m2 + s1
         assert_eq!(result.unequipped_pieces, 12); // set c + set d
-        assert_eq!(result.kept_copies, 2); // c1001 partial copy + c1130 simulation copy (all-sold copy dropped!)
+        assert_eq!(result.kept_copies, 4);
+        assert!(
+            result
+                .snapshot
+                .plans
+                .iter()
+                .any(|p| p.role == PlanRole::Copy
+                    && p.pieces.iter().all(String::is_empty)
+                    && p.stats.is_none())
+        );
         assert_eq!(result.stored_units, 1); // c1118 warehouse hero
         assert_eq!(result.stored_items, 6); // set a in equip_storage
         assert_eq!(result.entries.len(), 1); // replaced old cloud.json entry
@@ -2031,7 +2275,7 @@ mod tests {
                 && p.pieces[0].is_empty()
                 && p.pieces[1] == "b-Helmet"
         }));
-        // Removed m2's copy is gone!
+        // A saved plan for m2 may remain, but cannot claim the removed instance.
         assert!(
             !result
                 .snapshot
@@ -2048,6 +2292,32 @@ mod tests {
                 .any(|p| p.hero == "c1130" && p.role == PlanRole::Copy)
         );
 
+        // 相同实例编号也不能把上一账号的手动方案带到另一账号。
+        let mut current = result.snapshot.clone();
+        current.cloud_account = Some("first".into());
+        let mut other = cloud_doc.clone();
+        other["cloudAccount"] = json!("another");
+        let next = Snapshot::from_bytes(
+            &prev_path,
+            serde_json::to_vec(&other).unwrap(),
+            &catalog,
+            Some(&loadouts_dir),
+        )
+        .unwrap();
+        let switched = replace_inventory(
+            &vault_dir,
+            &loadouts_dir,
+            next,
+            Some(&current),
+            &catalog,
+            Some(&prev_path),
+        )
+        .unwrap();
+        assert_eq!(switched.kept_copies, 0);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&prev_path).unwrap()).unwrap(),
+            other
+        );
         let _ = fs::remove_dir_all(root);
     }
 }

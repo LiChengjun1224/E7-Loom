@@ -114,12 +114,17 @@ impl ShopBotApp {
         match message {
             Message::MainWindowOpened(id) => {
                 self.main_window = Some(id);
+                let check_app = self.gear_event(fitting::Event::CheckApp(false));
                 if let Some(path) = crate::app::gear_file() {
                     self.page = Page::Gear;
                     let load = self.gear_event(fitting::Event::Load);
-                    return Task::batch([load, self.gear_event(fitting::Event::File(Some(path)))]);
+                    return Task::batch([
+                        check_app,
+                        load,
+                        self.gear_event(fitting::Event::File(Some(path))),
+                    ]);
                 }
-                Task::none()
+                check_app
             }
             Message::Gear(event) => self.gear_event(event),
             Message::OverlayWindowOpened(id) => {
@@ -181,6 +186,7 @@ impl ShopBotApp {
                     return window::close(id);
                 }
                 self.fitting.stop_hotspot();
+                self.fitting.cancel_update();
                 // 主窗口关闭：停掉运行并退出。
                 //
                 // 看门狗：实测 `iced::exit` 之后进程会卡在事件循环的收尾里——

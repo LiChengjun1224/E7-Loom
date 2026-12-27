@@ -34,6 +34,8 @@ pub struct Report {
 // ---------------------------------------------------------------------------
 
 struct Static {
+    date: String,
+    digest: String,
     // code -> (type, level, xp)
     equip: HashMap<String, (String, u64, f64)>,
     // code -> 基础稀有度 grade（刻印档位推算用）
@@ -48,11 +50,58 @@ struct Static {
     devotion: [String; 8],
 }
 
+const EMBEDDED: &[u8] = include_bytes!("../../../../assets/heroes.json.gz");
+
 fn statics() -> &'static Static {
-    static STATIC: OnceLock<Static> = OnceLock::new();
-    STATIC.get_or_init(|| {
-        let source = catalog::inflate(include_bytes!("../../../../assets/heroes.json.gz"))
-            .expect("equipment catalog");
+    static BASE: OnceLock<Static> = OnceLock::new();
+    BASE.get_or_init(|| Static::decode(catalog::UPDATED, EMBEDDED).expect("equipment catalog"))
+}
+
+fn equipment_cache() -> PathBuf {
+    crate::app::default_profile_path().with_file_name("equipment-v1.bin")
+}
+
+impl Static {
+    fn cached(&self) -> Option<Self> {
+        let data = sync::read_limited(&equipment_cache(), 4_194_304 + 74)?;
+        let date = std::str::from_utf8(data.get(..10)?).ok()?;
+        let hash = std::str::from_utf8(data.get(10..74)?).ok()?;
+        let bytes = &data[74..];
+        if date < self.date.as_str() || hash != format!("{:x}", Sha256::digest(bytes)) {
+            return None;
+        }
+        let next = Self::decode(date, bytes).ok()?;
+        next.covers(self).then_some(next)
+    }
+
+    fn covers(&self, old: &Self) -> bool {
+        old.equip
+            .iter()
+            .all(|(id, (kind, _, _))| self.equip.get(id).is_some_and(|v| v.0 == *kind))
+            && old
+                .sets
+                .iter()
+                .all(|(id, key)| self.sets.get(id) == Some(key))
+            && self.equip.values().all(|(kind, level, xp)| {
+                gear_slot(kind).is_none()
+                    || ((1..=255).contains(level) && *xp > 0. && xp.is_finite())
+            })
+            && old.reforgeable.is_subset(&self.reforgeable)
+            && old
+                .grade_rate
+                .keys()
+                .all(|grade| self.grade_rate.get(grade).is_some_and(|v| *v > 0.))
+            && self.power[..=15]
+                .windows(2)
+                .all(|pair| pair[0] > 0. && pair[1] > pair[0])
+            && self.exp[..15]
+                .iter()
+                .chain(&self.exp_artifact[..30])
+                .all(|v| *v > 0.)
+    }
+
+    fn decode(date: &str, bytes: &[u8]) -> Result<Self, String> {
+        let source = catalog::inflate(bytes)?;
         let mut equip = HashMap::new();
         if let Some(map) = source["equipItems"].as_object() {
             for (code, entry) in map {
@@ -127,7 +176,9 @@ fn statics() -> &'static Static {
                 }
             }
         }
-        Static {
+        Ok(Static {
+            date: date.into(),
+            digest: format!("{:x}", Sha256::digest(bytes)),
             equip,
             reforgeable: source["itemEquipUpgrade"]
                 .as_object()
@@ -141,8 +192,29 @@ fn statics() -> &'static Static {
             power,
             grade_rate,
             devotion,
-        }
-    })
+        })
+    }
+}
+
+// 只在新采集或显式导入遇到未知编号时检查公共表。打开已有库存仍使用原解析规则。
+fn refresh_equipment(current: &Static) -> Result<Option<Static>, String> {
+    let path = equipment_cache();
+    let _guard = e7_core::storage::lock_writer(&path.with_added_extension("lock"))
+        .map_err(|e| e.to_string())?;
+    if let Some(newer) = current.cached().filter(|db| db.digest != current.digest) {
+        return Ok(Some(newer));
+    }
+    let Some((date, bytes)) = catalog::metadata(&current.date, &current.digest, None)? else {
+        return Ok(None);
+    };
+    let next = Static::decode(&date, &bytes)?;
+    if !next.covers(current) {
+        return Err("装备表校验失败，沿用现有数据".into());
+    }
+    let mut data = format!("{date}{}", next.digest).into_bytes();
+    data.extend_from_slice(&bytes);
+    e7_core::storage::replace(&path, &data).map_err(|e| e.to_string())?;
+    Ok(Some(next))
 }
 
 pub(super) fn set_key(id: &str) -> Option<&'static str> {
@@ -209,7 +281,14 @@ fn entries(value: Option<&Value>) -> Vec<(Option<String>, &Value)> {
 }
 
 /// 由累计经验推强化等级：逐级与静态表阈值比较（与百里客户端同一算法）。
-fn enhance_of(total_exp: Option<f64>, grade: i64, template_xp: f64, artifact: bool, sk: i64) -> u8 {
+fn enhance_of(
+    db: &Static,
+    total_exp: Option<f64>,
+    grade: i64,
+    template_xp: f64,
+    artifact: bool,
+    sk: i64,
+) -> u8 {
     let cap: i64 = if artifact {
         (sk * 3 + 15).clamp(0, 30)
     } else {
@@ -219,12 +298,8 @@ fn enhance_of(total_exp: Option<f64>, grade: i64, template_xp: f64, artifact: bo
         // 突破决定强化上限，不代表实际已经强化。
         return 0;
     };
-    let rate = statics().grade_rate.get(&grade).copied().unwrap_or(1.0);
-    let table = if artifact {
-        &statics().exp_artifact
-    } else {
-        &statics().exp
-    };
+    let rate = db.grade_rate.get(&grade).copied().unwrap_or(1.0);
+    let table = if artifact { &db.exp_artifact } else { &db.exp };
     let mut level = 0i64;
     while level < cap {
         let need = (rate * template_xp * table[level as usize] + 0.5).floor();
@@ -236,8 +311,113 @@ fn enhance_of(total_exp: Option<f64>, grade: i64, template_xp: f64, artifact: bo
     level as u8
 }
 
+fn source<'a>(account: &'a Value, name: &str) -> Option<&'a Value> {
+    if account["sourceTimes"].get(name).is_some_and(Value::is_null) {
+        return None;
+    }
+    account["sources"]
+        .get(name)
+        .filter(|v| v.is_array() || v.is_object())
+}
+
+fn needs_update(db: &Static, item: &Value) -> bool {
+    let code = item["code"].as_str().unwrap_or_default();
+    (!code.is_empty() && !db.equip.contains_key(code))
+        || item["f"].as_str().is_some_and(|id| {
+            id.starts_with("set_") && !db.sets.contains_key(id) && id != "set_armory"
+        })
+}
+
+fn updated_templates<'a>(
+    rows: impl Iterator<Item = &'a Value>,
+) -> (Option<Static>, Option<String>) {
+    let base = statics();
+    let unknown: Vec<_> = rows.filter(|item| needs_update(base, item)).collect();
+    if unknown.is_empty() {
+        return (None, None);
+    }
+    let cached = base.cached();
+    let db = cached.as_ref().unwrap_or(base);
+    if unknown.iter().all(|item| !needs_update(db, item)) {
+        return (cached, None);
+    }
+    match refresh_equipment(db) {
+        Ok(next) => (next.or(cached), None),
+        Err(err) => (cached, Some(format!("装备表更新失败：{err}"))),
+    }
+}
+
+pub(super) fn normalize_import(doc: &mut Value, notes: &mut Vec<String>) -> bool {
+    let mut changed = false;
+    if doc["coverage"]["heroStorage"] == false {
+        notes.push("英雄仓库未采集".into());
+        if let Some(heroes) = doc.get_mut("heroes").and_then(Value::as_array_mut) {
+            let count = heroes.len();
+            heroes.retain(|hero| hero["storage"] != true && hero["storage"] != 1);
+            changed |= heroes.len() != count;
+        }
+    }
+    let missing_storage = doc["coverage"]["equipStorage"] == false;
+    let rows = match doc {
+        Value::Array(rows) => rows,
+        _ => match doc.get_mut("items").and_then(Value::as_array_mut) {
+            Some(rows) => rows,
+            None => return changed,
+        },
+    };
+    if missing_storage {
+        notes.push("装备仓库未采集".into());
+        let count = rows.len();
+        rows.retain(|item| item["storage"] != true && item["storage"] != 1);
+        changed |= rows.len() != count;
+    }
+    let (tables, warning) = updated_templates(
+        rows.iter()
+            .filter(|row| row["level"] == 0 || super::imported_set(row).is_none()),
+    );
+    if let Some(message) = warning {
+        notes.push(message);
+    }
+    let db = tables.as_ref().unwrap_or_else(|| statics());
+    let unresolved = rows
+        .iter()
+        .filter(|row| {
+            row.get("main").is_some()
+                && (super::imported_set(row).is_none()
+                    && row["f"].as_str().is_none_or(|id| !db.sets.contains_key(id))
+                    || (row["level"] == 0
+                        && row["main"]["value"] == 0
+                        && recover_piece(db, row).is_none()))
+        })
+        .count();
+    if unresolved > 0 {
+        notes.push(format!("未识别装备或套装 {unresolved} 件"));
+    }
+    if tables.is_none() {
+        return changed;
+    }
+    for row in rows {
+        if let Some(recovered) = recover_piece(db, row) {
+            *row = recovered;
+            changed = true;
+        }
+        if super::imported_set(row).is_none()
+            && let Some(set) = row["f"].as_str().and_then(|id| db.sets.get(id))
+        {
+            row["set"] = json!(set);
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub fn convert_account_data(doc: &Value) -> Result<(Value, usize), String> {
+    convert_with_tables(doc, statics())
+}
+
+fn convert_with_tables(doc: &Value, db: &Static) -> Result<(Value, usize), String> {
     let account = doc;
+    let captured = |name: &str| source(account, name).is_some();
     let mut heroes: Vec<Value> = Vec::new();
     let mut other_units: Vec<Value> = Vec::new();
     let mut by_instance: HashMap<String, usize> = HashMap::new();
@@ -247,7 +427,7 @@ pub fn convert_account_data(doc: &Value) -> Result<(Value, usize), String> {
         ("stored_units", false),
         ("gacha_temp_inventory", true),
     ] {
-        for (key, hero) in entries(account.get("sources").and_then(|s| s.get(source_name))) {
+        for (key, hero) in entries(source(account, source_name)) {
             let mut code = text_of(hero.get("code"));
             if temp && code.is_empty() {
                 code = key.clone().unwrap_or_default();
@@ -311,7 +491,7 @@ pub fn convert_account_data(doc: &Value) -> Result<(Value, usize), String> {
             // 刻印：d 为档位偏移，结合英雄基础稀有度推 grade 字母；
             // opt 倒数第 3 位为 '2' 表示自身（专心），否则群阵。
             if let Some(d) = number(hero.get("d")).filter(|d| *d > 0.0) {
-                let base = statics()
+                let base = db
                     .hero_grade
                     .get(&code)
                     .copied()
@@ -326,7 +506,7 @@ pub fn convert_account_data(doc: &Value) -> Result<(Value, usize), String> {
                 };
                 record.insert(
                     "imprint".into(),
-                    json!({"mode": mode, "grade": statics().devotion[index]}),
+                    json!({"mode": mode, "grade": db.devotion[index]}),
                 );
             }
             by_instance.insert(instance, heroes.len());
@@ -334,16 +514,18 @@ pub fn convert_account_data(doc: &Value) -> Result<(Value, usize), String> {
         }
     }
 
+    let mut unknown = 0;
     let mut artifacts = Vec::new();
     let mut exclusives = Vec::new();
     let mut items: Vec<Value> = Vec::new();
     for source_name in ["equips", "equip_storage"] {
-        for (key, equip) in entries(account.get("sources").and_then(|s| s.get(source_name))) {
+        for (key, equip) in entries(source(account, source_name)) {
             let code = text_of(equip.get("code"));
-            let Some((kind, level, template_xp)) = statics().equip.get(&code).cloned() else {
+            let Some((kind, level, template_xp)) = db.equip.get(&code).cloned() else {
                 if !code.is_empty() {
-                    skipped += 1;
+                    unknown += 1;
                 }
+                skipped += 1;
                 continue;
             };
             let wearer = text_of(equip.get("p"));
@@ -370,7 +552,7 @@ pub fn convert_account_data(doc: &Value) -> Result<(Value, usize), String> {
                 .unwrap_or_default();
             match kind.as_str() {
                 "artifact" => {
-                    let level = enhance_of(total_exp, grade, template_xp, true, sk);
+                    let level = enhance_of(db, total_exp, grade, template_xp, true, sk);
                     let mut artifact =
                         json!({"id":text_of(equip.get("id")),"code":code,"level":level});
                     if let Some(n) = breaks {
@@ -397,7 +579,30 @@ pub fn convert_account_data(doc: &Value) -> Result<(Value, usize), String> {
                     }
                 }
                 "weapon" | "helm" | "armor" | "neck" | "ring" | "boot" => {
+                    if equip["f"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty() && !db.sets.contains_key(id))
+                    {
+                        unknown += 1;
+                        skipped += 1;
+                        continue;
+                    }
+                    if equip["op"]
+                        .as_array()
+                        .is_none_or(|rows| rows.len() != ops.len())
+                        || ops.iter().any(|(key, n)| {
+                            !n.is_finite() || (!key.starts_with("ek_") && attr_of(key).is_none())
+                        })
+                        || equip["op"][0]
+                            .as_array()
+                            .and_then(|op| number(op.get(1)))
+                            .is_none_or(|n| !n.is_finite() || n <= 0.)
+                    {
+                        skipped += 1;
+                        continue;
+                    }
                     let Some(row) = convert_piece(
+                        db,
                         equip,
                         key,
                         &kind,
@@ -407,7 +612,7 @@ pub fn convert_account_data(doc: &Value) -> Result<(Value, usize), String> {
                         sk,
                         total_exp,
                         &ops,
-                        if source_name == "equip_storage" {
+                        if source_name == "equip_storage" || !by_instance.contains_key(&wearer) {
                             String::new()
                         } else {
                             wearer
@@ -420,7 +625,7 @@ pub fn convert_account_data(doc: &Value) -> Result<(Value, usize), String> {
                     row["equipCode"] = json!(code);
                     if level == 85
                         && row["enhance"] == 15
-                        && statics().reforgeable.contains(&code)
+                        && db.reforgeable.contains(&code)
                         && let Some(stats) = forecast(&row, equip)
                     {
                         row["reforgeable"] = json!(1);
@@ -439,17 +644,8 @@ pub fn convert_account_data(doc: &Value) -> Result<(Value, usize), String> {
     if heroes.is_empty() && items.is_empty() {
         return Err("云端未返回可用英雄或装备数据".into());
     }
-    let captured = |name: &str| {
-        let source = account.get("sources").and_then(|sources| sources.get(name));
-        if !matches!(source, Some(value) if !value.is_null()) {
-            return false;
-        }
-        match account.get("sourceTimes").and_then(|times| times.get(name)) {
-            Some(time) => !time.is_null(),
-            None => true,
-        }
-    };
     let coverage = json!({
+        "unknownEquipment": unknown,
         "heroStorage": captured("stored_units"),
         "equipStorage": captured("equip_storage"),
         "tempInventory": captured("gacha_temp_inventory"),
@@ -479,6 +675,9 @@ fn coverage_notes(doc: &Value) -> Vec<String> {
         if coverage[key].as_bool() == Some(false) {
             notes.push(note.to_owned());
         }
+    }
+    if let Some(count) = coverage["unknownEquipment"].as_u64().filter(|n| *n > 0) {
+        notes.push(format!("未识别装备或套装 {count} 件"));
     }
     notes
 }
@@ -537,9 +736,9 @@ fn gear_slot(kind: &str) -> Option<usize> {
         .position(|name| *name == kind)
 }
 
-fn main_stat(key: &str, raw: f64, enhance: u8) -> Option<(&'static str, Value)> {
+fn main_stat(db: &Static, key: &str, raw: f64, enhance: u8) -> Option<(&'static str, Value)> {
     let (name, percent) = attr_of(key)?;
-    let power = statics().power[enhance as usize];
+    let power = db.power[enhance as usize];
     let value = raw * power * if percent { 100.0 } else { 1.0 };
     if !(0.0..=10000.0).contains(&value) {
         return None;
@@ -549,17 +748,21 @@ fn main_stat(key: &str, raw: f64, enhance: u8) -> Option<(&'static str, Value)> 
 
 // 导出器缺少装备模板时会写入零等级和零主属性，原始 op 仍保留强化前的数值。
 pub(super) fn recover_unknown_piece(item: &Value) -> Option<Value> {
+    recover_piece(statics(), item)
+}
+
+fn recover_piece(db: &Static, item: &Value) -> Option<Value> {
     if item["level"] != 0 || item["main"]["value"].as_f64()? != 0.0 {
         return None;
     }
-    let (kind, level, _) = statics().equip.get(item["code"].as_str()?)?;
+    let (kind, level, _) = db.equip.get(item["code"].as_str()?)?;
     let slot = SLOT_KEYS[gear_slot(kind)?];
     if *level == 0 || (!item["gear"].is_null() && item["gear"] != slot) {
         return None;
     }
     let enhance = item["enhance"].as_u64().filter(|n| *n <= 15)?;
     let op = item["op"][0].as_array()?;
-    let (name, value) = main_stat(op.first()?.as_str()?, number(op.get(1))?, enhance as u8)?;
+    let (name, value) = main_stat(db, op.first()?.as_str()?, number(op.get(1))?, enhance as u8)?;
     if item["main"]["type"] != name || value.as_f64()? <= 0.0 {
         return None;
     }
@@ -572,6 +775,7 @@ pub(super) fn recover_unknown_piece(item: &Value) -> Option<Value> {
 
 #[allow(clippy::too_many_arguments)]
 fn convert_piece(
+    db: &Static,
     equip: &Value,
     key: Option<String>,
     kind: &str,
@@ -584,10 +788,10 @@ fn convert_piece(
     wearer: String,
 ) -> Option<Value> {
     let gear = gear_slot(kind)?;
-    let set = set_key(equip["f"].as_str()?)?;
+    let set = db.sets.get(equip["f"].as_str()?)?;
     let (main_key, main_raw) = ops.first()?;
-    let enhance = enhance_of(total_exp, grade, template_xp, false, sk);
-    let (main_type, main_value) = main_stat(main_key, *main_raw, enhance)?;
+    let enhance = enhance_of(db, total_exp, grade, template_xp, false, sk);
+    let (main_type, main_value) = main_stat(db, main_key, *main_raw, enhance)?;
     // 副属性按类型聚合（与 Fribbels 存档形态一致）；与主属性同类型的一行舍弃，
     // 避免整件被解析层因重复属性拒绝。ek_* 为套装效果标记行，不入词条。
     let mut aggregated: Vec<(&'static str, f64)> = Vec::new();
@@ -666,7 +870,7 @@ fn convert_piece(
 }
 
 /// 云端响应 → account_data → Fribbels 文档，并给出条数。
-pub fn convert_response(response: &Value) -> Result<(Value, Report), String> {
+fn account_data(response: &Value) -> Result<&Value, String> {
     if let Some(error) = response.get("error").and_then(Value::as_str)
         && !error.is_empty()
     {
@@ -678,7 +882,16 @@ pub fn convert_response(response: &Value) -> Result<(Value, Report), String> {
         .or_else(|| response.get("account_data"))
         .or_else(|| response.get("accountData"))
         .unwrap_or(response);
-    let (doc, skipped) = convert_account_data(account)?;
+    Ok(account)
+}
+
+#[cfg(test)]
+pub fn convert_response(response: &Value) -> Result<(Value, Report), String> {
+    convert_report(account_data(response)?, statics())
+}
+
+fn convert_report(account: &Value, db: &Static) -> Result<(Value, Report), String> {
+    let (doc, skipped) = convert_with_tables(account, db)?;
     let report = Report {
         heroes: doc["heroes"].as_array().map_or(0, Vec::len),
         items: doc["items"].as_array().map_or(0, Vec::len),
@@ -843,13 +1056,78 @@ pub fn finish_capture(pcap: &Path, interface: &str) -> Result<Report, String> {
 }
 
 pub(super) fn save_export(response: &Value, path: PathBuf) -> Result<Report, String> {
-    let (doc, mut report) = convert_response(response)?;
-    if report.items == 0 {
-        return Err("快照没有可用装备，已保留原库存".into());
-    }
+    let (doc, mut report) = prepare_export(response)?;
     save_json(&path, &doc)?;
     report.path = path;
     Ok(report)
+}
+
+pub(super) fn prepare_export(response: &Value) -> Result<(Value, Report), String> {
+    let account = account_data(response)?;
+    if source(account, "equips").is_none() || source(account, "units").is_none() {
+        return Err("快照缺少装备背包或英雄清单，已保留原库存".into());
+    }
+    for name in [
+        "units",
+        "stored_units",
+        "equips",
+        "equip_storage",
+        "gacha_temp_inventory",
+    ] {
+        let rows = &account["sources"][name];
+        if !rows.is_null() && !rows.is_array() && !rows.is_object() {
+            return Err(format!("快照中 {name} 格式异常，已保留原库存"));
+        }
+    }
+    let mut heroes = std::collections::HashSet::new();
+    for name in ["units", "stored_units"] {
+        for (key, row) in entries(source(account, name)) {
+            if text_of(row.get("code")).is_empty() {
+                return Err("英雄快照记录缺少编号，已保留原库存".into());
+            }
+            if let Some(id) = identifier(&row["id"]).or(key)
+                && !heroes.insert(id)
+            {
+                return Err("英雄实例编号重复，已保留原库存".into());
+            }
+        }
+    }
+    let rows = ["equips", "equip_storage"]
+        .into_iter()
+        .flat_map(|key| entries(source(account, key)))
+        .map(|(_, item)| item);
+    let (tables, warning) = updated_templates(rows);
+    let (doc, mut report) = convert_report(account, tables.as_ref().unwrap_or_else(|| statics()))?;
+    if let Some(message) = warning {
+        report.notes.push(message);
+    }
+    if report.skipped > doc["coverage"]["unknownEquipment"].as_u64().unwrap_or(0) as usize {
+        return Err(format!(
+            "快照含异常装备记录，已保留原库存（跳过 {} 条）",
+            report.skipped
+        ));
+    }
+    if report.items == 0 {
+        return Err(format!(
+            "快照没有可用装备，已保留原库存（跳过 {} 条）",
+            report.skipped
+        ));
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut occupied = std::collections::HashSet::new();
+    for (index, row) in doc["items"].as_array().unwrap().iter().enumerate() {
+        let piece = Piece::parse(row, index).ok_or("装备数据不完整，已保留原库存")?;
+        if !piece.stable || !ids.insert(piece.id) {
+            return Err("装备实例编号缺失或重复，已保留原库存".into());
+        }
+        if !piece.owner.is_empty() && !occupied.insert((piece.owner, piece.slot)) {
+            return Err("同一英雄的装备部位重复，已保留原库存".into());
+        }
+        if piece.main.amount <= 0. || piece.subs.iter().any(|s| s.amount <= 0.) {
+            return Err("装备属性异常，已保留原库存".into());
+        }
+    }
+    Ok((doc, report))
 }
 
 // ---------------------------------------------------------------------------
@@ -1439,6 +1717,80 @@ mod tests {
     }
 
     #[test]
+    fn missing_storage_timestamp_excludes_stale_rows_and_reports_coverage() {
+        let mut account = sample_account();
+        account["sources"]["stored_units"] = json!([{"code":"c1001","id":"gone"}]);
+        account["sources"]["equip_storage"]["old"] =
+            account["sources"]["equips"]["inst-ring"].clone();
+        account["sourceTimes"] = json!({"equip_storage":null,"stored_units":null});
+        let (doc, report) = prepare_export(&account).unwrap();
+        assert_eq!(report.items, 2);
+        assert_eq!(report.heroes, 1);
+        assert_eq!(report.artifacts, 0);
+        account["sources"]["equips"]["inst-weapon"]["p"] = json!("gone");
+        let (fresh, _) = prepare_export(&account).unwrap();
+        assert!(
+            fresh["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["equippedById"].is_null())
+        );
+        assert_eq!(report.skipped, 1);
+        assert_eq!(doc["coverage"]["equipStorage"], false);
+        assert!(report.notes.iter().any(|n| n.contains("装备仓库未采集")));
+        account["sources"]["equips"]["inst-ring"]["id"] = json!("inst-weapon");
+        assert!(prepare_export(&account).is_err());
+        account["sources"]["equips"] = Value::Null;
+        assert!(prepare_export(&account).is_err());
+    }
+
+    #[test]
+    fn explicit_import_excludes_uncaptured_storage_only() {
+        let mut doc = json!({"coverage":{"heroStorage":false,"equipStorage":false},
+            "heroes":[{"id":"one"},{"id":"two","storage":true}],
+            "items":[{"id":"first"},{"id":"second","storage":1}]});
+        let mut notes = Vec::new();
+        assert!(normalize_import(&mut doc, &mut notes));
+        assert_eq!(doc["heroes"], json!([{"id":"one"}]));
+        assert_eq!(doc["items"], json!([{"id":"first"}]));
+        assert_eq!(notes.len(), 2);
+        assert!(!normalize_import(&mut doc, &mut Vec::new()));
+    }
+
+    #[test]
+    fn damaged_snapshot_never_replaces_a_good_export() {
+        let path =
+            std::env::temp_dir().join(format!("e7-capture-test-{}.json", std::process::id()));
+        let mut account = sample_account();
+        save_export(&account, path.clone()).unwrap();
+        let good = fs::read(&path).unwrap();
+        account["sources"]["equips"]["inst-ring"]["op"][0][1] = json!(0);
+        assert!(save_export(&account, path.clone()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), good);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn newer_equipment_tables_require_all_previous_templates_and_valid_power() {
+        let base = statics();
+        let mut next = Static::decode(catalog::UPDATED, EMBEDDED).unwrap();
+        assert!(next.covers(base));
+        let mut account = sample_account();
+        account["sources"]["equips"]["inst-ring"]["code"] = json!("new_ring");
+        let template = next.equip["ecw5r"].clone();
+        next.equip.insert("new_ring".into(), template);
+        assert!(next.covers(base));
+        assert_eq!(convert_with_tables(&account, &next).unwrap().1, 1);
+        assert_eq!(convert_account_data(&account).unwrap().1, 2);
+        next.power[15] = 0.;
+        assert!(!next.covers(base));
+        next.power[15] = base.power[15];
+        next.equip.remove("ecw5r");
+        assert!(!next.covers(base));
+    }
+
+    #[test]
     fn export_recovers_unknown_template_only_with_consistent_raw_stats() {
         let mut item = json!({
             "code":"econs_2n", "level":0, "enhance":15, "set":"SpeedSet",
@@ -1594,7 +1946,10 @@ mod tests {
         let response = json!({"game_account": {"account_data": account}});
         let (doc, report) = convert_response(&response).unwrap();
         assert_eq!(report.heroes, 3);
-        assert_eq!(report.notes, vec!["英雄仓库未采集"]);
+        assert_eq!(
+            report.notes,
+            vec!["英雄仓库未采集", "未识别装备或套装 1 件"]
+        );
         let temp: Vec<_> = doc["heroes"]
             .as_array()
             .unwrap()
