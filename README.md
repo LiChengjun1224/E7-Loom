@@ -1,14 +1,14 @@
 # E7-Loom（Orbis · 第七史诗助手）
 
-[![CI](https://github.com/3352152798/E7-Loom/actions/workflows/ci.yml/badge.svg)](https://github.com/3352152798/E7-Loom/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/3352152798/E7-Loom)](https://github.com/3352152798/E7-Loom/releases/latest)
+[![CI](https://github.com/LiChengjun1224/E7-Loom/actions/workflows/ci.yml/badge.svg)](https://github.com/LiChengjun1224/E7-Loom/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/LiChengjun1224/E7-Loom)](https://github.com/LiChengjun1224/E7-Loom/releases/latest)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 
 基于 Rust 与 `iced` 构建的《第七史诗》（Epic Seven）Windows 桌面配装器与辅助工具。**核心特色为离线智能配装器与资源库**，同时内置秘密商店、阿蒂娜的铁匠之路自动化及悬浮统计窗。
 
 ## 下载使用
 
-前往 **[Releases 最新版本](https://github.com/3352152798/E7-Loom/releases/latest)** 按需下载（均附 `.sha256` 校验文件），无需安装 Python 或其他运行时：
+前往 **[Releases 最新版本](https://github.com/LiChengjun1224/E7-Loom/releases/latest)** 按需下载（均附 `.sha256` 校验文件），无需安装 Python 或其他运行时：
 
 - **安装版（推荐）**：`E7-Loom-*-windows-x64-setup.exe` —— 一键安装，带开始菜单 / 桌面快捷方式与卸载项（免管理员权限）。
 - **便携版**：`E7-Loom-*-windows-x64.zip` —— 解压后双击 `e7-shop-bot.exe` 直接运行。

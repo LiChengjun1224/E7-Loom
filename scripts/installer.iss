@@ -2,7 +2,7 @@
   #define MyAppName "E7-Loom"
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.1.3"
 #endif
 #ifndef MySourceDir
   #define MySourceDir "..\release\e7-shop-bot-rs-portable"
@@ -11,7 +11,7 @@
   #define MyOutputDir "..\release"
 #endif
 #ifndef MyOutputBaseFilename
-  #define MyOutputBaseFilename "E7-Loom-v0.1.0-windows-x64-setup"
+  #define MyOutputBaseFilename "E7-Loom-v" + MyAppVersion + "-windows-x64-setup"
 #endif
 
 [Setup]
@@ -19,8 +19,8 @@ AppId={{7B7E100E-5F2A-4D7E-A7C2-E71000000001}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher=E7-Loom Contributors
-AppPublisherURL=https://github.com/3352152798/E7-Loom
-AppSupportURL=https://github.com/3352152798/E7-Loom/issues
+AppPublisherURL=https://github.com/LiChengjun1224/E7-Loom
+AppSupportURL=https://github.com/LiChengjun1224/E7-Loom/issues
 DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
