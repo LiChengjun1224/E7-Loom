@@ -39,7 +39,7 @@ struct Static {
     // code -> 基础稀有度 grade（刻印档位推算用）
     hero_grade: HashMap<String, i64>,
     // itemSets id -> Fribbels 套装键（按中文名与 SETS.label 匹配，匹配不到不收录）
-    sets: HashMap<String, String>,
+    sets: HashMap<String, &'static str>,
     reforgeable: std::collections::HashSet<String>,
     exp: [f64; 31],
     exp_artifact: [f64; 31],
@@ -86,7 +86,7 @@ fn statics() -> &'static Static {
                     .unwrap_or(&name)
                     .replace("生命值", "生命");
                 if let Some(set) = SETS.iter().find(|set| set.1 == label) {
-                    sets.insert(id.clone(), set.0.to_string());
+                    sets.insert(id.clone(), set.0);
                 }
             }
         }
@@ -143,6 +143,10 @@ fn statics() -> &'static Static {
             devotion,
         }
     })
+}
+
+pub(super) fn set_key(id: &str) -> Option<&'static str> {
+    statics().sets.get(id).copied()
 }
 
 fn text_of(value: Option<&Value>) -> String {
@@ -527,6 +531,45 @@ fn forecast(item: &Value, equip: &Value) -> Option<Value> {
     Some(out)
 }
 
+fn gear_slot(kind: &str) -> Option<usize> {
+    ["weapon", "helm", "armor", "neck", "ring", "boot"]
+        .iter()
+        .position(|name| *name == kind)
+}
+
+fn main_stat(key: &str, raw: f64, enhance: u8) -> Option<(&'static str, Value)> {
+    let (name, percent) = attr_of(key)?;
+    let power = statics().power[enhance as usize];
+    let value = raw * power * if percent { 100.0 } else { 1.0 };
+    if !(0.0..=10000.0).contains(&value) {
+        return None;
+    }
+    Some((name, clean(value)))
+}
+
+// 导出器缺少装备模板时会写入零等级和零主属性，原始 op 仍保留强化前的数值。
+pub(super) fn recover_unknown_piece(item: &Value) -> Option<Value> {
+    if item["level"] != 0 || item["main"]["value"].as_f64()? != 0.0 {
+        return None;
+    }
+    let (kind, level, _) = statics().equip.get(item["code"].as_str()?)?;
+    let slot = SLOT_KEYS[gear_slot(kind)?];
+    if *level == 0 || (!item["gear"].is_null() && item["gear"] != slot) {
+        return None;
+    }
+    let enhance = item["enhance"].as_u64().filter(|n| *n <= 15)?;
+    let op = item["op"][0].as_array()?;
+    let (name, value) = main_stat(op.first()?.as_str()?, number(op.get(1))?, enhance as u8)?;
+    if item["main"]["type"] != name || value.as_f64()? <= 0.0 {
+        return None;
+    }
+    let mut recovered = item.clone();
+    recovered["level"] = json!(level);
+    recovered["gear"] = json!(slot);
+    recovered["main"]["value"] = value;
+    Some(recovered)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn convert_piece(
     equip: &Value,
@@ -540,18 +583,11 @@ fn convert_piece(
     ops: &[(String, f64)],
     wearer: String,
 ) -> Option<Value> {
-    let gear = ["weapon", "helm", "armor", "neck", "ring", "boot"]
-        .iter()
-        .position(|name| *name == kind)?;
-    let set = statics().sets.get(&text_of(equip.get("f")))?;
+    let gear = gear_slot(kind)?;
+    let set = set_key(equip["f"].as_str()?)?;
     let (main_key, main_raw) = ops.first()?;
-    let (main_type, main_percent) = attr_of(main_key)?;
     let enhance = enhance_of(total_exp, grade, template_xp, false, sk);
-    let power = statics().power[enhance as usize];
-    let main_value = main_raw * power * if main_percent { 100.0 } else { 1.0 };
-    if !(0.0..=10000.0).contains(&main_value) {
-        return None;
-    }
+    let (main_type, main_value) = main_stat(main_key, *main_raw, enhance)?;
     // 副属性按类型聚合（与 Fribbels 存档形态一致）；与主属性同类型的一行舍弃，
     // 避免整件被解析层因重复属性拒绝。ek_* 为套装效果标记行，不入词条。
     let mut aggregated: Vec<(&'static str, f64)> = Vec::new();
@@ -601,7 +637,7 @@ fn convert_piece(
     }
     item.insert(
         "main".into(),
-        json!({"type": main_type, "value": clean(main_value)}),
+        json!({"type": main_type, "value": main_value}),
     );
     // 原始 op 的 c 行标记转换，u 行仅为重铸。按属性匹配，避免聚合后行号错位。
     let modified: Vec<_> = equip["op"]
@@ -1400,6 +1436,67 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn export_recovers_unknown_template_only_with_consistent_raw_stats() {
+        let mut item = json!({
+            "code":"econs_2n", "level":0, "enhance":15, "set":"SpeedSet",
+            "main":{"type":"AttackPercent","value":0}, "op":[["att_rate",0.13]],
+            "substats":[{"type":"Speed","value":5}]
+        });
+        let doc = json!([item]);
+        let data = crate::gear::Inventory::parse_export(std::path::Path::new("fixture"), &[], &doc)
+            .unwrap()
+            .unwrap();
+        let piece = &data.items[0];
+        assert_eq!(SLOT_KEYS[piece.slot], "Necklace");
+        assert_eq!(piece.level, 88);
+        assert_eq!(piece.main.amount, 65.);
+        assert_eq!(piece.subs[0].amount, 5.);
+
+        item["gear"] = json!("Weapon");
+        assert!(recover_unknown_piece(&item).is_none());
+        item["gear"] = json!("Necklace");
+        item["op"] = json!([["def_rate", 0.13]]);
+        assert!(recover_unknown_piece(&item).is_none());
+        item["op"] = json!([]);
+        assert!(recover_unknown_piece(&item).is_none());
+    }
+
+    #[test]
+    fn export_recovers_sets_from_game_ids() {
+        let mut doc = json!({"items": [
+            {"f":"set_might"},
+            {"f":"set_chase", "set":null},
+            {"f":"set_opener", "set":""},
+            {"f":"set_weak", "set":"WeakSet"},
+            {"f":"set_armory"},
+            {"f":"set_chase", "set":"SpeedSet"},
+            {"set":"set_chase"}
+        ]});
+        for item in doc["items"].as_array_mut().unwrap() {
+            item["gear"] = json!("Weapon");
+            item["level"] = json!(90);
+            item["enhance"] = json!(15);
+            item["main"] = json!({"type":"Attack","value":525});
+            item["substats"] = json!([]);
+        }
+        let data = crate::gear::Inventory::parse_export(std::path::Path::new("fixture"), &[], &doc)
+            .unwrap()
+            .unwrap();
+        let sets: Vec<_> = data.items.iter().map(|item| SETS[item.set].0).collect();
+        assert_eq!(
+            sets,
+            [
+                "FervorSet",
+                "PursuitSet",
+                "WarfareSet",
+                "WeakeningSet",
+                "SpeedSet",
+                "PursuitSet"
+            ]
+        );
     }
 
     #[test]

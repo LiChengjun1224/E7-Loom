@@ -7,6 +7,8 @@ pub struct Audit {
     #[serde(skip)]
     pub(super) quarantined: std::collections::HashSet<String>,
     #[serde(skip)]
+    pub(super) recovered: std::collections::HashSet<String>,
+    #[serde(skip)]
     pub(super) imported_artifacts: std::collections::HashSet<String>,
     #[serde(skip)]
     pub(super) imported_owners: Option<std::collections::HashSet<String>>,

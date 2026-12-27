@@ -166,14 +166,14 @@ impl Inventory {
     }
 
     fn check_snapshot(&self, snapshot: &Snapshot) -> Result<(), String> {
-        if snapshot.owners.len() != self.items.len()
-            && !snapshot.owners.keys().all(|id| {
-                self.items.iter().any(|p| &p.id == id) || self.audit.quarantined.contains(id)
-            })
-            || self
-                .items
-                .iter()
-                .any(|piece| !snapshot.owners.contains_key(&piece.id))
+        let ids: std::collections::HashSet<_> = self.items.iter().map(|piece| &piece.id).collect();
+        if ids
+            .iter()
+            .any(|id| !snapshot.owners.contains_key(*id) && !self.audit.recovered.contains(*id))
+            || snapshot
+                .owners
+                .keys()
+                .any(|id| !ids.contains(id) && !self.audit.quarantined.contains(id))
         {
             return Err("本地配装与装备清单不匹配，请重新导入".into());
         }
@@ -186,9 +186,14 @@ impl Inventory {
         }
         self.check_snapshot(&self.local.current)?;
         for piece in &mut self.items {
-            piece
-                .owner
-                .clone_from(&self.local.current.owners[&piece.id]);
+            // 旧配装没有新识别的装备，作为闲置件加入，避免覆盖已保存的槽位。
+            piece.owner = self
+                .local
+                .current
+                .owners
+                .get(&piece.id)
+                .cloned()
+                .unwrap_or_default();
         }
         Ok(())
     }
@@ -443,6 +448,48 @@ mod tests {
                 &[],
             ),
         }
+    }
+
+    #[test]
+    fn raw_equipment_owners_and_old_snapshots_respect_instance_assignments() {
+        let mut doc = json!({
+            "heroes":[{"code":"c1002","id":11},{"code":"c1002","id":12}],
+            "items":[
+                {"id":"a","ingameEquippedId":"11"},
+                {"id":"b","ingameEquippedId":"undefined","p":12},
+                {"id":"c","ingameEquippedId":"undefined"},
+                {"id":"d","equippedById":"12","ingameEquippedId":"11"}
+            ]
+        });
+        for item in doc["items"].as_array_mut().unwrap() {
+            item["gear"] = json!("Weapon");
+            item["level"] = json!(90);
+            item["enhance"] = json!(15);
+            item["set"] = json!("SpeedSet");
+            item["main"] = json!({"type":"Attack","value":525});
+            item["substats"] = json!([]);
+        }
+        doc["items"][1]["set"] = Value::Null;
+        doc["items"][1]["f"] = json!("set_chase");
+        let mut data = Inventory::parse_export_with_local(
+            Path::new("test"),
+            &[],
+            &doc,
+            Some(Local::default()),
+        )
+        .unwrap()
+        .unwrap();
+        let owners = |db: &Inventory| db.items.iter().map(|p| p.owner.clone()).collect::<Vec<_>>();
+        assert_eq!(owners(&data), ["11", "12", "", "12"]);
+        data.local.current.owners = BTreeMap::from([
+            ("a".into(), "12".into()),
+            ("c".into(), String::new()),
+            ("d".into(), String::new()),
+        ]);
+        data.restore_owners().unwrap();
+        assert_eq!(owners(&data), ["12", "", "", ""]);
+        data.local.current.owners.remove("a");
+        assert!(data.restore_owners().is_err());
     }
 
     #[test]

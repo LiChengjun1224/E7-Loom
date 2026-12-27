@@ -178,6 +178,16 @@ pub const SETS: [(&str, &str, u8); 24] = [
     ("FervorSet", "全力", 2),
 ];
 
+fn imported_set(item: &Value) -> Option<usize> {
+    let index = |key: &str| SETS.iter().position(|entry| entry.0 == key);
+    let key = item["set"].as_str().unwrap_or_default();
+    // 旧版导出器遇到新套装时会省略 set，但仍保留游戏原始字段 f。
+    index(key).or_else(|| {
+        let id = item["f"].as_str().unwrap_or(key);
+        index(capture::set_key(id)?)
+    })
+}
+
 pub fn save_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
     e7_core::storage::replace(path, &bytes).map_err(|e| format!("无法保存：{e}"))
@@ -303,7 +313,7 @@ impl Piece {
 
     fn parse(value: &Value, index: usize) -> Option<Self> {
         let slot = SLOT_KEYS.iter().position(|key| value["gear"] == *key)?;
-        let set = SETS.iter().position(|entry| value["set"] == entry.0)?;
+        let set = imported_set(value)?;
         let mut values = [0.; 11];
         let mut stat = |entry: &Value| -> Option<GearStat> {
             let attr = ATTRS.iter().position(|key| entry["type"] == *key)?;
@@ -439,10 +449,13 @@ impl Inventory {
             ..Default::default()
         };
         let mut ids = std::collections::HashSet::new();
-        let mut items: Vec<_> = list
+        let owners = Worn::equipment_owners(&worn);
+        let items: Vec<_> = list
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
+                let recovered = capture::recover_unknown_piece(entry);
+                let entry = recovered.as_ref().unwrap_or(entry);
                 if entry["main"]["value"].as_f64().is_some_and(|v| v <= 0.) {
                     if let Some(p) = Piece::parse(entry, index) {
                         audit.quarantined.insert(p.id);
@@ -459,17 +472,27 @@ impl Inventory {
                 audit.reforges += usize::from(piece.reforge.is_some());
                 audit.modified += usize::from(piece.mods != 0);
                 Worn::resolve_owner_code(&worn, &instances, entry, &mut piece);
+                if let Some(owner) = owners.get(&(piece.slot, piece.id.as_str()))
+                    && (piece.owner.is_empty() || *owner == "归属冲突")
+                {
+                    piece.owner = (*owner).to_owned();
+                }
+                // 原始游戏归属只补空缺，优先采用导出器中编辑过的穿戴关系。
+                if piece.owner.is_empty() {
+                    piece.owner = ["ingameEquippedId", "p"]
+                        .iter()
+                        .filter_map(|key| identifier(&entry[*key]))
+                        .find(|id| instances.contains(id.as_str()))
+                        .unwrap_or_default();
+                }
+                if recovered.is_some() || entry["set"] != SETS[piece.set].0 {
+                    audit.recovered.insert(piece.id.clone());
+                }
                 Some(piece)
             })
             .filter(|piece| ids.insert(piece.id.clone()))
             .collect();
-        let owners = Worn::equipment_owners(&worn);
-        for piece in &mut items {
-            if let Some(owner) = owners.get(&(piece.slot, piece.id.as_str()))
-                && (piece.owner.is_empty() || *owner == "归属冲突")
-            {
-                piece.owner = (*owner).to_owned();
-            }
+        for piece in &items {
             if !piece.owner.is_empty()
                 && !instances.contains(piece.owner.as_str())
                 && !imported_owners.contains(&piece.owner)
