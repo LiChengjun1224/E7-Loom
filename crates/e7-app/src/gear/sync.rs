@@ -262,9 +262,8 @@ fn local_path(path: &Path) -> bool {
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return false;
     };
-    let drive = match prefix.kind() {
-        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
-        _ => return false,
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+        return false;
     };
     if !path.is_absolute()
         || path

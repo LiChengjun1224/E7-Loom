@@ -928,7 +928,7 @@ mod tests {
                     json!({"error":{"code":"SESSION_EXPIRED","message":"This device session expired."}}),
                 ),
             ],
-            seen.clone(),
+            seen,
         );
         let file = temp_session_file();
         std::fs::write(
@@ -966,7 +966,7 @@ mod tests {
                     json!({"error":{"code":"ACCESS_EXPIRED","message":"expired"}}),
                 ),
             ],
-            seen.clone(),
+            seen,
         );
         let file = temp_session_file();
         let mut session = Session {

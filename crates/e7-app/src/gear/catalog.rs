@@ -646,15 +646,7 @@ fn now() -> u64 {
 }
 
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    #[cfg(windows)]
-    let mut command = std::process::Command::new(
-        PathBuf::from(std::env::var_os("SystemRoot").ok_or("系统目录不可用")?)
-            .join("System32/curl.exe"),
-    );
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
-    #[cfg(not(windows))]
-    let mut command = std::process::Command::new("curl");
+    let mut command = super::capture::curl_command()?;
     const MAX_FETCH_BYTES: u64 = 4_194_304;
     let mut child = command
         .args([

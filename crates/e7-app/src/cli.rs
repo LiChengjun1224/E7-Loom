@@ -613,7 +613,7 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
                         .ok_or("缺少窗口句柄")?
                         .parse::<u64>()
                         .map_err(|_| "窗口句柄无效")?,
-                )
+                );
             }
             _ => return Err(format!("未知选项：{flag}")),
         }
@@ -661,14 +661,11 @@ fn cmd_calibrate(args: &[String]) -> Result<(), String> {
     }
 
     let mut config = crate::app::load_config();
-    let handle = match handle.or(config.window.handle) {
-        Some(handle) => handle,
-        None => {
-            return Err(
-                "需要窗口句柄：`e7-shop-bot calibrate --window <句柄>`（先用 list-windows 查询）"
-                    .into(),
-            );
-        }
+    let Some(handle) = handle.or(config.window.handle) else {
+        return Err(
+            "需要窗口句柄：`e7-shop-bot calibrate --window <句柄>`（先用 list-windows 查询）"
+                .into(),
+        );
     };
 
     let (width, height) = e7_vision::client_size(handle)
@@ -828,7 +825,7 @@ fn export_failures(
             let bytes = std::fs::read(&dest).map_err(|e| format!("读取导出元数据失败: {e}"))?;
             if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 let mut item = serde_json::Map::new();
-                item.insert("json".into(), file_name.clone().into());
+                item.insert("json".into(), file_name.into());
                 let png_path = path.with_extension("png");
                 if png_path.is_file()
                     && let Some(png_name) = png_path.file_name()

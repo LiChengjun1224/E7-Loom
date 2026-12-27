@@ -1,0 +1,356 @@
+use super::*;
+
+pub(super) struct Score {
+    pub(super) total: f64,
+    growth: f64,
+    growth_mask: [bool; 9],
+    conversion: Option<(usize, usize, f64, f64)>,
+    sets: f64,
+    threshold: f64,
+    turn: f64,
+    crit_shortfall: f64,
+    excess_crit: [f64; 2],
+    dual_overflow: f64,
+    cap: f64,
+}
+
+impl Score {
+    pub(super) fn detail(&self, hero: &Hero) -> String {
+        let mut lines = vec![format!(
+            "总计 {:.1} 分（按装备带来的属性提升评分）",
+            self.total
+        )];
+        if self.growth > 0. {
+            let attrs = (0..9)
+                .filter(|&i| self.growth_mask[i])
+                .map(|i| LABELS[i])
+                .collect::<Vec<_>>()
+                .join("、");
+            lines.push(format!("核心属性加分 +{:.1}（{attrs}）", self.growth));
+        }
+        if let Some((source, dest, delta, points)) = self.conversion {
+            let recipient = if source == dest { "后排队友" } else { "" };
+            let unit = if dest >= 4 { "%" } else { "" };
+            lines.push(format!(
+                "被动转化：装备{}转为{recipient}{}{delta:+.1}{unit}，加分 {points:+.1}",
+                LABELS[source], LABELS[dest]
+            ));
+        }
+        if self.sets != 0. {
+            lines.push(format!("套装加分 {:+.1}", self.sets));
+        }
+        if self.turn > 0. {
+            lines.push("暴击率达标（触发额外回合）+3".into());
+        }
+        if self.threshold != 0. {
+            lines.push(format!("防御达到 2000，加分 +{:.1}", self.threshold));
+        } else if hero.id == "c2016" {
+            lines.push("防御不足 2000，扣 5%".into());
+        }
+        if self.cap < 100. && self.cap > 0. && self.crit_shortfall == 0. {
+            lines.push(format!("本英雄暴击率满标为 {}%", self.cap));
+        }
+        if self.crit_shortfall > 0. {
+            lines.push(format!(
+                "暴击率不满 {}%（差 {:.1}%），扣 {:.2}%",
+                self.cap,
+                self.crit_shortfall,
+                100. * (1. - crit_deviation_factor(self.crit_shortfall, 0., 0.))
+            ));
+        }
+        let [rate, damage] = self.excess_crit;
+        if rate + damage > 0. {
+            let mut parts = Vec::new();
+            if rate > 0. {
+                parts.push(format!("暴击率溢出 {rate:.1}%"));
+            }
+            if damage > 0. {
+                parts.push(format!("暴伤溢出 {damage:.1}%"));
+            }
+            lines.push(format!(
+                "{}，扣 {:.2}%",
+                parts.join("、"),
+                100. * (1. - crit_deviation_factor(0., rate, damage))
+            ));
+        }
+        if self.dual_overflow < 1. {
+            lines.push(format!(
+                "夹攻率溢出，扣 {:.2}%",
+                (1. - self.dual_overflow) * 100.
+            ));
+        }
+        if let Some(note) = hero.scoring_note() {
+            lines.push(format!("机制提示：{note}"));
+        }
+        lines.join("\n")
+    }
+}
+
+const CRIT_DEVIATION_STEP: f64 = 2.5;
+const CRIT_DEVIATION_BASE: f64 = 0.01;
+pub(super) const CRIT_DEVIATION_RATIO: f64 = 1.22;
+
+/// 双暴偏离标准点的指数惩罚负担：基础扣分极少，每超 2.5% 惩罚增量按指数级放大。
+pub(super) fn crit_deviation_burden(delta: f64) -> f64 {
+    if delta <= 0. {
+        return 0.;
+    }
+    let steps = (delta / CRIT_DEVIATION_STEP).min(120.);
+    CRIT_DEVIATION_BASE * (CRIT_DEVIATION_RATIO.powf(steps) - 1.)
+}
+
+pub(super) fn crit_deviation_factor(shortfall: f64, excess_rate: f64, excess_damage: f64) -> f64 {
+    1. / (1.
+        + crit_deviation_burden(shortfall)
+        + crit_deviation_burden(excess_rate)
+        + crit_deviation_burden(excess_damage))
+}
+
+#[cfg(test)]
+pub(super) fn effective_scorer<'a>(
+    goal: &Goal,
+    hero: &'a Hero,
+    base: Stats,
+    inventory: Option<&'a Inventory>,
+) -> impl Fn(Stats, &[u8; 24], bool) -> f64 + use<'a> {
+    let score = score_parts(goal, hero, base, inventory);
+    move |stats, counts, complete| score(stats, counts, complete).total
+}
+
+pub(super) fn score_parts<'a>(
+    goal: &Goal,
+    hero: &'a Hero,
+    mut base: Stats,
+    inventory: Option<&'a Inventory>,
+) -> impl Fn(Stats, &[u8; 24], bool) -> Score + use<'a> {
+    let style = goal.style.unwrap_or_else(|| hero.recommended());
+    let cap = goal.score_cap(hero);
+    let starting = base;
+    base[4] = base[4].min(cap);
+    let units = [
+        hero.base[0] * 0.08,
+        hero.base[1] * 0.08,
+        hero.base[2] * 0.08,
+        4.,
+        5.,
+        7.,
+        8.,
+        8.,
+        UNITY_BONUS,
+    ];
+    let core = goal.core_attributes(hero);
+    let preferred = goal.preferred_sets();
+    let factors: Stats =
+        // 每次等价强化保留少量基础收益，手动纳入的非主攻属性也有价值。
+        std::array::from_fn(|index| {
+            let weight = f64::from(goal.weights[index]);
+            let tier = if core[index] && weight == 0. { 0.5 } else { 0.25 };
+            (tier + weight) / units[index].max(1.)
+        });
+    let useful = goal.effective_attributes(hero);
+    let automatic = goal.style.is_none();
+    let profile = (!goal.tags.is_empty()).then(|| traits::Profile::new(goal, hero));
+    let style_crit = if automatic {
+        hero.crit_needed() && !hero.crit_damage_only
+    } else {
+        matches!(
+            style,
+            Style::Damage
+                | Style::Fast
+                | Style::Bruiser
+                | Style::Defense
+                | Style::Counter
+                | Style::Drain
+        )
+    };
+    let mut needs_crit = profile.as_ref().map_or(style_crit, |p| {
+        (p.crit && !p.damage_only) || (!p.custom && style_crit)
+    }) || goal.tags.contains(&Tag::Reference(4));
+    let custom = profile.as_ref().is_some_and(|p| p.custom);
+    let value = move |stats, skills| match &profile {
+        None => style.score(stats, hero, automatic, cap),
+        Some(p) if p.custom => p.value(stats, cap, skills),
+        Some(p) => style.score(stats, hero, automatic, cap) + p.value(stats, cap, skills),
+    };
+    // 每个槽位只算一次，单项偏好与任意数量的联动共享同一份期望伤害。
+    let mut starts = [None; 3];
+    let skills: Vec<_> = (1..=3)
+        .filter_map(|n| {
+            if !goal.tags.iter().any(|t| t.uses_skill(n)) {
+                return None;
+            }
+            let formula = goal.equipped_formula(hero, n, inventory)?.expected();
+            needs_crit |= formula.crit() && hero.skill_crit_chance(n, 0.) < 100.;
+            let initial = formula.score(base, false, 0, false);
+            let idx = usize::from(n - 1);
+            let unit = initial.max(1000.);
+            starts[idx] = Some(initial / unit);
+            Some((
+                idx,
+                formula,
+                initial,
+                unit,
+                goal.tags.contains(&Tag::Skill(n)),
+            ))
+        })
+        .collect();
+    let needs_crit = (needs_crit || goal.damage_skill.is_some() || hero.id == "c2181")
+        && useful[4]
+        && useful[5]
+        && !(hero.id == "c2188" && goal.battle.alternate);
+    let baseline = value(base, starts);
+    let alternate = goal.battle.alternate;
+    let selected_skill = !skills.is_empty() || goal.damage_skill.is_some();
+    let auto_fit = automatic && !custom && !selected_skill;
+    let growth: Stats = std::array::from_fn(|i| {
+        if auto_fit
+            && useful[i]
+            && goal.weights[i] == 0
+            && !goal.tags.iter().any(|t| {
+                matches!(t, Tag::Heal(_) | Tag::Shield(_)) && hero.sustain_stat(*t) == Some(i)
+            })
+        {
+            hero.growth[i] / units[i].max(1.)
+        } else {
+            0.
+        }
+    });
+    let set_fit: Vec<_> = SETS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(key, _, size))| {
+            if !auto_fit
+                || preferred.contains(&i)
+                || goal.sets.iter().any(|name| matches_set(i, name))
+            {
+                return None;
+            }
+            let points = if goal.inactive_set(hero, i, &useful) {
+                if matches!(i, 4 | 6) {
+                    return None;
+                }
+                -2.
+            } else {
+                let rank = hero.gear_sets.iter().position(|name| name == key)?;
+                if Goal::set_attribute(i).is_some_and(|j| !useful[j]) {
+                    return None;
+                }
+                if rank < 2 { 1.5 } else { 0.75 }
+            };
+            Some((i, size, points))
+        })
+        .collect();
+    let non_crit = !hero.crit;
+    let guaranteed_crit = hero.crit_damage_only && cap == 0.;
+    let rate_target = if non_crit || guaranteed_crit {
+        Some(0.)
+    } else if useful[4] && cap > 0. {
+        Some(cap)
+    } else {
+        // 不需要暴击的角色/方案同样要惩罚超出 100% 硬上限的无效暴击溢出。
+        Some(CRIT_CAPS[0])
+    };
+    let cd_limit: f64 = if hero.id == "c2181" {
+        175.
+    } else if goal.battle.has(6) && hero.id != "c2128" && useful[5] {
+        280.
+    } else {
+        350.
+    };
+    let cd_target_base = if non_crit { Some(0.) } else { Some(cd_limit) };
+    let twins = hero.id == "c2185"
+        && (alternate || skills.iter().any(|s| s.0 == 2) || goal.damage_skill == Some(3));
+    let rule = hero.conversion(twins).filter(|&(source, dest, _)| {
+        useful[source] && (auto_fit || useful[dest]) && !(selected_skill && matches!(dest, 0 | 5))
+    });
+    let trigger = hero.growth[4] > 0. && auto_fit && useful[4];
+    let growth_mask = growth.map(|weight| weight != 0.);
+    // 只比装备给本英雄带来的增益。裸面板、刻印和神器不抬高分母。
+    // 传入未封顶合计值：先拆出生效面板和溢出，双暴偏离标准点按指数级扣分；
+    // 排除项既不进乘区也不加权。
+    move |raw: Stats, counts: &[u8; 24], complete| {
+        let (mut stats, overflow) = split_stats(raw);
+        let dual_overflow = 1. / (1. + overflow.dual_attack.max(0.) * 0.01);
+        let threshold = if hero.id == "c2016" && stats[2] >= 2000. {
+            3.
+        } else {
+            0.
+        };
+        let cd_target =
+            cd_target_base.map(|limit| if twins { limit - stats[3] * 0.3 } else { limit });
+        let excess_crit = [
+            rate_target.map_or(0., |target| (raw[4] - starting[4].max(target)).max(0.)),
+            cd_target.map_or(0., |target| (raw[5] - starting[5].max(target)).max(0.)),
+        ];
+        stats[4] = stats[4].min(cap);
+        if let Some(target) = cd_target {
+            stats[5] = stats[5].min(target.max(base[5]));
+        }
+        // 单件预排和未穿齐的中间组合仍可能补满暴击，不能提前压掉暴击件。
+        let crit_shortfall = rate_target
+            .filter(|&target| complete && needs_crit && raw[4] < target && raw[4] > starting[4])
+            .map_or(0., |target| target - raw[4]);
+        let multiplier = hero.score_multiplier(stats[2])
+            * dual_overflow
+            * crit_deviation_factor(crit_shortfall, excess_crit[0], excess_crit[1]);
+        let sets = preferred
+            .iter()
+            .map(|&i| f64::from(counts[i] / SETS[i].2 * SETS[i].2) * 8.)
+            .sum::<f64>()
+            + set_fit
+                .iter()
+                .map(|&(i, size, points)| f64::from(counts[i] / size) * points)
+                .sum::<f64>();
+        let turn = if trigger && stats[4] >= cap && starting[4] < cap {
+            3.
+        } else {
+            0.
+        };
+        let mut extra = sets + threshold + turn;
+        for i in 0..stats.len() {
+            if useful[i] {
+                // 期望伤害已经包含暴击概率，只校正独立的暴伤词条分。
+                let gain = (stats[i] - base[i]) * factors[i];
+                extra += if i == 5 && needs_crit && gain > 0. {
+                    gain * (stats[4] + 100. - cap).clamp(0., 100.) / 100.
+                } else {
+                    gain
+                };
+            } else {
+                stats[i] = base[i];
+            }
+        }
+        let mut values = [None; 3];
+        for &(idx, formula, start, unit, standalone) in &skills {
+            let damage = formula.score(stats, counts[13] >= 2, counts[17] / 2, counts[11] >= 4);
+            values[idx] = Some(damage / unit);
+            if standalone {
+                extra += 40. * (damage - start) / unit;
+            }
+        }
+        let growth = (0..9)
+            .map(|i| (stats[i] - base[i]) * growth[i])
+            .sum::<f64>();
+        let conversion = rule.and_then(|(source, dest, ratio)| {
+            let mut delta = (stats[source] - base[source]) * ratio;
+            if dest == 5 {
+                delta = delta.min((cd_limit - stats[5] - base[source] * ratio).max(0.));
+            }
+            (delta != 0.).then(|| (source, dest, delta, 0.5 * delta / units[dest]))
+        });
+        let points = conversion.map_or(0., |(_, _, _, points)| points);
+        Score {
+            total: (value(stats, values) - baseline + extra + growth + points).max(0.) * multiplier,
+            growth,
+            growth_mask,
+            conversion,
+            sets,
+            threshold,
+            turn,
+            crit_shortfall,
+            excess_crit,
+            dual_overflow,
+            cap: if useful[4] { cap } else { 0. },
+        }
+    }
+}

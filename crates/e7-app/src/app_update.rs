@@ -90,8 +90,8 @@ impl DownloadProgress {
                 let done = self.downloaded.load(Ordering::Relaxed);
                 let total = self.total.load(Ordering::Relaxed);
                 let speed = self.speed_bps.load(Ordering::Relaxed);
-                if total > 0 {
-                    let pct = (done.saturating_mul(100) / total).min(100);
+                if let Some(pct) = done.saturating_mul(100).checked_div(total) {
+                    let pct = pct.min(100);
                     if speed > 0 {
                         format!("{pct}% · {}", format_rate(speed))
                     } else {
@@ -280,16 +280,7 @@ fn detect_install_kind_in(dir: &Path) -> InstallKind {
 }
 
 fn curl_command() -> Result<Command, String> {
-    #[cfg(windows)]
-    let command = {
-        let root = std::env::var_os("SystemRoot").ok_or("系统目录不可用")?;
-        let mut cmd = Command::new(PathBuf::from(root).join("System32/curl.exe"));
-        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
-        cmd
-    };
-    #[cfg(not(windows))]
-    let command = Command::new("curl");
-    Ok(command)
+    crate::gear::capture::curl_command()
 }
 
 fn user_agent() -> String {
@@ -563,13 +554,11 @@ fn download_attempt(
         Err(err) => return AttemptOutcome::Failed(err),
     };
     let ua = user_agent();
-    let dest_str = match part.to_str() {
-        Some(s) => s,
-        None => return AttemptOutcome::Failed("临时文件路径无效".into()),
+    let Some(dest_str) = part.to_str() else {
+        return AttemptOutcome::Failed("临时文件路径无效".into());
     };
-    let hdr_str = match headers_path.to_str() {
-        Some(s) => s,
-        None => return AttemptOutcome::Failed("临时头文件路径无效".into()),
+    let Some(hdr_str) = headers_path.to_str() else {
+        return AttemptOutcome::Failed("临时头文件路径无效".into());
     };
     let max_size = MAX_INSTALLER_BYTES.to_string();
     command.args([
@@ -602,14 +591,13 @@ fn download_attempt(
     if resume {
         command.args(["-C", "-"]);
     }
-    let mut child = match command
+    let Ok(mut child) = command
         .args(["-o", dest_str, "--", url])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return AttemptOutcome::Failed("系统 curl 不可用".into()),
+    else {
+        return AttemptOutcome::Failed("系统 curl 不可用".into());
     };
 
     let mut last_bytes = fs::metadata(part).map(|m| m.len()).unwrap_or(0);

@@ -272,6 +272,10 @@ impl Snapshot {
         ]
     }
 
+    pub fn is_stored(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
     pub fn pending_plans(&self) -> &[Plan] {
         if self.bytes.is_empty() {
             &[]
@@ -1205,6 +1209,45 @@ pub(super) fn commit_cloud(
     )
 }
 
+fn resolved_plan_config(
+    plan: &Plan,
+    inventory: &Inventory,
+    catalog: &Catalog,
+) -> Option<(Accessories, Option<ImprintChoice>)> {
+    let mut hero = catalog.heroes.get(&plan.hero)?.clone();
+    hero.instance.clone_from(&plan.instance);
+    let goal = plan
+        .goal
+        .clone()
+        .unwrap_or_else(|| Plan::imported_goal(&hero, inventory));
+    let accessories = goal.accessories.resolve(&hero, Some(inventory)).ok()?;
+    let imprint = goal
+        .selected_imprint(&hero, Some(inventory))
+        .map(|bonus| bonus.choice);
+    Some((accessories, imprint))
+}
+
+fn matches_cloud_plan(
+    plan: &Plan,
+    cloud_plan: &Plan,
+    inventory: Option<&Inventory>,
+    catalog: &Catalog,
+) -> bool {
+    if plan.goal.is_none() && cloud_plan.goal.is_none() {
+        return true;
+    }
+    let Some(inv) = inventory else {
+        return false;
+    };
+    let Some(plan_config) = resolved_plan_config(plan, inv, catalog) else {
+        return false;
+    };
+    let Some(cloud_config) = resolved_plan_config(cloud_plan, inv, catalog) else {
+        return false;
+    };
+    plan_config == cloud_config
+}
+
 fn replace_inventory(
     vault_dir: &Path,
     loadouts_dir: &Path,
@@ -1298,9 +1341,9 @@ fn replace_inventory(
     let mut merged = std::mem::take(&mut cloud.plans);
     let pending = merged.split_off(cloud.imported_plans);
     assign_roles(&mut merged);
-    let cloud_signatures: HashSet<_> = merged
+    let cloud_signatures: HashMap<_, _> = merged
         .iter()
-        .map(|p| (&p.hero, &p.instance, &p.pieces))
+        .map(|p| ((&p.hero, &p.instance, &p.pieces), p))
         .collect();
     let mut copies = Vec::new();
     // 同一文件重新入库时，数据源可能已从索引移除，但手动保存的方案仍属于该文件。
@@ -1363,9 +1406,10 @@ fn replace_inventory(
                 id.clear();
             }
         }
-        if plan.goal.is_none()
-            && plan.complete()
-            && cloud_signatures.contains(&(&plan.hero, &plan.instance, &plan.pieces))
+        if plan.complete()
+            && let Some(cloud_plan) =
+                cloud_signatures.get(&(&plan.hero, &plan.instance, &plan.pieces))
+            && matches_cloud_plan(&plan, cloud_plan, cloud.inventory.as_deref(), catalog)
         {
             continue;
         }
@@ -1393,7 +1437,19 @@ fn replace_inventory(
             copies.push(plan);
         }
     }
-    for plan in pending {
+    let mut pending: Vec<_> = pending
+        .into_iter()
+        .filter(|plan| {
+            !(plan.complete()
+                && cloud_signatures
+                    .get(&(&plan.hero, &plan.instance, &plan.pieces))
+                    .is_some_and(|cloud_plan| {
+                        matches_cloud_plan(plan, cloud_plan, cloud.inventory.as_deref(), catalog)
+                    }))
+        })
+        .collect();
+    drop(cloud_signatures);
+    for plan in pending.drain(..) {
         if !merged.contains(&plan) && !copies.contains(&plan) {
             merged.push(plan);
         }
@@ -1963,7 +2019,7 @@ mod tests {
         );
         assert!(file.exists() && !root.join(format!("{}.json", data.entry.key)).exists());
         data.store(&root).unwrap();
-        let restored = Snapshot::open(&root, data.entry.clone(), &catalog).unwrap();
+        let restored = Snapshot::open(&root, data.entry, &catalog).unwrap();
         assert_eq!(restored.plans.len(), 3);
         assert_eq!(restored.atlas.len(), catalog.heroes.len());
         assert_eq!(restored.heroes, ["c1001"]);
@@ -2298,7 +2354,7 @@ mod tests {
         // 相同实例编号也不能把上一账号的手动方案带到另一账号。
         let mut current = result.snapshot.clone();
         current.cloud_account = Some("first".into());
-        let mut other = cloud_doc.clone();
+        let mut other = cloud_doc;
         other["cloudAccount"] = json!("another");
         let next = Snapshot::from_bytes(
             &prev_path,
@@ -2386,7 +2442,7 @@ mod tests {
         assert!(synced.snapshot.bytes.is_empty());
 
         // 2. 真正的库内快照在外部被改过 .plans 后，并发校验仍必须生效
-        let stale_vault = synced.snapshot.clone();
+        let stale_vault = synced.snapshot;
         let mut modified = stale_vault.plans.clone();
         modified.push(Plan {
             hero: "c1001".into(),
@@ -2415,6 +2471,237 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("已在其他窗口或进程中变更"), "{err}");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cloud_sync_overwrites_identical_goal_plans_without_spawning_duplicate_copies() {
+        let catalog = Catalog::embedded().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "e7-cloud-sync-dedup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vault_dir = root.join("vault");
+        let loadouts_dir = root.join("loadouts");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::create_dir_all(&loadouts_dir).unwrap();
+
+        let pieces = SLOT_KEYS.map(|slot| format!("gear-{slot}"));
+        let items: Vec<Value> = SLOT_KEYS
+            .iter()
+            .map(|slot| {
+                json!({
+                    "id": format!("gear-{slot}"),
+                    "gear": slot,
+                    "level": 90,
+                    "enhance": 15,
+                    "set": "HealthSet",
+                    "main": {"type": "HealthPercent", "value": 65},
+                    "substats": [{"type": "Speed", "value": 8}],
+                    "equippedById": "unit-1"
+                })
+            })
+            .collect();
+        let doc = json!({
+            "heroes": [{
+                "code": "c1002",
+                "id": "unit-1",
+                "artifact": "ef101",
+                "artifactLevel": 30,
+                "exclusiveEquipment": "exc100201",
+                "exclusiveValue": 14,
+                "imprint": {"mode": "self", "grade": "SSS"}
+            }],
+            "items": items
+        });
+        let cloud_path = root.join("cloud.json");
+        save_json(&cloud_path, &doc).unwrap();
+
+        let first = sync_from_cloud(&vault_dir, &loadouts_dir, &cloud_path, None, &catalog)
+            .unwrap()
+            .snapshot;
+        assert_eq!(first.plans.len(), 1);
+        assert_eq!(first.plans[0].role, PlanRole::Primary);
+
+        // 本地通过智能配装穿戴或存为备选后，方案带有完整 goal（含相同配饰与阵型）。
+        let identical_goal = Goal {
+            minimum: [0., 25000., 0., 180., 0., 0., 0., 0., 0.],
+            accessories: Accessories {
+                artifact: Some("ef101".into()),
+                level: Some(30),
+                exclusive_value: Some(14),
+                imported: false,
+            },
+            imprint: Some(ImprintChoice {
+                team: false,
+                grade: 7,
+            }),
+            ..Default::default()
+        };
+        let different_artifact_goal = Goal {
+            accessories: Accessories {
+                artifact: Some(String::new()),
+                level: None,
+                exclusive_value: Some(14),
+                imported: false,
+            },
+            imprint: Some(ImprintChoice {
+                team: false,
+                grade: 7,
+            }),
+            ..Default::default()
+        };
+        let different_imprint_goal = Goal {
+            accessories: identical_goal.accessories.clone(),
+            imprint: Some(ImprintChoice {
+                team: true,
+                grade: 7,
+            }),
+            ..Default::default()
+        };
+        let different_exclusive_goal = Goal {
+            accessories: Accessories {
+                exclusive_value: Some(12),
+                ..identical_goal.accessories.clone()
+            },
+            imprint: identical_goal.imprint,
+            ..Default::default()
+        };
+
+        let saved_plans = vec![
+            Plan {
+                hero: "c1002".into(),
+                instance: Some("unit-1".into()),
+                pieces: pieces.clone(),
+                stats: first.plans[0].stats,
+                overflow: first.plans[0].overflow,
+                goal: Some(identical_goal.clone()),
+                role: PlanRole::Primary,
+            },
+            Plan {
+                hero: "c1002".into(),
+                instance: Some("unit-1".into()),
+                pieces: pieces.clone(),
+                stats: first.plans[0].stats,
+                overflow: first.plans[0].overflow,
+                goal: Some(identical_goal),
+                role: PlanRole::Copy,
+            },
+            Plan {
+                hero: "c1002".into(),
+                instance: Some("unit-1".into()),
+                pieces: pieces.clone(),
+                stats: None,
+                overflow: Overflow::default(),
+                goal: Some(different_artifact_goal),
+                role: PlanRole::Copy,
+            },
+            Plan {
+                hero: "c1002".into(),
+                instance: Some("unit-1".into()),
+                pieces: pieces.clone(),
+                stats: None,
+                overflow: Overflow::default(),
+                goal: Some(different_imprint_goal),
+                role: PlanRole::Copy,
+            },
+            Plan {
+                hero: "c1002".into(),
+                instance: Some("unit-1".into()),
+                pieces: pieces.clone(),
+                stats: None,
+                overflow: Overflow::default(),
+                goal: Some(different_exclusive_goal),
+                role: PlanRole::Copy,
+            },
+        ];
+        write_saved(&vault_dir, &first.entry.key, &saved_plans).unwrap();
+        let mut active = first;
+        active.activate(&vault_dir, &catalog, saved_plans);
+
+        // 1. 同一快照再次云同步：与云端配置完全一致的主配装与备选应直接覆盖去重，仅保留 3 套配置不同的备选。
+        let resynced = sync_from_cloud(
+            &vault_dir,
+            &loadouts_dir,
+            &cloud_path,
+            Some(&active),
+            &catalog,
+        )
+        .unwrap();
+        assert_eq!(resynced.kept_copies, 3);
+        assert_eq!(resynced.snapshot.plans.len(), 4);
+        assert_eq!(
+            resynced
+                .snapshot
+                .plans
+                .iter()
+                .filter(|p| p.role == PlanRole::Primary)
+                .count(),
+            1
+        );
+        assert_eq!(
+            resynced
+                .snapshot
+                .plans
+                .iter()
+                .filter(|p| p.role == PlanRole::Copy)
+                .count(),
+            3
+        );
+
+        // 2. 只有配置完全一致的主配装时，换新快照（例如新增一件闲置装备）后也直接覆盖，不生成备选。
+        let only_identical = vec![Plan {
+            hero: "c1002".into(),
+            instance: Some("unit-1".into()),
+            pieces,
+            stats: resynced.snapshot.plans[0].stats,
+            overflow: resynced.snapshot.plans[0].overflow,
+            goal: Some(Goal {
+                accessories: Accessories {
+                    artifact: Some("ef101".into()),
+                    level: Some(30),
+                    exclusive_value: Some(14),
+                    imported: false,
+                },
+                imprint: Some(ImprintChoice {
+                    team: false,
+                    grade: 7,
+                }),
+                ..Default::default()
+            }),
+            role: PlanRole::Primary,
+        }];
+        write_saved(&vault_dir, &resynced.snapshot.entry.key, &only_identical).unwrap();
+        let mut active2 = resynced.snapshot;
+        active2.activate(&vault_dir, &catalog, only_identical);
+
+        let mut next_doc = doc;
+        next_doc["items"].as_array_mut().unwrap().push(json!({
+            "id": "extra-weapon",
+            "gear": "Weapon",
+            "level": 90,
+            "enhance": 15,
+            "set": "SpeedSet",
+            "main": {"type": "Attack", "value": 525},
+            "substats": []
+        }));
+        save_json(&cloud_path, &next_doc).unwrap();
+        let updated = sync_from_cloud(
+            &vault_dir,
+            &loadouts_dir,
+            &cloud_path,
+            Some(&active2),
+            &catalog,
+        )
+        .unwrap();
+        assert_eq!(updated.kept_copies, 0);
+        assert_eq!(updated.snapshot.plans.len(), 1);
+        assert_eq!(updated.snapshot.plans[0].role, PlanRole::Primary);
 
         let _ = fs::remove_dir_all(root);
     }

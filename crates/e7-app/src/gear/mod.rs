@@ -111,7 +111,7 @@ pub fn browse(exports_only: bool) -> Option<PathBuf> {
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     let mut buffer = [0u16; 32768];
     let filter: Vec<_> = if exports_only {
-        "百里 / Fribbels 装备导出\0*.txt;*.json\0\0"
+        "百里 / Fribbels 装备导出\0*.txt;*.json\0抓包文件\0*.pcap;*.pcapng\0\0"
     } else {
         "百里 / Fribbels 装备导出\0*.txt;*.json\0抓包文件\0*.pcap;*.pcapng\0百里离线英雄库\0*.apk\0\0"
     }
