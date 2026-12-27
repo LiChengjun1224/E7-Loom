@@ -349,25 +349,7 @@ pub(super) fn table(
             control.into()
         }
     };
-    let title_label = text(title).font(title_font()).size(14).color(epic::TEXT);
-    let title_widget: Element<'static, Message> = if state
-        .plans
-        .get(state.selected)
-        .is_some_and(|plan| plan.approximate)
-    {
-        tooltip(
-            title_label,
-            text("候选较多已裁剪，缩小筛选范围可完整枚举").size(12),
-            tooltip::Position::Top,
-        )
-        .padding(6)
-        .gap(4)
-        .snap_within_viewport(true)
-        .style(epic::well_style)
-        .into()
-    } else {
-        title_label.into()
-    };
+    let title_widget = text(title).font(title_font()).size(14).color(epic::TEXT);
     let controls = row![title_widget, limit_input]
         .extend((state.plans.len() > 1).then(|| {
             let keys = state
@@ -376,14 +358,20 @@ pub(super) fn table(
                 .chain(state.secondary.iter().copied())
                 .map(|(k, d)| format!("{}{}", k.display_name(state), if d { "↓" } else { "↑" }))
                 .collect::<Vec<_>>();
-            let (label, tip) = if state.multi_sort {
+            let (label, hint) = if state.multi_sort {
                 if keys.is_empty() {
-                    ("多列排序 · 选列中".to_owned(), None)
+                    (
+                        "多列排序 · 选列中".to_owned(),
+                        "依次点击最多 3 个表头组合排序，再点同列反向".to_owned(),
+                    )
                 } else {
-                    (format!("多列 ({})", keys.len()), Some(keys.join(" → ")))
+                    (format!("多列 ({})", keys.len()), keys.join(" → "))
                 }
             } else {
-                ("多列排序".to_owned(), None)
+                (
+                    "多列排序".to_owned(),
+                    "依次点击最多 3 个表头组合排序，再点同列反向".to_owned(),
+                )
             };
             let kind = if state.multi_sort {
                 ButtonKind::Secondary
@@ -396,40 +384,41 @@ pub(super) fn table(
                     .padding([2, 6])
                     .on_press(action(Event::MultiSort))
                     .style(move |_, status| epic::button_style(kind, status));
-            if let Some(tip) = tip {
-                tooltip(btn, text(tip).size(12), tooltip::Position::Top)
-                    .padding(6)
-                    .gap(4)
-                    .snap_within_viewport(true)
-                    .style(epic::well_style)
-                    .into()
-            } else {
-                btn.into()
-            }
+            tip(btn, hint, tooltip::Position::Top)
         }))
         .push(Space::new().width(Length::Fill))
         .extend((!state.plans.is_empty() && !state.running).then(|| {
             let dirty = state.changed();
-            let disabled_hint = dirty.then_some("请先重新生成配装");
             row![
                 bar_action(
                     "穿戴为主配装",
-                    disabled_hint,
+                    Some(if dirty {
+                        "请先重新生成配装"
+                    } else {
+                        "设为当前英雄主配装，替换原穿戴并更新装备归属"
+                    }),
                     (!dirty).then(|| action(Event::Library(library::Command::Install))),
                 ),
                 bar_action(
                     "存为备选方案",
-                    disabled_hint,
+                    Some(if dirty {
+                        "请先重新生成配装"
+                    } else {
+                        "仅存到配装库备选，不改变当前穿戴与装备归属"
+                    }),
                     (!dirty).then(|| action(Event::Library(library::Command::SaveCopy))),
                 ),
             ]
             .spacing(6)
             .into()
         }))
-        .extend(
-            (state.shared && !state.running)
-                .then(|| bar_action("AI 全队配装", None, Some(action(Event::Roster(true))))),
-        )
+        .extend((state.shared && !state.running).then(|| {
+            bar_action(
+                "AI 全队配装",
+                Some("按当前装备档为多英雄统一全局配装"),
+                Some(action(Event::Roster(true))),
+            )
+        }))
         .extend(
             state
                 .roster
@@ -437,14 +426,17 @@ pub(super) fn table(
                 .map(|_| bar_action("查看全队方案", None, Some(action(Event::ShowRoster)))),
         )
         .extend(can_undo.then(|| {
-            icon_action(
-                '\u{e2a0}',
-                "撤销上次穿戴",
-                action(Event::Undo),
-                ButtonKind::Ghost,
+            tip(
+                icon_action(
+                    '\u{e2a0}',
+                    "撤销上次穿戴",
+                    action(Event::Undo),
+                    ButtonKind::Ghost,
+                )
+                .padding([3, 8]),
+                "回退上次穿戴的装备、神器与刻印，并同步恢复配装库方案",
+                tooltip::Position::Top,
             )
-            .padding([3, 8])
-            .into()
         }))
         .spacing(10)
         .align_y(Center)
@@ -648,27 +640,33 @@ pub(super) fn roster(state: &Fitting) -> Element<'static, Message> {
     .extend(
         (!report.assigned.is_empty() && !report.simulation && state.using_library_source()).then(
             || {
-                action_button(
-                    "一键全队穿戴",
-                    action(Event::Library(library::Command::InstallRoster)),
-                    ButtonKind::Primary,
+                tip(
+                    action_button(
+                        "一键全队穿戴",
+                        action(Event::Library(library::Command::InstallRoster)),
+                        ButtonKind::Primary,
+                    ),
+                    "为所有已分配英雄应用主配装，并更新本地装备归属",
+                    tooltip::Position::Bottom,
                 )
-                .into()
             },
         ),
     )
     .extend(
         (!report.assigned.is_empty() && !report.simulation).then(|| {
-            action_button(
-                "仅保存到配装库",
-                action(Event::Library(library::Command::CollectRoster)),
-                if state.using_library_source() {
-                    ButtonKind::Secondary
-                } else {
-                    ButtonKind::Primary
-                },
+            tip(
+                action_button(
+                    "仅保存到配装库",
+                    action(Event::Library(library::Command::CollectRoster)),
+                    if state.using_library_source() {
+                        ButtonKind::Secondary
+                    } else {
+                        ButtonKind::Primary
+                    },
+                ),
+                "仅将全部方案存入配装库，不改变当前穿戴",
+                tooltip::Position::Bottom,
             )
-            .into()
         }),
     )
     .push(close_button(ButtonKind::Ghost))

@@ -120,27 +120,39 @@ impl ShopBotApp {
                     ));
             } else {
                 if can_equip {
-                    actions = actions.push(action_button(
-                        "载入方案",
-                        message(Command::EquipAt(index)),
-                        if !is_copy && !is_unworn_primary {
-                            ButtonKind::Primary
-                        } else {
-                            ButtonKind::Secondary
-                        },
+                    actions = actions.push(tip(
+                        action_button(
+                            "载入方案",
+                            message(Command::EquipAt(index)),
+                            if !is_copy && !is_unworn_primary {
+                                ButtonKind::Primary
+                            } else {
+                                ButtonKind::Secondary
+                            },
+                        ),
+                        "前往智能配装页并载入此方案",
+                        tooltip::Position::Top,
                     ));
                 }
                 if can_equip && is_copy && data.plans[index].complete() {
-                    actions = actions.push(action_button(
-                        "设为主配装",
-                        message(Command::SwitchPrimary(index)),
-                        ButtonKind::Primary,
+                    actions = actions.push(tip(
+                        action_button(
+                            "设为主配装",
+                            message(Command::SwitchPrimary(index)),
+                            ButtonKind::Primary,
+                        ),
+                        "升为该英雄主配装，原主配装退回备选并更新穿戴",
+                        tooltip::Position::Top,
                     ));
                 } else if can_equip && is_unworn_primary {
-                    actions = actions.push(action_button(
-                        "重新穿戴",
-                        message(Command::ReapplyPrimary(index)),
-                        ButtonKind::Primary,
+                    actions = actions.push(tip(
+                        action_button(
+                            "重新穿戴",
+                            message(Command::ReapplyPrimary(index)),
+                            ButtonKind::Primary,
+                        ),
+                        "将该主配装的装备重新标记为本英雄穿戴",
+                        tooltip::Position::Top,
                     ));
                 }
                 if can_delete {

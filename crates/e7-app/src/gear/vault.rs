@@ -1232,6 +1232,9 @@ fn replace_inventory(
         ),
         None => index.first(),
     };
+    // 未入库的外部文件快照（`bytes` 非空）不属于配装库版本，不参与库内并发校验；
+    // 置空后在锁内读取真实的库内当前快照，避免从外部文件直接切云同步时反复误报冲突。
+    let previous = previous.filter(|prev| prev.bytes.is_empty());
     if let Some(prev) = previous
         && valid_key(&prev.entry.key)
         && (active_entry.is_none_or(|entry| entry.key != prev.entry.key)
@@ -2318,6 +2321,101 @@ mod tests {
             serde_json::from_slice::<Value>(&fs::read(&prev_path).unwrap()).unwrap(),
             other
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cloud_sync_ignores_external_non_vault_snapshot_but_rejects_stale_vault_snapshot() {
+        let catalog = Catalog::embedded().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "e7-vault-ext-cloud-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vault_dir = root.join("vault");
+        let loadouts_dir = root.join("loadouts");
+        fs::create_dir_all(&root).unwrap();
+
+        let make_doc = |id: &str, atk: u64| {
+            json!({
+                "heroes": [{"name": "c1001", "id": "@inst:1"}],
+                "items": [{
+                    "ingameId": id,
+                    "gear": "Weapon",
+                    "rank": "Epic",
+                    "set": "SpeedSet",
+                    "enhance": 15,
+                    "level": 90,
+                    "main": {"type": "Attack", "value": atk},
+                    "substats": [{"type": "Speed", "value": 10}],
+                    "equippedById": "@inst:1",
+                    "equippedByName": "c1001"
+                }]
+            })
+        };
+        let ext_path = root.join("baili-export.json");
+        fs::write(
+            &ext_path,
+            serde_json::to_vec(&make_doc("ext-1", 500)).unwrap(),
+        )
+        .unwrap();
+        let external = Snapshot::read(&ext_path, &catalog).unwrap();
+        assert!(!external.bytes.is_empty());
+
+        // 1. 外部文件尚未入库（空配装库）时，传入外部快照不应触发并发误报
+        let cloud_path = root.join("cloud.json");
+        let first_cloud = Snapshot::from_bytes(
+            &cloud_path,
+            serde_json::to_vec(&make_doc("cld-1", 525)).unwrap(),
+            &catalog,
+            Some(&loadouts_dir),
+        )
+        .unwrap();
+        let synced = replace_inventory(
+            &vault_dir,
+            &loadouts_dir,
+            first_cloud,
+            Some(&external),
+            &catalog,
+            Some(&cloud_path),
+        )
+        .unwrap();
+        assert!(synced.snapshot.bytes.is_empty());
+
+        // 2. 真正的库内快照在外部被改过 .plans 后，并发校验仍必须生效
+        let stale_vault = synced.snapshot.clone();
+        let mut modified = stale_vault.plans.clone();
+        modified.push(Plan {
+            hero: "c1001".into(),
+            instance: Some("@inst:1".into()),
+            pieces: std::array::from_fn(|i| format!("ext-{i}")),
+            stats: None,
+            overflow: Default::default(),
+            goal: None,
+            role: PlanRole::Copy,
+        });
+        write_saved(&vault_dir, &stale_vault.entry.key, &modified).unwrap();
+        let second_cloud = Snapshot::from_bytes(
+            &cloud_path,
+            serde_json::to_vec(&make_doc("cld-2", 525)).unwrap(),
+            &catalog,
+            Some(&loadouts_dir),
+        )
+        .unwrap();
+        let err = replace_inventory(
+            &vault_dir,
+            &loadouts_dir,
+            second_cloud,
+            Some(&stale_vault),
+            &catalog,
+            Some(&cloud_path),
+        )
+        .unwrap_err();
+        assert!(err.contains("已在其他窗口或进程中变更"), "{err}");
+
         let _ = fs::remove_dir_all(root);
     }
 }

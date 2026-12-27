@@ -164,16 +164,31 @@ impl ShopBotApp {
             };
             let enabled =
                 shared.running && !shared.stop_requested && shared.park_requested == shared.parked;
-            action_button(label, Message::TogglePark, ButtonKind::Secondary)
-                .on_press_maybe(enabled.then_some(Message::TogglePark))
+            let btn = action_button(label, Message::TogglePark, ButtonKind::Secondary)
+                .on_press_maybe(enabled.then_some(Message::TogglePark));
+            if !shared.parked && !shared.park_requested {
+                tip(
+                    btn,
+                    "移至屏幕边缘留 1 像素后台刷店（勿点最小化）",
+                    tooltip::Position::Bottom,
+                )
+            } else {
+                btn.into()
+            }
         } else {
-            icon_action(
-                '\u{e53a}',
-                "只读预览",
-                Message::Preview,
-                ButtonKind::Secondary,
+            tip(
+                icon_action(
+                    '\u{e53a}',
+                    "只读预览",
+                    Message::Preview,
+                    ButtonKind::Secondary,
+                )
+                .on_press_maybe(
+                    (!self.preview_busy && !self.is_running).then_some(Message::Preview),
+                ),
+                "仅截取识别当前画面，不发送点击操作",
+                tooltip::Position::Bottom,
             )
-            .on_press_maybe((!self.preview_busy && !self.is_running).then_some(Message::Preview))
         };
         let source = if self.preview_busy {
             "截图中"

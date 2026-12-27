@@ -6,6 +6,19 @@ use iced::widget::column;
 // 小组件
 // ---------------------------------------------------------------------------
 
+pub(super) fn tip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    hint: impl Into<String>,
+    position: tooltip::Position,
+) -> Element<'a, Message> {
+    tooltip(content, text(hint.into()).size(12), position)
+        .padding(6)
+        .gap(4)
+        .snap_within_viewport(true)
+        .style(epic::well_style)
+        .into()
+}
+
 pub(super) const RESOURCE_ICON_PX: u32 = 40;
 /// 战利品卡（神秘奖牌 / 圣约书签）图标的显示边长。
 pub(super) const LOOT_ICON_PX: u32 = 56;

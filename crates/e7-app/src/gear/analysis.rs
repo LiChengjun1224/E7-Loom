@@ -286,6 +286,30 @@ impl Piece {
         }
         lines.join("\n")
     }
+
+    pub fn reforge_preview(&self) -> Option<String> {
+        let values = self.reforge.as_ref()?;
+        let mut projected = self.clone();
+        let mut lines = Vec::new();
+        for (stat, value) in std::iter::once(&mut projected.main)
+            .chain(&mut projected.subs)
+            .zip(values)
+        {
+            if *value > stat.amount {
+                let old = stat.to_string();
+                stat.amount = *value;
+                lines.push(format!(
+                    "{old} → {value}{}",
+                    if stat.percent { "%" } else { "" }
+                ));
+            }
+        }
+        lines.push(format!(
+            "重铸预测 {} 分 · 未计入当前面板",
+            projected.equipment_score()
+        ));
+        Some(lines.join("\n"))
+    }
 }
 impl Inventory {
     pub fn changes(&self, old: &Self) -> Option<String> {

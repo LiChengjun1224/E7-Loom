@@ -649,6 +649,8 @@ impl ShopBotApp {
         };
         let update_poll = if self.fitting.update_progress.is_some() {
             iced::time::every(Duration::from_millis(200)).map(|_| action(Event::UpdateTick))
+        } else if self.fitting.sniff.is_some() {
+            iced::time::every(Duration::from_millis(400)).map(|_| action(Event::UpdateTick))
         } else {
             Subscription::none()
         };
@@ -1417,7 +1419,10 @@ impl ShopBotApp {
                 state.cloud_confirm = false;
                 state.cloud_stage = cloud::Stage::Sync;
                 state.cloud_note.clear();
-                let previous = state.library.active.clone();
+                let previous = state
+                    .using_library_source()
+                    .then(|| state.library.active.clone())
+                    .flatten();
                 return background(move || {
                     let result = (|| {
                         let (report, synced) =
@@ -2983,14 +2988,19 @@ impl ShopBotApp {
             button(
                 row![
                     glyph(icon, 14.0).color(epic::GOLD),
-                    text(label).size(12).font(title_font()).color(epic::GOLD)
+                    text(label)
+                        .size(12)
+                        .font(title_font())
+                        .color(epic::GOLD)
+                        .wrapping(iced::widget::text::Wrapping::None)
                 ]
                 .spacing(6)
                 .align_y(Center),
             )
+            .width(Length::Shrink)
             .style(|_, status| epic::button_style(ButtonKind::Secondary, status))
             .on_press_maybe(on_press)
-            .padding([6, 10])
+            .padding([5, 10])
             .into(),
         )
     }
@@ -4233,25 +4243,22 @@ fn draw_piece_card(
         };
         picture = picture.push(placed);
     }
-    let face = column![
-        picture,
-        tooltip(
-            text(format!(
-                "{}{}",
-                piece.equipment_score(),
-                if piece.reforge.is_some() { " ↑" } else { "" }
-            ))
-            .font(title_font())
-            .size(12)
-            .color(AMBER),
-            text(piece.potential()).size(12),
-            tooltip::Position::Top
-        )
-        .padding(7)
-        .style(epic::well_style),
-    ]
-    .width(PIECE_FACE_WIDTH)
-    .align_x(Center);
+    let score_label = text(format!(
+        "{}{}",
+        piece.equipment_score(),
+        if piece.reforge.is_some() { " ↑" } else { "" }
+    ))
+    .font(title_font())
+    .size(12)
+    .color(AMBER);
+    let score: Element<'static, Message> = if let Some(preview) = piece.reforge_preview() {
+        tip(score_label, preview, tooltip::Position::Top)
+    } else {
+        score_label.into()
+    };
+    let face = column![picture, score]
+        .width(PIECE_FACE_WIDTH)
+        .align_x(Center);
     let mut details = column![].width(piece_details_width(compact));
     for (index, stat) in std::iter::once(&piece.main).chain(&piece.subs).enumerate() {
         let primary = index == 0;
@@ -4380,19 +4387,22 @@ fn imprint_controls(hero: &Hero, state: &Fitting) -> Element<'static, Message> {
         .on_press_maybe(next.map(|choice| action(Event::Imprint(Some(choice)))))
         .style(|_, status| epic::button_style(ButtonKind::Ghost, status));
     let mode = if selected.team { "群阵" } else { "自身" };
-    let note = if let Some(next) = next {
-        format!(
-            "{mode}刻印 · 切换至{}",
-            if next.team { "群阵" } else { "自身" }
+    let caption = bonus.map_or_else(|| format!("{mode} · 未刻印"), Imprint::description);
+    let icon_control: Element<'static, Message> = if let Some(next) = next {
+        tip(
+            toggle,
+            if next.team {
+                "点击切换为群阵刻印"
+            } else {
+                "点击切换为自身刻印"
+            },
+            tooltip::Position::Top,
         )
     } else {
-        format!("{mode}刻印")
+        toggle.into()
     };
-    let caption = bonus.map_or_else(|| format!("{mode} · 未刻印"), Imprint::description);
     column![
-        tooltip(toggle, text(note).size(12), tooltip::Position::Top)
-            .padding(6)
-            .style(epic::well_style),
+        icon_control,
         bonus_button(
             text(caption)
                 .size(12)
@@ -4828,13 +4838,13 @@ impl ShopBotApp {
             let mut content = row![].spacing(4).align_y(Center).height(20);
             if mode == SetPicker::Required {
                 if state.sets.iter().all(Option::is_none) {
-                    content = content.push(any_icon(18)).push(text("不限").size(13));
+                    content = content.push(text("无").size(13).width(Length::Fill));
                 } else {
                     for index in ordered_sets(&state.sets) {
                         content = content.push(icon(20 + index, 20));
                     }
+                    content = content.push(Space::new().width(Length::Fill));
                 }
-                content = content.push(Space::new().width(Length::Fill));
             } else if excluded {
                 content = content.push(excluded_icons(state.excluded));
             } else {
@@ -4982,13 +4992,7 @@ impl ShopBotApp {
         );
         let main_stat = |slot: usize| {
             row![
-                tooltip(
-                    slot_icon(slot + 3, 17),
-                    text(format!("{}主属性", SLOTS[slot + 3])).size(12),
-                    tooltip::Position::Top
-                )
-                .style(epic::well_style)
-                .padding(5),
+                slot_icon(slot + 3, 17),
                 main_stat_popup(slot, state.main_stats[slot])
             ]
             .align_y(Center)
@@ -5036,9 +5040,13 @@ impl ShopBotApp {
         .spacing(7)
         .align_y(Center);
         let required = row![
-            caption("指定套装").width(54),
+            caption("指定套装")
+                .width(54)
+                .wrapping(iced::widget::text::Wrapping::None),
             choose_set(SetPicker::Required),
-            caption("排除套装"),
+            caption("排除套装")
+                .width(54)
+                .wrapping(iced::widget::text::Wrapping::None),
             choose_set(SetPicker::Excluded),
         ]
         .align_y(Center)
@@ -5125,18 +5133,15 @@ impl ShopBotApp {
                         .map(|_| |enabled| action(Event::Share(enabled))),
                 ),
         );
-        let share: Element<'_, Message> = if state.inventory.is_none() {
-            tooltip(
-                share,
-                text("请先导入装备数据").size(12),
-                tooltip::Position::Bottom,
-            )
-            .padding(6)
-            .style(epic::well_style)
-            .into()
-        } else {
-            share
-        };
+        let share = tip(
+            share,
+            if state.inventory.is_none() {
+                "请先导入装备数据"
+            } else {
+                "共享当前装备档给已接入的 AI 助手，接收配装推荐"
+            },
+            tooltip::Position::Bottom,
+        );
         row![share]
             .extend(state.shared.then(|| {
                 action_button(
@@ -5200,7 +5205,14 @@ impl ShopBotApp {
         let capture_label = if state.capture_busy {
             "解析中…".to_owned()
         } else if let Some(sniffer) = &state.sniff {
-            format!("停止 · {} 包", sniffer.packets())
+            let bytes = sniffer.payload_bytes();
+            if bytes >= 1024 * 1024 {
+                format!("停止 · {:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+            } else if bytes >= 1024 {
+                format!("停止 · {} KB", bytes / 1024)
+            } else {
+                format!("停止 · {} 包", sniffer.packets())
+            }
         } else {
             "开始采集".to_owned()
         };
@@ -5219,7 +5231,7 @@ impl ShopBotApp {
             hint_content(
                 capture_btn,
                 container(
-                    text("需安装 Npcap，登录游戏进入大厅后点停止上传解析")
+                    text("需安装 Npcap，兼容 Clash/TUN 及常见本机代理；先点采集再登录进大厅")
                         .size(12)
                         .color(epic::MUTED),
                 )
@@ -5230,9 +5242,11 @@ impl ShopBotApp {
         };
         tools = tools.push(capture_widget);
         tools = tools.push(state.hotspot.button());
-        tools = tools.push(Element::from(
+        tools = tools.push(tip(
             action_button("云同步", action(Event::CloudOpen), ButtonKind::Secondary)
                 .padding([4, 6]),
+            "登录百里账号拉取云端装备与英雄快照",
+            tooltip::Position::Bottom,
         ));
         let (marker, detail_title, detail) = if let Some(inventory) = &state.inventory {
             let age = state.stamp.as_ref().map_or_else(
@@ -5447,24 +5461,38 @@ impl ShopBotApp {
                     Some(action(Event::Check(true))),
                 )
             };
-        let mut update_glyph = glyph(update_icon, 15.0);
-        let mut update_text = text(update_label).size(12).font(title_font());
+        let mut update_glyph = glyph(update_icon, 14.0);
+        let mut update_text = text(update_label)
+            .size(12)
+            .font(title_font())
+            .wrapping(iced::widget::text::Wrapping::None);
         if let Some(color) = update_accent {
             update_glyph = update_glyph.color(color);
             update_text = update_text.color(color);
         }
-        let update = button(
-            container(row![update_glyph, update_text].spacing(6).align_y(Center))
-                .center_x(Length::Fill),
-        )
-        .width(if state.available_update.is_some() {
-            Length::Shrink
+        let update_hint = if state.update_progress.is_some() {
+            Some("点击取消下载并保留进度")
+        } else if let Some(release) = &state.available_update {
+            Some(if release.can_self_update() {
+                "下载校验安装包后自动静默更新"
+            } else {
+                "打开 GitHub 发布页手动下载"
+            })
+        } else if state.checking || state.app_checking {
+            None
         } else {
-            Length::Fixed(88.0)
-        })
-        .style(move |_, status| epic::button_style(update_kind, status))
-        .on_press_maybe(update_msg)
-        .padding([4, 10]);
+            Some("同时检查英雄库与软件新版本")
+        };
+        let update_btn = button(row![update_glyph, update_text].spacing(5).align_y(Center))
+            .width(Length::Shrink)
+            .style(move |_, status| epic::button_style(update_kind, status))
+            .on_press_maybe(update_msg)
+            .padding([3, 8]);
+        let update: Element<'_, Message> = if let Some(hint) = update_hint {
+            tip(update_btn, hint, tooltip::Position::Top)
+        } else {
+            update_btn.into()
+        };
         let complete = db.complete();
         let info = if complete == db.heroes.len() {
             format!("英雄库 {}  ·  {} 位", db.date, db.heroes.len())

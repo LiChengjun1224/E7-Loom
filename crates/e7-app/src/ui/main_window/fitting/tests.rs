@@ -3243,3 +3243,60 @@ fn reset_confirm_clears_on_unrelated_interaction_but_survives_background_ticks()
     let _ = app.update(Message::SelectPage(Page::Stats));
     assert!(!app.fitting.reset_confirm);
 }
+
+#[test]
+fn required_and_excluded_set_row_do_not_overlap_and_update_button_is_single_line() {
+    use iced::advanced::{layout, widget::Tree};
+    platform::install_cjk_font();
+    let renderer = test_renderer();
+    let mut app = ShopBotApp::default();
+    app.fitting.catalog = Some(Arc::new(Catalog::embedded().unwrap()));
+    app.fitting.hero = "c1170".into();
+
+    for width in [338., 460.] {
+        let mut controls = app.gear_conditions(width < 400.);
+        let mut tree = Tree::new(controls.as_widget());
+        let node = controls.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(width, 478.)),
+        );
+        let required_row = &node.children()[1];
+        let items = required_row.children();
+        assert_eq!(items.len(), 4);
+        for pair in items.windows(2) {
+            assert!(
+                pair[0].bounds().x + pair[0].bounds().width <= pair[1].bounds().x + 0.5,
+                "width={width}: overlap between {:?} and {:?}",
+                pair[0].bounds(),
+                pair[1].bounds()
+            );
+        }
+        assert!(
+            (items[1].bounds().width - items[3].bounds().width).abs() <= 1.,
+            "width={width}: unequal set buttons {} vs {}",
+            items[1].bounds().width,
+            items[3].bounds().width
+        );
+    }
+
+    let mut page = app.gear_page();
+    let mut tree = Tree::new(page.as_widget());
+    let node = page.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(1176., 700.)),
+    );
+    let footer = node.children()[0].children().last().unwrap();
+    let update_btn = footer.children().last().unwrap();
+    assert!(
+        update_btn.bounds().height <= 28.,
+        "检查更新按钮疑似换行：{:?}",
+        update_btn.bounds()
+    );
+    assert!(
+        update_btn.bounds().width >= 70.,
+        "检查更新按钮宽度异常：{:?}",
+        update_btn.bounds()
+    );
+}
