@@ -663,7 +663,7 @@ impl Actions for WindowActions {
             PointSource::Ratio => {
                 log::warn!(
                     "[输入] 刷新按钮未识别到，使用比例兜底 {point:?}（若反复出现请检查游戏窗口尺寸）"
-                )
+                );
             }
             other => log::info!("[输入] 刷新按钮使用{}坐标 {point:?}", other.label()),
         }

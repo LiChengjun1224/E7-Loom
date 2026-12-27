@@ -1,6 +1,7 @@
 //! D3D11 计算着色器。每个识别器复用设备、纹理和视图，驱动不可用时保留 CPU 通路。
 use image::RgbImage;
 use std::sync::{Mutex, OnceLock};
+use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::{
     Direct3D::{D3D_DRIVER_TYPE_HARDWARE, Fxc::D3DCompile},
     Direct3D11::*,
@@ -107,7 +108,7 @@ impl Engine {
             D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
-                None,
+                HMODULE::default(),
                 D3D11_CREATE_DEVICE_FLAG(0),
                 None,
                 D3D11_SDK_VERSION,
@@ -263,7 +264,7 @@ mod tests {
             D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_WARP,
-                None,
+                HMODULE::default(),
                 D3D11_CREATE_DEVICE_FLAG(0),
                 None,
                 D3D11_SDK_VERSION,

@@ -192,23 +192,138 @@ impl WindowIdentity {
 
 /// 声明进程为 Per-Monitor DPI Aware（V2）。
 ///
+#[cfg(windows)]
+fn user32_proc(name: &[u8]) -> Option<usize> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    const USER32: [u16; 11] = [
+        b'u' as u16,
+        b's' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    let module = unsafe { GetModuleHandleW(USER32.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    unsafe { GetProcAddress(module, name.as_ptr()) }.map(|func| func as usize)
+}
+
+#[cfg(windows)]
+fn shcore_proc(name: &[u8]) -> Option<usize> {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    const SHCORE: [u16; 11] = [
+        b's' as u16,
+        b'h' as u16,
+        b'c' as u16,
+        b'o' as u16,
+        b'r' as u16,
+        b'e' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    static MODULE: OnceLock<usize> = OnceLock::new();
+    let module = *MODULE.get_or_init(|| unsafe { LoadLibraryW(SHCORE.as_ptr()) } as usize);
+    if module == 0 {
+        return None;
+    }
+    unsafe { GetProcAddress(module as HMODULE, name.as_ptr()) }.map(|func| func as usize)
+}
+
+/// 查询窗口所在显示器的 DPI（跨 Windows 版本动态探测）。
+///
+/// Win10 1607+ 优先调用 `GetDpiForWindow`；更早系统回退到窗口 DC 的 `LOGPIXELSX`，
+/// 避免因静态导入较新 API 导致旧版 Windows 启动即报找不到入口点。
+#[cfg(windows)]
+pub fn window_dpi(handle: u64) -> u32 {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, LOGPIXELSX, ReleaseDC};
+    let hwnd = handle as HWND;
+    if let Some(addr) = user32_proc(b"GetDpiForWindow\0") {
+        let func: unsafe extern "system" fn(HWND) -> u32 = unsafe { std::mem::transmute(addr) };
+        let dpi = unsafe { func(hwnd) };
+        if dpi > 0 {
+            return dpi.max(96);
+        }
+    }
+    unsafe {
+        let hdc = GetDC(hwnd);
+        if !hdc.is_null() {
+            let dpi = GetDeviceCaps(hdc, LOGPIXELSX as i32);
+            ReleaseDC(hwnd, hdc);
+            if dpi > 0 {
+                return (dpi as u32).max(96);
+            }
+        }
+    }
+    96
+}
+
+#[cfg(not(windows))]
+pub fn window_dpi(_handle: u64) -> u32 {
+    96
+}
+
 /// 不做这一步的后果是**坐标和位图不同源**：DPI 不感知的进程里，
 /// `GetClientRect` 返回被系统虚拟化过的逻辑像素，而 `PrintWindow` 截到的位图
 /// 尺寸又取决于 DC 的缩放——两者一旦不一致，颜色命中的位置和点击位置
 /// 就会整体差一个缩放系数，而且看起来"识别正常、就是点不中"。
+///
+/// 按 Windows 版本由高到低动态降级：
+/// Win10 1703+ `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)` →
+/// Win10 1607 `PER_MONITOR_AWARE` → Win8.1+ `shcore!SetProcessDpiAwareness` →
+/// `SetProcessDPIAware`。
 ///
 /// 已经声明过（清单/manifest 或别处调用）时返回 `Ok`：
 /// Win32 在这种情况下返回 `ERROR_ACCESS_DENIED`，那不是失败。
 #[cfg(windows)]
 pub fn enable_per_monitor_dpi() -> Result<(), String> {
     use windows_sys::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware;
+    use windows_sys::core::BOOL;
     const ERROR_ACCESS_DENIED: i32 = 5;
-    unsafe {
-        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0 {
+    const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
+    const PROCESS_PER_MONITOR_DPI_AWARE: i32 = 2;
+
+    if let Some(addr) = user32_proc(b"SetProcessDpiAwarenessContext\0") {
+        let func: unsafe extern "system" fn(DPI_AWARENESS_CONTEXT) -> BOOL =
+            unsafe { std::mem::transmute(addr) };
+        for context in [
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+        ] {
+            if unsafe { func(context) } != 0 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) {
+                return Ok(());
+            }
+        }
+    }
+    if let Some(addr) = shcore_proc(b"SetProcessDpiAwareness\0") {
+        let func: unsafe extern "system" fn(i32) -> i32 = unsafe { std::mem::transmute(addr) };
+        let hr = unsafe { func(PROCESS_PER_MONITOR_DPI_AWARE) };
+        if hr == 0 || hr == E_ACCESSDENIED {
             return Ok(());
         }
+    }
+    if unsafe { SetProcessDPIAware() } != 0 {
+        return Ok(());
     }
     let error = std::io::Error::last_os_error();
     if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) {
@@ -229,24 +344,60 @@ pub fn enable_per_monitor_dpi() -> Result<(), String> {
 /// 应当在 `doctor` 里直接提示用户。
 #[cfg(windows)]
 pub fn dpi_awareness() -> &'static str {
+    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::UI::HiDpi::{
-        AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+        DPI_AWARENESS, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_SYSTEM_AWARE,
-        DPI_AWARENESS_UNAWARE, GetAwarenessFromDpiAwarenessContext, GetThreadDpiAwarenessContext,
+        DPI_AWARENESS_UNAWARE,
     };
-    unsafe {
-        let context = GetThreadDpiAwarenessContext();
-        if AreDpiAwarenessContextsEqual(context, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0 {
-            return "per-monitor-v2";
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsProcessDPIAware;
+    use windows_sys::core::BOOL;
+
+    if let (Some(get_ctx), Some(eq_ctx), Some(from_ctx)) = (
+        user32_proc(b"GetThreadDpiAwarenessContext\0"),
+        user32_proc(b"AreDpiAwarenessContextsEqual\0"),
+        user32_proc(b"GetAwarenessFromDpiAwarenessContext\0"),
+    ) {
+        let get_ctx: unsafe extern "system" fn() -> DPI_AWARENESS_CONTEXT =
+            unsafe { std::mem::transmute(get_ctx) };
+        let eq_ctx: unsafe extern "system" fn(
+            DPI_AWARENESS_CONTEXT,
+            DPI_AWARENESS_CONTEXT,
+        ) -> BOOL = unsafe { std::mem::transmute(eq_ctx) };
+        let from_ctx: unsafe extern "system" fn(DPI_AWARENESS_CONTEXT) -> DPI_AWARENESS =
+            unsafe { std::mem::transmute(from_ctx) };
+        unsafe {
+            let context = get_ctx();
+            if eq_ctx(context, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0 {
+                return "per-monitor-v2";
+            }
+            if eq_ctx(context, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE) != 0 {
+                return "per-monitor";
+            }
+            return match from_ctx(context) {
+                DPI_AWARENESS_UNAWARE => "unaware",
+                DPI_AWARENESS_SYSTEM_AWARE => "system",
+                _ => "unknown",
+            };
         }
-        if AreDpiAwarenessContextsEqual(context, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE) != 0 {
-            return "per-monitor";
+    }
+    if let Some(addr) = shcore_proc(b"GetProcessDpiAwareness\0") {
+        let func: unsafe extern "system" fn(HANDLE, *mut i32) -> i32 =
+            unsafe { std::mem::transmute(addr) };
+        let mut value = 0i32;
+        if unsafe { func(std::ptr::null_mut(), &mut value) } == 0 {
+            return match value {
+                0 => "unaware",
+                1 => "system",
+                2 => "per-monitor",
+                _ => "unknown",
+            };
         }
-        match GetAwarenessFromDpiAwarenessContext(context) {
-            DPI_AWARENESS_UNAWARE => "unaware",
-            DPI_AWARENESS_SYSTEM_AWARE => "system",
-            _ => "unknown",
-        }
+    }
+    if unsafe { IsProcessDPIAware() } != 0 {
+        "system"
+    } else {
+        "unaware"
     }
 }
 
@@ -258,7 +409,6 @@ pub fn dpi_awareness() -> &'static str {
 #[cfg(windows)]
 pub fn list_windows() -> Result<Vec<WindowInfo>, String> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
-    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetClientRect, GetWindowTextLengthW, GetWindowTextW,
         GetWindowThreadProcessId, IsIconic, IsWindowVisible,
@@ -305,7 +455,7 @@ pub fn list_windows() -> Result<Vec<WindowInfo>, String> {
             title: String::from_utf16_lossy(&title[..copied as usize]),
             client_width: width as u32,
             client_height: height as u32,
-            dpi: unsafe { GetDpiForWindow(hwnd) }.max(96),
+            dpi: window_dpi(hwnd as usize as u64),
         });
         1
     }
@@ -332,7 +482,6 @@ pub fn list_windows() -> Result<Vec<WindowInfo>, String> {
 #[cfg(windows)]
 pub fn window_identity(handle: u64) -> Result<WindowIdentity, String> {
     use windows_sys::Win32::Foundation::{HWND, RECT};
-    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetClassNameW, GetClientRect, GetWindowThreadProcessId, IsIconic, IsWindow,
     };
@@ -363,7 +512,7 @@ pub fn window_identity(handle: u64) -> Result<WindowIdentity, String> {
             class_name: String::from_utf16_lossy(&class[..class_len as usize]),
             client_width: rect.right as u32,
             client_height: rect.bottom as u32,
-            dpi: GetDpiForWindow(hwnd).max(96),
+            dpi: window_dpi(handle),
         })
     }
 }

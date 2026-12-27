@@ -108,10 +108,10 @@ fn publish(
 }
 
 fn remove_temp(temp: &Path) {
-    if let Err(err) = fs::remove_file(temp) {
-        if err.kind() != io::ErrorKind::NotFound {
-            log::warn!("无法清理临时文件 {}: {err}", temp.display());
-        }
+    if let Err(err) = fs::remove_file(temp)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        log::warn!("无法清理临时文件 {}: {err}", temp.display());
     }
 }
 

@@ -1822,7 +1822,7 @@ mod tests {
             let base = frame_hash(&image);
 
             // 在随机位置翻一个字节（含首、尾两个边界）。
-            let mut mutated = image.clone();
+            let mut mutated = image;
             let (w, h) = mutated.dimensions();
             let x = rng.range(0, w - 1);
             let y = rng.range(0, h - 1);

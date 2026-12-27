@@ -2,7 +2,7 @@
   #define MyAppName "E7-Loom"
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.5"
+  #define MyAppVersion "0.1.6"
 #endif
 #ifndef MySourceDir
   #define MySourceDir "..\release\e7-shop-bot-rs-portable"
@@ -58,5 +58,4 @@ Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\e7-shop-bot.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\e7-shop-bot.exe"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\e7-shop-bot.exe"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

@@ -198,7 +198,7 @@ impl ForgeVision {
                 }
                 Scene::Storage => {
                     result.sell_ready = self.sell.locate(frame).is_some()
-                        && rgb([785, 921, 46, 24], [72, 53, 30], [133, 108, 78], 400)
+                        && rgb([785, 921, 46, 24], [72, 53, 30], [133, 108, 78], 400);
                 }
                 Scene::Challenge if !marks(982) => continue,
                 Scene::Lobby => result.entrance = Some(location),

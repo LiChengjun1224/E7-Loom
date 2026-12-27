@@ -82,10 +82,10 @@ impl StopConditions {
             (self.max_skystones, 3, "最多消耗天空石"),
         ];
         for (value, min, label) in checks {
-            if let Some(v) = value {
-                if v < min {
-                    return Err(format!("{label} 不能小于 {min}"));
-                }
+            if let Some(v) = value
+                && v < min
+            {
+                return Err(format!("{label} 不能小于 {min}"));
             }
         }
         Ok(())

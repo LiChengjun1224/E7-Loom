@@ -743,15 +743,15 @@ pub fn resolve_point(
             source: PointSource::Calibrated,
         };
     }
-    if let Some(design) = anchor.design() {
-        if let Some(geometry) = FrameGeometry::from_content(*content) {
-            let point = geometry.design(design);
-            if geometry.contains(point) {
-                return ResolvedPoint {
-                    point,
-                    source: PointSource::Design,
-                };
-            }
+    if let Some(design) = anchor.design()
+        && let Some(geometry) = FrameGeometry::from_content(*content)
+    {
+        let point = geometry.design(design);
+        if geometry.contains(point) {
+            return ResolvedPoint {
+                point,
+                source: PointSource::Design,
+            };
         }
     }
     ResolvedPoint {

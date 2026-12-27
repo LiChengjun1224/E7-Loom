@@ -19,8 +19,17 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+redundant_clone = "warn"
+manual_let_else = "warn"
+cloned_instead_of_copied = "warn"
+flat_map_option = "warn"
+inefficient_to_string = "warn"
+semicolon_if_nothing_returned = "warn"
 
 [profile.release]
 # 识别与 tiny-skia 需要向量化。全局改为 "s" 曾使软渲染切页从 62 ms 退化到 211 ms。

@@ -130,9 +130,8 @@ impl FailureRecorder {
         if self.max_artifacts == 0 {
             return;
         }
-        let entries = match fs::read_dir(&self.output_dir) {
-            Ok(entries) => entries,
-            Err(_) => return,
+        let Ok(entries) = fs::read_dir(&self.output_dir) else {
+            return;
         };
         let mut pngs: Vec<PathBuf> = entries
             .filter_map(|entry| entry.ok())
@@ -154,10 +153,10 @@ impl FailureRecorder {
         for image_path in pngs.into_iter().take(excess) {
             let json_path = image_path.with_extension("json");
             for path in [&image_path, &json_path] {
-                if let Err(error) = fs::remove_file(path) {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        log::warn!("失败记录器：配额清理 {} 失败: {error}", path.display());
-                    }
+                if let Err(error) = fs::remove_file(path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    log::warn!("失败记录器：配额清理 {} 失败: {error}", path.display());
                 }
             }
         }
@@ -236,11 +235,7 @@ fn local_utc_offset_seconds() -> i64 {
     if let Some(offset) = std::env::var("TZ").ok().and_then(|tz| parse_tz_offset(&tz)) {
         return offset;
     }
-    if cfg!(windows) {
-        8 * 3600
-    } else {
-        0
-    }
+    if cfg!(windows) { 8 * 3600 } else { 0 }
 }
 
 /// 解析 `TZ` 里 `+08:00` / `-0500` 形式的固定偏移；其余形式（如 `Asia/Shanghai`）返回 `None`。

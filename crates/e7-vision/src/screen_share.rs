@@ -158,7 +158,7 @@ mod win32 {
     };
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HMODULE, HWND};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
     use windows::Win32::Graphics::Direct3D11::{
@@ -172,7 +172,7 @@ mod win32 {
     };
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
-    use windows::core::{Error as WinError, HRESULT, IInspectable, Interface};
+    use windows::core::{Error as WinError, HRESULT, IInspectable, Interface, Ref};
 
     #[derive(Default)]
     struct Latest {
@@ -244,7 +244,7 @@ mod win32 {
                 D3D11CreateDevice(
                     None,
                     driver,
-                    None,
+                    HMODULE::default(),
                     D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                     None,
                     D3D11_SDK_VERSION,
@@ -435,7 +435,7 @@ mod win32 {
 
         let handler_shared = Arc::clone(&shared);
         let handler = FoundationTypedEventHandler::new(
-            move |pool: &Option<Direct3D11CaptureFramePool>, _args: &Option<IInspectable>| {
+            move |pool: Ref<'_, Direct3D11CaptureFramePool>, _args: Ref<'_, IInspectable>| {
                 let Some(pool) = pool.as_ref() else {
                     return Ok(());
                 };
@@ -465,7 +465,7 @@ mod win32 {
 
         let closed_shared = Arc::clone(&shared);
         let closed_handler = FoundationTypedEventHandler::new(
-            move |_item: &Option<GraphicsCaptureItem>, _args: &Option<IInspectable>| {
+            move |_item: Ref<'_, GraphicsCaptureItem>, _args: Ref<'_, IInspectable>| {
                 let mut latest = closed_shared
                     .latest
                     .lock()

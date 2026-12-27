@@ -16,13 +16,13 @@ use crate::ScanOutcome;
 use image::RgbImage;
 use std::sync::Arc;
 
-use super::{context::RunnerContext, State, StateId};
+use super::{State, StateId, context::RunnerContext};
 use crate::detection::Detection;
 use crate::item::ItemKind;
 use crate::ports::ActionOutcome;
 use crate::shop_flow::{
-    same_row, PendingPurchase, PendingRefresh, PURCHASE_SETTLE_MS, PURCHASE_VERIFY_MS,
-    REFRESH_RETRY_MS, REFRESH_VERIFY_MS,
+    PURCHASE_SETTLE_MS, PURCHASE_VERIFY_MS, PendingPurchase, PendingRefresh, REFRESH_RETRY_MS,
+    REFRESH_VERIFY_MS, same_row,
 };
 
 // ---------------------------------------------------------------------------
@@ -886,13 +886,13 @@ impl State for CancelingPurchaseState {
                 None,
             );
         }
-        if let Some(pending) = ctx.flow.pending_purchase.take() {
-            if !pending.failure_recorded {
-                ctx.mark_purchase_attempt_failed(
-                    &detection_from_pending(pending),
-                    "purchase_cancelled",
-                );
-            }
+        if let Some(pending) = ctx.flow.pending_purchase.take()
+            && !pending.failure_recorded
+        {
+            ctx.mark_purchase_attempt_failed(
+                &detection_from_pending(pending),
+                "purchase_cancelled",
+            );
         }
         ctx.selection = None;
         ctx.flow.purchase_verify_deadline_ms = 0;

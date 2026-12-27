@@ -13,7 +13,7 @@ serde = { version = "1", features = ["derive"] }
 [target.'cfg(windows)'.dependencies]
 # 屏幕共享采集方式走 Windows Graphics Capture（WinRT），需要完整的 `windows` 绑定；
 # 原截图方式仍只用下面的 windows-sys，两套方式共存、互不影响。
-windows = { version = "0.58", features = [
+windows = { version = "0.61", features = [
     "Foundation",
     "Graphics_Capture",
     "Graphics_DirectX",
@@ -35,9 +35,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_Xps",
+    "Win32_System_LibraryLoader",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_HiDpi",
 ] }
+
+[lints]
+workspace = true

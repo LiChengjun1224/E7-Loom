@@ -279,10 +279,10 @@ impl StateMachine {
             return;
         }
 
-        if let Some(current_id) = self.current_state {
-            if let Some(state) = self.states[current_id.index()].as_mut() {
-                state.exit(ctx);
-            }
+        if let Some(current_id) = self.current_state
+            && let Some(state) = self.states[current_id.index()].as_mut()
+        {
+            state.exit(ctx);
         }
 
         let old = self.current_state;
@@ -376,13 +376,13 @@ impl StateMachine {
 
     /// 停滞善后：记录失败目标、作废可能已失效的校准点、关掉卡住的弹窗。
     fn handle_stalled_state(&mut self, current_id: StateId, ctx: &mut RunnerContext) {
-        if PURCHASE_STALL_STATES.contains(&current_id) {
-            if let Some(selection) = ctx.selection.take() {
-                ctx.mark_purchase_attempt_failed(
-                    selection.detection(),
-                    &format!("{current_id}_stalled"),
-                );
-            }
+        if PURCHASE_STALL_STATES.contains(&current_id)
+            && let Some(selection) = ctx.selection.take()
+        {
+            ctx.mark_purchase_attempt_failed(
+                selection.detection(),
+                &format!("{current_id}_stalled"),
+            );
         }
         if REFRESH_STALL_STATES.contains(&current_id) {
             let reason = format!("{current_id}_stalled");
@@ -393,10 +393,10 @@ impl StateMachine {
             StateId::Purchasing => ctx.actions.invalidate_purchase_point(),
             StateId::ConfirmingPurchase | StateId::CancelingPurchase => {
                 ctx.actions.invalidate_purchase_confirm_point();
-                if current_id == StateId::ConfirmingPurchase {
-                    if let Some(image) = &ctx.last_image {
-                        ctx.actions.cancel_purchase(image);
-                    }
+                if current_id == StateId::ConfirmingPurchase
+                    && let Some(image) = &ctx.last_image
+                {
+                    ctx.actions.cancel_purchase(image);
                 }
             }
             StateId::Refreshing => ctx.actions.invalidate_refresh_point(),
