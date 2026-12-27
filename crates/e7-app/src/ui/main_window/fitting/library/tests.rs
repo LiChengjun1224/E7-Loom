@@ -138,7 +138,7 @@ fn saved_copy_only_previews_and_first_copy_promotes_with_equipment() {
     std::fs::write(&export, serde_json::to_vec(&doc).unwrap()).unwrap();
     let active = Snapshot::read(&export, &catalog).unwrap();
     active.store(&dir).unwrap();
-    let mut active = Snapshot::open(&dir, active.entry.clone(), &catalog).unwrap();
+    let mut active = Snapshot::open(&dir, active.entry, &catalog).unwrap();
     let key = active.entry.key.clone();
     let sets = {
         let inventory = Arc::make_mut(active.inventory.as_mut().unwrap());
@@ -715,7 +715,7 @@ fn managing_sources_keeps_the_order_inventory_and_simulated_plans_in_sync() {
     assert!(app.fitting.library.active.is_none());
     assert!(app.fitting.inventory.is_none());
     assert!(app.fitting.plans.is_empty());
-    run(&mut app, Command::Preview(first.clone()));
+    run(&mut app, Command::Preview(first));
     run(&mut app, Command::Confirm);
     let restored = app.fitting.library.active.as_ref().unwrap();
     assert_eq!(restored.plans[0].hero, "c2188");
@@ -1628,7 +1628,7 @@ fn motion_fixture(count: usize) -> (ShopBotApp, PathBuf, String) {
     std::fs::write(&export, serde_json::to_vec(&doc).unwrap()).unwrap();
     let active = Snapshot::read(&export, &catalog).unwrap();
     active.store(&dir).unwrap();
-    let mut active = Snapshot::open(&dir, active.entry.clone(), &catalog).unwrap();
+    let mut active = Snapshot::open(&dir, active.entry, &catalog).unwrap();
     let key = active.entry.key.clone();
     let sets = {
         let inventory = Arc::make_mut(active.inventory.as_mut().unwrap());
@@ -2068,7 +2068,7 @@ fn reapply_primary_restores_multi_copy_hero_ownership() {
     std::fs::write(&export, serde_json::to_vec(&doc).unwrap()).unwrap();
     let snapshot = Snapshot::read(&export, &catalog).unwrap();
     snapshot.store(&dir).unwrap();
-    let mut active = Snapshot::open(&dir, snapshot.entry.clone(), &catalog).unwrap();
+    let mut active = Snapshot::open(&dir, snapshot.entry, &catalog).unwrap();
     let key = active.entry.key.clone();
     let inventory = Arc::make_mut(active.inventory.as_mut().unwrap());
     inventory.set_local_path(root.join(format!("{key}.json")));
@@ -2167,7 +2167,7 @@ fn install_notice_reports_displaced_primary_hero() {
     });
     vault::write_saved(&dir, &key, &plans).unwrap();
     Arc::make_mut(active).activate(&dir, &catalog, plans);
-    let _ = app.saved_plan_action(Command::Install, dir.clone());
+    let _ = app.saved_plan_action(Command::Install, dir);
     let notice = app.fitting.latest_notice().unwrap();
     assert_eq!(notice.kind, Notice::Success);
     assert!(notice.message.contains("已卸下"));
@@ -2209,7 +2209,7 @@ fn equip_at_warns_when_saved_instance_is_missing() {
     std::fs::write(&export, serde_json::to_vec(&doc).unwrap()).unwrap();
     let snapshot = Snapshot::read(&export, &catalog).unwrap();
     snapshot.store(&dir).unwrap();
-    let mut active = Snapshot::open(&dir, snapshot.entry.clone(), &catalog).unwrap();
+    let mut active = Snapshot::open(&dir, snapshot.entry, &catalog).unwrap();
     let key = active.entry.key.clone();
     let inventory = Arc::make_mut(active.inventory.as_mut().unwrap());
     inventory.set_local_path(root.join(format!("{key}.json")));
@@ -2416,4 +2416,115 @@ fn status_filters_distinguish_stored_heroes_and_stored_equipment() {
     assert_eq!(facet_groups(2)[2].1, ["已佩戴", "未佩戴"]);
     assert_eq!(facet_groups(1)[3].1, ["已佩戴", "未佩戴", "库存"]);
     assert_eq!(facet_groups(0)[4].1, ["已拥有", "未拥有", "库存"]);
+}
+
+#[test]
+fn ask_delete_plan_through_library_event_opens_confirmation_without_busy_flash() {
+    let catalog = Arc::new(Catalog::embedded().unwrap());
+    let root = std::env::temp_dir().join(format!(
+        "e7-ask-delete-copy-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let dir = root.join("vault");
+    std::fs::create_dir_all(&dir).unwrap();
+    let slots = ["Weapon", "Helmet", "Armor", "Necklace", "Ring", "Boots"];
+    let mut items = Vec::new();
+    for (tag, owner) in [("a", Some("hero-1")), ("b", None)] {
+        for slot in slots {
+            let mut item = json!({
+                "id": format!("{tag}-{slot}"),
+                "gear": slot,
+                "level": 90,
+                "enhance": 15,
+                "set": "SpeedSet",
+                "main": {"type": "Attack", "value": 525},
+                "substats": []
+            });
+            if let Some(o) = owner {
+                item["equippedById"] = json!(o);
+            }
+            items.push(item);
+        }
+    }
+    let export = root.join("export.json");
+    gear::save_json(
+        &export,
+        &json!({"heroes": [{"code": "c1001", "id": "hero-1"}], "items": items}),
+    )
+    .unwrap();
+    let mut snap = Snapshot::read(&export, &catalog).unwrap();
+    let key = snap.entry.key.clone();
+    let entries = snap.store(&dir).unwrap();
+    let copy = Plan {
+        hero: "c1001".into(),
+        instance: Some("hero-1".into()),
+        pieces: slots.map(|slot| format!("b-{slot}")),
+        stats: None,
+        overflow: Default::default(),
+        goal: Some(Goal::default()),
+        role: PlanRole::Copy,
+    };
+    let saved = vault::save_copy(&dir, &key, snap.plans.clone(), copy).unwrap();
+    snap.activate(&dir, &catalog, saved);
+
+    let mut app = ShopBotApp {
+        page: Page::Library,
+        ..Default::default()
+    };
+    app.fitting.catalog = Some(catalog);
+    app.fitting.source = Some(Source::library());
+    app.fitting.inventory = snap.inventory.clone();
+    app.fitting.library.entries = entries;
+    app.fitting.library.active = Some(Arc::new(snap));
+    app.fitting.library.initialized = true;
+    app.fitting.library.tab = 3;
+
+    let _ = app.library_event(Command::Select(1));
+    assert_eq!(app.panel, Some(Panel::Vault));
+    assert_eq!(app.fitting.library.selected, Some(1));
+
+    // 点击「删除方案」走真正的 library_event 分发，不得触发 busy 闪屏。
+    let _ = app.library_event(Command::AskDeletePlan(Some(1)));
+    assert!(!app.fitting.library.busy);
+    assert_eq!(app.fitting.library.confirm_delete_plan, Some(1));
+
+    // 点「取消」恢复常态。
+    let _ = app.library_event(Command::AskDeletePlan(None));
+    assert!(!app.fitting.library.busy);
+    assert_eq!(app.fitting.library.confirm_delete_plan, None);
+
+    // 再次确认并删除备选方案。
+    let _ = app.library_event(Command::AskDeletePlan(Some(1)));
+    assert_eq!(app.fitting.library.confirm_delete_plan, Some(1));
+    let _ = app.saved_plan_action(Command::DeletePlan(1), dir.clone());
+    assert_eq!(app.fitting.library.confirm_delete_plan, None);
+    assert!(app.panel.is_none());
+    assert_eq!(app.fitting.library.active.as_ref().unwrap().plans.len(), 1);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn dismissing_cloud_modal_keeps_source_manager_open() {
+    let mut app = ShopBotApp {
+        page: Page::Library,
+        ..Default::default()
+    };
+    let _ = app.library_event(Command::Manage);
+    assert!(app.fitting.managing_sources());
+    let _ = app.show_panel(Panel::CloudSync);
+    assert_eq!(app.panel, Some(Panel::CloudSync));
+
+    // 关闭云同步弹窗后仍停留在数据源管理页面。
+    let _ = app.update(Message::Dismiss);
+    assert!(app.panel.is_none());
+    assert!(app.fitting.managing_sources());
+
+    // 切离资源库页面才关闭数据源管理。
+    let _ = app.update(Message::SelectPage(Page::Gear));
+    assert!(!app.fitting.managing_sources());
 }

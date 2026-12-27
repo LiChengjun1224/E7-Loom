@@ -171,12 +171,14 @@ impl ShopBotApp {
                 ));
             }
         } else if state.tab != 0 && can_equip {
-            let already_active = self.fitting.using_library_source()
-                && self
-                    .fitting
-                    .inventory
-                    .as_deref()
-                    .is_some_and(|inv| inv.key() == data.entry.key);
+            let already_active = (!data.is_stored() || self.fitting.using_library_source())
+                && self.fitting.inventory.as_deref().is_some_and(|inv| {
+                    inv.key() == data.entry.key
+                        && data
+                            .inventory
+                            .as_deref()
+                            .is_none_or(|current| inv.path == current.path)
+                });
             let action = action_button(
                 if already_active {
                     "前往智能配装"
