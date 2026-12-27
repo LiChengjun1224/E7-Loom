@@ -54,6 +54,7 @@ pub mod tooltip {
 pub struct Hint<'a> {
     inner: widget::Tooltip<'a, Message>,
     position: tooltip::Position,
+    keep_on_press: bool,
 }
 
 pub fn tooltip<'a>(
@@ -64,6 +65,7 @@ pub fn tooltip<'a>(
     Hint {
         inner: widget::tooltip(content, body, position),
         position,
+        keep_on_press: false,
     }
 }
 
@@ -92,10 +94,16 @@ impl<'a> Hint<'a> {
         self.inner = self.inner.style(style);
         self
     }
+
+    /// 点击控件后保留悬浮提示，适用于就地切换状态/形态的按钮。
+    pub fn keep_on_press(mut self, keep: bool) -> Self {
+        self.keep_on_press = keep;
+        self
+    }
 }
 
 impl<'a> From<Hint<'a>> for Element<'a, Message> {
     fn from(hint: Hint<'a>) -> Self {
-        Effect::Hint(hint.position).wrap(hint.inner)
+        Effect::Hint(hint.position, hint.keep_on_press).wrap(hint.inner)
     }
 }

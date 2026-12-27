@@ -9,7 +9,9 @@ fn hero_tile_hover_changes_only_the_outline() {
     let catalog = Catalog::embedded().unwrap();
     let data = Snapshot::catalog_only(&catalog);
     let mut renderer = crate::ui::main_window::tests::test_renderer();
-    let size = Size::new(120., TILE_HEIGHT[0]);
+    let width = TILE_MIN_WIDTH[0] as u32;
+    let height = TILE_HEIGHT[0] as u32;
+    let size = Size::new(width as f32, height as f32);
     let viewport = iced::Rectangle::with_size(size);
     let mut card = tile(&data, &catalog, 0, 0);
     let mut tree = Tree::new(card.as_widget());
@@ -40,15 +42,77 @@ fn hero_tile_hover_changes_only_the_outline() {
             cursor,
             &viewport,
         );
-        renderer.screenshot(Size::new(120, 160), 1., iced::Color::BLACK)
+        renderer.screenshot(Size::new(width, height), 1., iced::Color::BLACK)
     };
     let idle = render(Cursor::Unavailable);
     let hover = render(Cursor::Available(iced::Point::new(12., 12.)));
     assert_ne!(idle, hover);
-    for y in 5..155 {
-        let inner = (y * 120 + 5) * 4..(y * 120 + 115) * 4;
+    for y in 5..(height as usize - 5) {
+        let inner = (y * width as usize + 5) * 4..(y * width as usize + width as usize - 5) * 4;
         assert_eq!(idle[inner.clone()], hover[inner]);
     }
+}
+
+#[test]
+fn longest_hero_name_fits_single_line_in_codex_tile() {
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::{Layout, Renderer as _, layout, widget::Tree};
+    use iced::mouse::Cursor;
+    platform::install_cjk_font();
+    let catalog = Catalog::embedded().unwrap();
+    let data = Snapshot::catalog_only(&catalog);
+    let longest_index = data
+        .atlas
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, id)| catalog.heroes[*id].name.chars().count())
+        .unwrap()
+        .0;
+    let longest_name = &catalog.heroes[&data.atlas[longest_index]].name;
+    let size = Size::new(TILE_MIN_WIDTH[0], TILE_HEIGHT[0]);
+    let viewport = iced::Rectangle::with_size(size);
+    let mut renderer = crate::ui::main_window::tests::test_renderer();
+    renderer.reset(viewport);
+    let mut card = tile(&data, &catalog, 0, longest_index);
+    let mut tree = Tree::new(card.as_widget());
+    let node =
+        card.as_widget_mut()
+            .layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+    let body = &node.children()[0];
+    let name_slot = &body.children()[1];
+    let name_col = &name_slot.children()[0];
+    let name_text = &name_col.children()[0];
+    // Text line height must stay strictly single-line (<= 20px) and fit inside inner card width.
+    assert!(
+        name_text.size().height <= 20.,
+        "{longest_name} wrapped: {:?}",
+        name_text.size()
+    );
+    assert!(
+        name_text.size().width <= TILE_MIN_WIDTH[0] - 12.,
+        "{longest_name} clipped: {:?} in {}",
+        name_text.size(),
+        TILE_MIN_WIDTH[0]
+    );
+    // Visually save a 2x proof render for sanity checking only when inspecting locally.
+    card.as_widget().draw(
+        &tree,
+        &mut renderer,
+        &Theme::Dark,
+        &Default::default(),
+        Layout::new(&node),
+        Cursor::Unavailable,
+        &viewport,
+    );
+    let pixels = renderer.screenshot(
+        Size::new(size.width as u32 * 2, size.height as u32 * 2),
+        2.,
+        epic::BG,
+    );
+    assert_eq!(
+        pixels.len(),
+        (size.width as usize * 2) * (size.height as usize * 2) * 4
+    );
 }
 
 #[test]

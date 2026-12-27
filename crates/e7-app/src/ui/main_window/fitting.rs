@@ -2353,11 +2353,21 @@ fn delayed_hint<'a>(
     body: impl Into<Element<'a, Message>>,
     delay: Duration,
 ) -> Element<'a, Message> {
+    delayed_hint_with(content, body, delay, false)
+}
+
+fn delayed_hint_with<'a>(
+    content: impl Into<Element<'a, Message>>,
+    body: impl Into<Element<'a, Message>>,
+    delay: Duration,
+    keep_on_press: bool,
+) -> Element<'a, Message> {
     tooltip(content, body, tooltip::Position::Bottom)
         .gap(8)
         .padding(9)
         .delay(delay)
         .snap_within_viewport(true)
+        .keep_on_press(keep_on_press)
         .style(epic::well_style)
         .into()
 }
@@ -4850,11 +4860,21 @@ impl ShopBotApp {
         ]
         .align_y(Center)
         .spacing(7);
-        let reset_btn = if state.reset_confirm {
-            action_button("确认重置", action(Event::Reset), ButtonKind::Danger).padding([4, 6])
+        let (reset_label, reset_event, reset_kind) = if state.reset_confirm {
+            ("确认重置", Event::Reset, ButtonKind::Danger)
         } else {
-            action_button("重置", action(Event::AskReset), ButtonKind::Ghost).padding([4, 6])
+            ("重置", Event::AskReset, ButtonKind::Ghost)
         };
+        let reset_btn = button(
+            container(text(reset_label).size(12).align_x(Center))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+        .width(68)
+        .height(26)
+        .padding([0, 6])
+        .on_press(action(reset_event))
+        .style(move |_, status| epic::button_style(reset_kind, status));
         let controls = row![
             tooltip(
                 motion::toggle(
@@ -4973,16 +4993,24 @@ impl ShopBotApp {
             },
         );
         let source_busy = state.opening || state.library.busy;
-        let load = icon_action(
-            '\u{e116}',
-            if source_busy {
-                "读取中…"
-            } else {
-                "数据源管理"
-            },
-            action(Event::Library(library::Command::Manage)),
-            ButtonKind::Secondary,
+        let load_label = if source_busy {
+            "读取中…"
+        } else {
+            "数据源管理"
+        };
+        let load = button(
+            container(
+                row![
+                    glyph('\u{e116}', 15.0),
+                    text(load_label).size(12).font(title_font())
+                ]
+                .spacing(6)
+                .align_y(Center),
+            )
+            .center_x(Length::Fill),
         )
+        .width(98)
+        .style(|_, status| epic::button_style(ButtonKind::Secondary, status))
         .on_press_maybe((!source_busy).then(|| action(Event::Library(library::Command::Manage))))
         .padding([4, 6]);
         let mut tools = row![Element::from(load)].align_y(Center).spacing(6);
@@ -4993,17 +5021,17 @@ impl ShopBotApp {
         } else {
             "开始采集".to_owned()
         };
-        let capture_btn = action_button(
-            &capture_label,
-            action(Event::SniffToggle),
-            if state.sniff.is_some() {
-                ButtonKind::Primary
-            } else {
-                ButtonKind::Secondary
-            },
-        )
-        .on_press_maybe((!state.capture_busy).then(|| action(Event::SniffToggle)))
-        .padding([4, 6]);
+        let capture_kind = if state.sniff.is_some() {
+            ButtonKind::Primary
+        } else {
+            ButtonKind::Secondary
+        };
+        let capture_btn =
+            button(container(text(capture_label).size(12).align_x(Center)).center_x(Length::Fill))
+                .width(108)
+                .style(move |_, status| epic::button_style(capture_kind, status))
+                .on_press_maybe((!state.capture_busy).then(|| action(Event::SniffToggle)))
+                .padding([4, 6]);
         let capture_widget: Element<'_, Message> = if state.sniff.is_none() && !state.capture_busy {
             hint_content(
                 capture_btn,
@@ -5196,16 +5224,24 @@ impl ShopBotApp {
         ]
         .spacing(if compact { 6 } else { 12 })
         .height((size.height * 0.59).clamp(392., 478.));
-        let update = icon_action(
-            '\u{e148}',
-            if state.checking {
-                "检查中…"
-            } else {
-                "检查更新"
-            },
-            action(Event::Check(true)),
-            ButtonKind::Ghost,
+        let update_label = if state.checking {
+            "检查中…"
+        } else {
+            "检查更新"
+        };
+        let update = button(
+            container(
+                row![
+                    glyph('\u{e148}', 15.0),
+                    text(update_label).size(12).font(title_font())
+                ]
+                .spacing(6)
+                .align_y(Center),
+            )
+            .center_x(Length::Fill),
         )
+        .width(88)
+        .style(|_, status| epic::button_style(ButtonKind::Ghost, status))
         .on_press_maybe((!state.checking).then(|| action(Event::Check(true))))
         .padding([4, 8]);
         let complete = db.complete();

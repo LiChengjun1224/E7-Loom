@@ -246,13 +246,14 @@ pub(super) fn hint<'a>(
         None => gear::skills::get(hero, slot),
     };
     let Some(skill) = selected else {
-        return delayed_hint(
+        return delayed_hint_with(
             content,
             hint_body(
                 gear::battle::caption(hero, slot).0,
                 &gear::battle::tooltip(hero, slot),
             ),
             delay,
+            alternate.is_some(),
         );
     };
     let body = if skill.multipliers.is_empty() {
@@ -377,7 +378,7 @@ pub(super) fn hint<'a>(
                 13,
             ));
     }
-    delayed_hint(content, tip.push(body), delay)
+    delayed_hint_with(content, tip.push(body), delay, alternate.is_some())
 }
 
 pub(super) fn burn_text(skill: &'static Skill, size: u32) -> iced::widget::Text<'static> {

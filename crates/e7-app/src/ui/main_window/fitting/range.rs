@@ -410,6 +410,28 @@ fn stack_pills<'a>(
     }
 }
 
+fn choice_fixed(
+    label: &str,
+    active: bool,
+    edit: Edit,
+    width: f32,
+    height: f32,
+) -> motion::Action<'static> {
+    button(
+        container(motion::mark(
+            label,
+            active,
+            text(label.to_owned()).size(12).align_x(Center),
+        ))
+        .center_x(Length::Fill)
+        .center_y(Length::Fill),
+    )
+    .width(width)
+    .height(height)
+    .on_press(event(edit))
+    .padding([0, 4])
+    .style(popup_item_style(active))
+}
 pub(super) fn burn_control(
     skill: &'static gear::skills::Skill,
     enabled: bool,
@@ -418,16 +440,24 @@ pub(super) fn burn_control(
         return None;
     }
     let trigger = button(
-        row![soul_icon(), text("烧魂").size(12)]
-            .spacing(3)
-            .align_y(Center),
+        container(
+            row![soul_icon(), text("烧魂").size(12)]
+                .spacing(4)
+                .align_y(Center),
+        )
+        .center_x(Length::Fill)
+        .center_y(Length::Fill),
     )
-    .padding([3, 5])
+    .width(60)
+    .height(26)
+    .padding([0, 4])
     .style(effect_style(enabled, false))
     .on_press(event(Edit::Burn));
-    Some(hint_content(
+    Some(delayed_hint_with(
         trigger,
         container(skills::burn_text(skill, 12)).max_width(300),
+        HINT_DELAY,
+        true,
     ))
 }
 
@@ -486,21 +516,27 @@ impl Fitting {
             "伤害计算"
         };
         let tabs = row![
-            choice("属性目标", !r.open, Edit::Show(false)),
-            choice(damage_tab, r.open, Edit::Show(true)),
+            choice_fixed("属性目标", !r.open, Edit::Show(false), 64., 26.),
+            choice_fixed(damage_tab, r.open, Edit::Show(true), 78., 26.),
             Space::new().width(Length::Fill)
         ]
         .extend(r.open.then(|| {
             let mut reset = button(
-                text(if dirty {
-                    "• 还原状态"
-                } else {
-                    "还原状态"
-                })
-                .size(12)
-                .align_x(Center),
+                container(
+                    text(if dirty {
+                        "• 还原状态"
+                    } else {
+                        "还原状态"
+                    })
+                    .size(12)
+                    .align_x(Center),
+                )
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
             )
-            .padding([3, 7])
+            .width(84)
+            .height(26)
+            .padding([0, 6])
             .on_press_maybe(dirty.then(|| event(Edit::ResetFight)))
             .style(popup_item_style(false));
             if dirty {
@@ -512,8 +548,9 @@ impl Fitting {
             }
             reset.into()
         }))
+        .height(26)
         .align_y(Center)
-        .spacing(3);
+        .spacing(4);
         let body = if r.open { self.damage_panel() } else { fields };
         column![tabs, motion::slide(usize::from(r.open), body)]
             .spacing(5)
@@ -657,10 +694,11 @@ impl Fitting {
             .width(Length::Fill)
             .clip(true),
         ]
+        .height(26)
         .align_y(Center)
-        .spacing(5);
+        .spacing(6);
         if battle::form(hero, focus).is_some() {
-            title = title.push(choice(
+            title = title.push(choice_fixed(
                 if focus_alt {
                     "切回常态"
                 } else {
@@ -670,6 +708,8 @@ impl Fitting {
                 Edit::SwitchForm {
                     passive_s2: matches!(hero.id.as_str(), "c2181" | "c2188"),
                 },
+                64.,
+                26.,
             ));
         }
         if let Some(burn) = skill.and_then(|skill| burn_control(skill, range.fight.soulburn)) {
@@ -677,7 +717,7 @@ impl Fitting {
         }
         let unsupported = formula.and_then(|value| value.unsupported_hit());
         if sorting || (formula.is_some() && unsupported.is_none()) {
-            title = title.push(choice(
+            title = title.push(choice_fixed(
                 if sorting {
                     "取消此技能排序"
                 } else {
@@ -685,6 +725,8 @@ impl Fitting {
                 },
                 sorting,
                 Edit::Objective(if sorting { 0 } else { focus }),
+                102.,
+                26.,
             ));
         }
         let element = format!("element/{}", element_info(&hero.element).0);

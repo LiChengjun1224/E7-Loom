@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 const TABS: [&str; 4] = ["英雄图鉴", "装备库", "神器库", "配装库"];
-const TILE_HEIGHT: [f32; 4] = [160., 102., 164., 160.];
-const TILE_MIN_WIDTH: [f32; 4] = [114., 214., 130., 132.];
+const TILE_HEIGHT: [f32; 4] = [168., 102., 164., 168.];
+const TILE_MIN_WIDTH: [f32; 4] = [152., 214., 130., 152.];
 const GAP: f32 = 10.;
 const SCROLL_GUTTER: f32 = 15.; // slim_scroll：滚动条 4 + 两侧各 1 + 间隔 9。
 const JOBS: [&str; 6] = ["骑士", "战士", "盗贼", "射手", "魔导士", "精灵师"];
@@ -628,7 +628,7 @@ fn tile(data: &Snapshot, catalog: &Catalog, tab: usize, index: usize) -> Element
             .into();
     }
     let record = description(data, catalog, tab, index);
-    let mut badges = row![].spacing(6).align_y(Center);
+    let mut badges = row![].spacing(8).align_y(Center);
     let accent = if tab == 0 {
         let hero = &catalog.heroes[&data.atlas[index]];
         let (element, label) = element_info(&hero.element);
@@ -719,10 +719,11 @@ fn tile(data: &Snapshot, catalog: &Catalog, tab: usize, index: usize) -> Element
                 .size(13)
                 .font(title_font())
                 .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(16.)))
+                .wrapping(iced::widget::text::Wrapping::None)
                 .align_x(Center),
             stars(hero_stars, false),
         ]
-        .spacing(0)
+        .spacing(3)
         .align_x(Center)
         .into()
     } else {
@@ -730,6 +731,7 @@ fn tile(data: &Snapshot, catalog: &Catalog, tab: usize, index: usize) -> Element
             .size(13)
             .font(title_font())
             .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(16.)))
+            .wrapping(iced::widget::text::Wrapping::None)
             .align_x(Center)
             .into()
     };
@@ -737,12 +739,12 @@ fn tile(data: &Snapshot, catalog: &Catalog, tab: usize, index: usize) -> Element
         portrait,
         container(name)
             .center_x(Length::Fill)
-            .center_y(32)
+            .center_y(36)
             .clip(true),
         badges.height(22)
     ]
     .align_x(Center)
-    .spacing(4)
+    .spacing(6)
     .width(Length::Fill);
     button(body)
         .padding([10, 6])
@@ -775,7 +777,7 @@ fn ghost_plan_tile(
 ) -> Element<'static, Message> {
     let plan = &data.plans[index];
     let record = description(data, catalog, 3, index);
-    let mut badges = row![].spacing(6).align_y(Center);
+    let mut badges = row![].spacing(8).align_y(Center);
     if !plan.complete() {
         badges = badges.push(
             text("部分穿戴")
@@ -808,18 +810,19 @@ fn ghost_plan_tile(
         .size(13)
         .font(title_font())
         .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(16.)))
+        .wrapping(iced::widget::text::Wrapping::None)
         .align_x(Center)
         .color(epic::TEXT.scale_alpha(alpha));
     let body = column![
         portrait,
         container(name)
             .center_x(Length::Fill)
-            .center_y(32)
+            .center_y(36)
             .clip(true),
         badges.height(22)
     ]
     .align_x(Center)
-    .spacing(4)
+    .spacing(6)
     .width(Length::Fill);
     container(body)
         .padding([10, 6])

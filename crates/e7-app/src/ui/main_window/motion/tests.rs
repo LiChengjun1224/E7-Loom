@@ -294,3 +294,130 @@ fn click_animates_hint_retraction_and_dispatches_the_button_once() {
     );
     check(frame(now + Duration::from_secs(3)), cursor, true);
 }
+
+#[test]
+fn keep_on_press_hint_stays_visible_and_closed_hint_does_not_suppress_on_click() {
+    let renderer = test_renderer();
+    let viewport = Rectangle::with_size(Size::new(240., 64.));
+    let make = |keep: bool, delay: Duration| -> Element<'_, Message> {
+        tooltip(
+            button("Skill")
+                .width(80)
+                .height(28)
+                .on_press(Message::Dismiss),
+            text("hint"),
+            tooltip::Position::Bottom,
+        )
+        .delay(delay)
+        .keep_on_press(keep)
+        .into()
+    };
+
+    // 1. keep_on_press: clicking while open never dismisses or retracts the tooltip.
+    let mut hint = make(true, Duration::ZERO);
+    let mut tree = Tree::new(hint.as_widget());
+    let node = hint.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    let cursor = Cursor::Available(node.bounds().center());
+    let now = Instant::now();
+    update(
+        &mut hint,
+        &mut tree,
+        &renderer,
+        frame(now),
+        cursor,
+        viewport,
+    );
+    assert!(
+        hint.as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                Vector::ZERO
+            )
+            .is_some()
+    );
+    let (_, messages) = update(
+        &mut hint,
+        &mut tree,
+        &renderer,
+        Event::Mouse(Mouse::ButtonPressed(Button::Left)),
+        cursor,
+        viewport,
+    );
+    assert!(messages.is_empty());
+    let (_, messages) = update(
+        &mut hint,
+        &mut tree,
+        &renderer,
+        Event::Mouse(Mouse::ButtonReleased(Button::Left)),
+        cursor,
+        viewport,
+    );
+    assert!(matches!(messages.as_slice(), [Message::Dismiss]));
+    update(
+        &mut hint,
+        &mut tree,
+        &renderer,
+        frame(now + Duration::from_millis(300)),
+        cursor,
+        viewport,
+    );
+    assert!(!tree.state.downcast_ref::<State>().hint_dismissed);
+    assert!(
+        hint.as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                Vector::ZERO
+            )
+            .is_some()
+    );
+
+    // 2. Normal hint clicked BEFORE opening: must not start a phantom retract or suppress it.
+    let mut delayed = make(false, Duration::from_secs(10));
+    let mut tree = Tree::new(delayed.as_widget());
+    let node = delayed.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    update(
+        &mut delayed,
+        &mut tree,
+        &renderer,
+        frame(now),
+        cursor,
+        viewport,
+    );
+    assert!(
+        delayed
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                Vector::ZERO
+            )
+            .is_none()
+    );
+    update(
+        &mut delayed,
+        &mut tree,
+        &renderer,
+        Event::Mouse(Mouse::ButtonPressed(Button::Left)),
+        cursor,
+        viewport,
+    );
+    let state = tree.state.downcast_ref::<State>();
+    assert!(!state.hint_dismissed);
+    assert_eq!(state.value(), 0.);
+}

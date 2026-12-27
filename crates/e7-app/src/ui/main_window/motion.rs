@@ -156,7 +156,7 @@ enum Effect {
     Button,
     Input,
     Slider,
-    Hint(tooltip::Position),
+    Hint(tooltip::Position, bool),
     Progress(f32),
     Toggle(bool),
     Positioned(Vector, f32, bool),
@@ -184,7 +184,7 @@ impl Effect {
             Self::Button if target > 0. => 72.,
             Self::Button => 246.,
             Self::Slider | Self::Input => 140.,
-            Self::Hint(_) => 118.,
+            Self::Hint(..) => 118.,
             Self::Progress(_) => 210.,
             Self::Positioned(..) => 0.,
         }
@@ -297,7 +297,7 @@ impl State {
             // 位移、遮罩和浮层共用缓出，末端速度和加速度都归零。
             Effect::Dialog(_)
             | Effect::Menu(_)
-            | Effect::Hint(_)
+            | Effect::Hint(..)
             | Effect::Shade(true)
             | Effect::NoticeSlot => {
                 let rest = 1. - t;
@@ -430,7 +430,7 @@ impl State {
                 | Effect::Mark(..)
                 | Effect::Dialog(_)
                 | Effect::Menu(_)
-                | Effect::Hint(_)
+                | Effect::Hint(..)
         ) {
             return;
         }
@@ -689,18 +689,22 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 shell.request_redraw();
             }
         }
-        if matches!(self.effect, Effect::Hint(_)) {
+        if let Effect::Hint(_, keep_on_press) = self.effect {
             if !cursor.is_over(bounds) || !cursor.is_over(viewport) {
                 state.hint_dismissed = false;
-            } else if matches!(
-                event,
-                Event::Mouse(mouse::Event::ButtonPressed(_))
-                    | Event::Touch(iced::touch::Event::FingerPressed { .. })
-            ) {
-                // 点击先交给原控件，再播放短促的收回动画。
-                state.hint_dismissed = true;
-                state.start(state.value().max(0.65), 0.);
-                shell.request_redraw();
+            } else if !keep_on_press
+                && matches!(
+                    event,
+                    Event::Mouse(mouse::Event::ButtonPressed(_))
+                        | Event::Touch(iced::touch::Event::FingerPressed { .. })
+                )
+            {
+                // 仅在提示已显现时收回，避免未触发的提示闪现或被永久压制。
+                if state.to > 0. || state.value() > 0. {
+                    state.hint_dismissed = true;
+                    state.start(state.value().max(0.65), 0.);
+                    shell.request_redraw();
+                }
             } else if shell.is_layout_invalid() && !state.hint_dismissed {
                 shell.request_redraw();
             }
@@ -798,7 +802,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         if state.hint_dismissed && state.progress >= 1. {
             return None;
         }
-        let offset = if let Effect::Hint(position) = self.effect {
+        let offset = if let Effect::Hint(position, _) = self.effect {
             use tooltip::Position;
             let distance = 3. * (1. - state.value());
             match position {
@@ -820,7 +824,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             viewport,
             translation + offset,
         );
-        if matches!(self.effect, Effect::Hint(position) if position != tooltip::Position::FollowCursor)
+        if matches!(self.effect, Effect::Hint(position, _) if position != tooltip::Position::FollowCursor)
         {
             if layer.is_some() && state.to == 0. && !state.hint_dismissed {
                 state.start(0., 1.);

@@ -385,17 +385,17 @@ pub(super) fn table(
             } else {
                 ("多列排序".to_owned(), None)
             };
-            let btn = action_button_sized(
-                &label,
-                action(Event::MultiSort),
-                if state.multi_sort {
-                    ButtonKind::Secondary
-                } else {
-                    ButtonKind::Ghost
-                },
-                12.,
-                [2, 6],
-            );
+            let kind = if state.multi_sort {
+                ButtonKind::Secondary
+            } else {
+                ButtonKind::Ghost
+            };
+            let btn =
+                button(container(text(label).size(12).align_x(Center)).center_x(Length::Fill))
+                    .width(108)
+                    .padding([2, 6])
+                    .on_press(action(Event::MultiSort))
+                    .style(move |_, status| epic::button_style(kind, status));
             if let Some(tip) = tip {
                 tooltip(btn, text(tip).size(12), tooltip::Position::Top)
                     .padding(6)

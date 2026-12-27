@@ -192,16 +192,23 @@ impl Hotspot {
         } else {
             Event::HotspotToggle
         };
-        let button = action_button(
-            label,
-            action(event),
-            if self.busy() {
-                ButtonKind::Primary
-            } else {
-                ButtonKind::Secondary
-            },
+        let kind = if self.busy() {
+            ButtonKind::Primary
+        } else {
+            ButtonKind::Secondary
+        };
+        let button = button(
+            container(
+                text(label)
+                    .size(12)
+                    .align_x(iced::alignment::Horizontal::Center),
+            )
+            .center_x(Length::Fill),
         )
-        .padding([4, 6]);
+        .width(86)
+        .padding([4, 6])
+        .on_press(action(event))
+        .style(move |_, status| epic::button_style(kind, status));
         if self.detail.is_empty() {
             button.into()
         } else {
