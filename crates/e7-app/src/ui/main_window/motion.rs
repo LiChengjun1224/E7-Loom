@@ -611,10 +611,16 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 if frame.redraw == window::RedrawRequest::Wait {
                     self.timeline = None;
                 }
-            } else if state.advance(*now) && bounds.intersects(viewport) {
-                if matches!(state.effect, Effect::Hint(..)) {
+            } else if matches!(state.effect, Effect::Hint(..)) && state.progress < 1. {
+                // iced 在分发事件前已布局浮层。位移留给下一帧采样（包括终点），
+                // 否则同帧反复重建 responsive，按钮尚未收到重绘事件就会按禁用态绘制。
+                if !state.advance(*now) && state.hint_dismissed {
+                    // 点击收回结束时浮层数量改变，不能继续使用旧的浮层布局。
                     shell.invalidate_layout();
+                } else if bounds.intersects(viewport) {
+                    shell.request_redraw();
                 }
+            } else if state.advance(*now) && bounds.intersects(viewport) {
                 shell.request_redraw();
             }
         }
@@ -671,7 +677,6 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 if state.to > 0. || state.value() > 0. {
                     state.hint_dismissed = true;
                     state.start(state.value().max(0.65), 0.);
-                    shell.invalidate_layout();
                     shell.request_redraw();
                 }
             } else if shell.is_layout_invalid() && !state.hint_dismissed {

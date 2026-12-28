@@ -244,6 +244,66 @@ fn transforms_follow_the_hit_area_and_tab_count_can_shrink() {
 }
 
 #[test]
+fn hint_motion_only_invalidates_layout_when_overlay_changes() {
+    let renderer = test_renderer();
+    let viewport = Rectangle::with_size(Size::new(240., 64.));
+    let mut hint: Element<'_, Message> = tooltip(
+        Space::new().width(80).height(28),
+        text("hint"),
+        tooltip::Position::Bottom,
+    )
+    .into();
+    let mut tree = Tree::new(&hint);
+    let node = hint.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    let cursor = Cursor::Available(node.bounds().center());
+    let mut step = |event| {
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        hint.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            cursor,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        let visible = hint
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                Vector::ZERO,
+            )
+            .is_some();
+        (shell.is_layout_invalid(), shell.redraw_request(), visible)
+    };
+    let now = Instant::now();
+    let at = |ms| frame(now + Duration::from_millis(ms));
+    assert_eq!(step(at(0)), (true, NextFrame, true));
+    for ms in [0, 60, 120] {
+        assert_eq!(step(at(ms)), (false, NextFrame, true));
+    }
+    assert_eq!(step(at(140)), (false, Wait, true));
+    assert_eq!(
+        step(Event::Mouse(Mouse::ButtonPressed(Button::Left))),
+        (false, NextFrame, true)
+    );
+    for ms in [160, 220] {
+        assert_eq!(step(at(ms)), (false, NextFrame, true));
+    }
+    assert_eq!(step(at(300)), (true, Wait, false));
+    assert_eq!(step(at(320)), (false, Wait, false));
+}
+
+#[test]
 fn click_animates_hint_retraction_and_dispatches_the_button_once() {
     let renderer = test_renderer();
     let viewport = Rectangle::with_size(Size::new(240., 64.));
