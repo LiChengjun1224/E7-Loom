@@ -141,7 +141,7 @@ pub(super) fn visible_exclusions(width: f32, count: usize) -> usize {
 
 pub(super) fn excluded_icons(excluded: [bool; SETS.len()]) -> Element<'static, Message> {
     let count = excluded.iter().filter(|&&on| on).count();
-    iced::widget::responsive(move |size| {
+    responsive(move |size| {
         let visible = visible_exclusions(size.width, count);
         let icons = excluded
             .iter()

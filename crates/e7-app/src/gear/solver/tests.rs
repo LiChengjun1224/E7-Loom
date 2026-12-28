@@ -814,9 +814,14 @@ fn only_strict_mode_bans_ineffective_sets_before_ranking() {
         skipped: 0,
         items,
     };
-    // 暴击本身不加有效分，但 4+2 必须优先于只有速度四件的散搭。
-    let smart = solve(&inventory, hero, &Goal::default()).unwrap().remove(0);
-    assert_eq!(smart.sets, ["速度", "暴击"]);
+    // 非严格模式允许携带无效套装的高属性单件，以属性分决定顺序。
+    let smart = solve(&inventory, hero, &Goal::default()).unwrap();
+    assert!(smart.windows(2).all(|w| w[0].score >= w[1].score));
+    assert!(
+        smart
+            .iter()
+            .any(|plan| plan.pieces.iter().any(|p| p.set == crit_set))
+    );
     let strict = Goal {
         strict: true,
         ..Goal::default()
@@ -1007,7 +1012,7 @@ fn same_inventory_respects_hero_scaling_and_explicit_masks() {
 }
 
 #[test]
-fn only_a_strict_thirty_percent_lead_breaks_set_priority() {
+fn any_attribute_gain_beats_set_tier_and_ties_prefer_complete_sets() {
     let order = |scores: [f64; 5]| {
         let mut finalists = Finalists::default();
         for (score, (four_piece, pairs)) in
@@ -1016,6 +1021,7 @@ fn only_a_strict_thirty_percent_lead_breaks_set_priority() {
                 .zip([(true, 1), (false, 3), (true, 0), (false, 1), (false, 0)])
         {
             finalists.push(Partial {
+                weighted: score,
                 score,
                 four_piece,
                 pairs,
@@ -1028,12 +1034,8 @@ fn only_a_strict_thirty_percent_lead_breaks_set_priority() {
             .map(Partial::tier)
             .collect::<Vec<_>>()
     };
-    assert_eq!(order([100., 130., 130., 130., 130.]), [0, 1, 2, 3, 4]);
-    assert_eq!(order([100., 130.01, 0., 0., 0.])[0], 1);
-    assert_eq!(order([100., 125., 150., 0., 0.])[0], 1);
-    assert_eq!(order([0., 100., 130., 0., 0.])[0], 1);
-    assert_eq!(order([0., 100., 130.01, 0., 0.])[0], 2);
-    assert_eq!(order([0., 0., 0., 100., 130.01])[0], 4);
+    assert_eq!(order([100., 100., 100., 100., 100.01]), [4, 0, 1, 2, 3]);
+    assert_eq!(order([100., 125., 150., 0., 0.]), [2, 1, 0, 3, 4]);
     assert_eq!(order([0.; 5]), [0, 1, 2, 3, 4]);
 }
 
@@ -1061,6 +1063,10 @@ fn set_tiers_count_only_activated_pieces() {
             state.equip(&piece);
         }
         assert_eq!(state.tier(), expected, "{sets:?}");
+        assert_eq!(
+            search::can_finish_sets(&state.counts, &[0; SETS.len()], 0),
+            expected <= 1
+        );
     }
 }
 
@@ -1127,7 +1133,7 @@ fn sustain_styles_reward_complete_sets_and_respect_explicit_requirements() {
 }
 
 #[test]
-fn free_sets_keep_three_pair_alternatives_even_with_many_fast_builds() {
+fn free_sets_do_not_displace_faster_builds_with_quota_picks() {
     let catalog = Catalog::embedded().unwrap();
     let hero = &catalog.heroes["c1001"];
     let mut inventory = Inventory {
@@ -1166,7 +1172,7 @@ fn free_sets_keep_three_pair_alternatives_even_with_many_fast_builds() {
     assert_eq!(plans50.len(), 50);
     goal.plan_limit = 10;
     assert_eq!(solve(&inventory, hero, &goal).unwrap().len(), 10);
-    assert!(plans.iter().any(|plan| plan.sets.len() == 3));
+    assert!(plans.iter().all(|plan| plan.sets.len() != 3));
     assert!(
         plans
             .iter()
@@ -1291,6 +1297,9 @@ fn priorities_change_ranking_and_imprints_only_affect_the_wearer_in_self_mode() 
     let original = solve(&inventory, hero, &goal).unwrap().remove(0);
     assert_eq!(original.pieces[0].id, "#1");
     goal.weights[3] = 10;
+    let tank = solve(&inventory, hero, &goal).unwrap().remove(0);
+    assert_eq!(tank.stats, original.stats);
+    goal.style = None;
     let faster = solve(&inventory, hero, &goal).unwrap().remove(0);
     assert_eq!(faster.stats[3], original.stats[3] + 4.);
     goal.imprint = Some(ImprintChoice {
@@ -1790,59 +1799,256 @@ fn prop_suffix_upper_bound_pruning_matches_exhaustive_oracle() {
                 }
             }
         }
-        let best_found = plans
-            .iter()
-            .map(|p| p.score)
-            .fold(f64::NEG_INFINITY, f64::max);
+        // 展示分只保留一位小数，榜首应等于穷举最优分的同精度结果。
+        let best_found = plans[0].score;
         assert!(
-            best_found + 1e-6 >= best_oracle / 1.30,
+            (best_found - (best_oracle * 10.).round() / 10.).abs() < 1e-6,
             "trial={trial} best_found={best_found} best_oracle={best_oracle}"
         );
     }
 }
 
-/// 属性测试（隐式不变量 2：`Finalists::ordered` 在任意桶分布下永不 panic，且不覆盖榜首）。
 #[test]
-fn prop_finalists_ordered_never_panics_and_preserves_leader() {
+fn bounded_finalists_match_full_sort_even_with_ties() {
     let mut seed = 0xF1FA_0002_u64;
     for trial in 0..120 {
         let mut finalists = Finalists::default();
-        let total = (next_u64(&mut seed) % 24) as usize;
-        for _ in 0..total {
-            let tier = (next_u64(&mut seed) % 5) as usize;
-            let mut state = Partial {
-                score: (next_u64(&mut seed) % 500) as f64 / 3.0,
+        let mut all = Vec::new();
+        for index in 0..trial * 2 {
+            let state = Partial {
+                indices: [index; 6],
+                speed_priority: (next_u64(&mut seed) % 3) as f64,
+                score: (next_u64(&mut seed) % 10) as f64,
+                pairs: (next_u64(&mut seed) % 4) as u8,
+                preference: (next_u64(&mut seed) % 4) as i16,
                 ..Default::default()
             };
-            match tier {
-                0 => {
-                    state.four_piece = true;
-                    state.pairs = 1;
-                }
-                1 => state.pairs = 3,
-                2 => state.pairs = 2,
-                3 => state.pairs = 1,
-                _ => {}
-            }
-            assert_eq!(state.tier(), tier);
+            all.push(state);
             finalists.push(state);
         }
-        let has_tier0_top = finalists.buckets[0]
-            .iter()
-            .map(|p| p.score)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let max_any = finalists
-            .buckets
-            .iter()
-            .flat_map(|b| b.iter().map(|p| p.score))
-            .fold(f64::NEG_INFINITY, f64::max);
-        let ordered = finalists.ordered();
-        assert!(ordered.len() <= PLAN_LIMIT, "trial={trial}");
-        if has_tier0_top > f64::NEG_INFINITY && max_any <= has_tier0_top * 1.30 + 1e-9 {
-            assert_eq!(ordered[0].tier(), 0, "trial={trial} leader replaced");
-            assert_eq!(ordered[0].score, has_tier0_top, "trial={trial}");
+        all.sort_unstable_by(search::rank);
+        all.truncate(PLAN_LIMIT);
+        assert!(
+            finalists
+                .ordered()
+                .iter()
+                .map(|p| p.indices)
+                .eq(all.iter().map(|p| p.indices))
+        );
+    }
+}
+
+#[test]
+fn weighted_gain_uses_roll_units_and_does_not_override_tempo() {
+    let catalog = Catalog::embedded().unwrap();
+    let hero = &catalog.heroes["c1001"];
+    let mut goal = Goal {
+        useful: Some([true; 9]),
+        ..Default::default()
+    };
+    goal.tags.insert(Tag::Opener);
+    goal.weights[1] = 10;
+    goal.weights[3] = 3;
+    let base = hero.base;
+    let mut quick = base;
+    quick[3] += 1.;
+    let mut bulky = base;
+    bulky[1] += base[1] * 0.08;
+    let score = score::score_parts(&goal, hero, base, None);
+    let fast = score(quick, &[0; SETS.len()], true);
+    let tank = score(bulky, &[0; SETS.len()], true);
+    assert!((fast.weighted - 0.75).abs() < 1e-6);
+    assert!((tank.weighted - 10.).abs() < 1e-6);
+    assert!(fast.target > tank.target);
+    goal.tags.clear();
+    goal.tags.insert(Tag::Slow);
+    let slow = score::score_parts(&goal, hero, base, None);
+    assert_eq!(slow(quick, &[0; SETS.len()], true).weighted, 0.);
+}
+
+#[test]
+fn target_then_fractional_weight_then_sets_then_general_score() {
+    let target = PlanRank {
+        target: 1.,
+        tier: 4,
+        ..Default::default()
+    };
+    let weighted = PlanRank {
+        weighted: 0.001,
+        tier: 4,
+        ..Default::default()
+    };
+    let full = PlanRank::default();
+    let partial = PlanRank {
+        score: 100.,
+        tier: 2,
+        ..Default::default()
+    };
+    assert!(target.compare(weighted).is_lt());
+    assert!(weighted.compare(full).is_lt());
+    assert!(full.compare(partial).is_lt());
+}
+
+#[test]
+fn a_selected_build_goal_beats_automatic_speed_and_excluded_weights() {
+    let mut goal = Goal::default();
+    let mut mask = [true; 9];
+    goal.weights[3] = 10;
+    for tag in [Tag::Tank, Tag::Cycling, Tag::Control, Tag::Slow] {
+        goal.tags = [tag].into_iter().collect();
+        assert!(!goal.speed_first(&mask));
+    }
+    goal.tags.clear();
+    goal.weights[4] = 10;
+    mask[4] = false;
+    assert!(goal.speed_first(&mask));
+    mask[3] = false;
+    assert!(!goal.has_active_weights(&mask));
+}
+
+#[test]
+fn full_sets_can_complete_three_pairs_but_not_six_pieces_of_a_four_set() {
+    let mut counts = [0; SETS.len()];
+    let mut remaining = [0; SETS.len()];
+    counts[0] = 3;
+    counts[1] = 1;
+    remaining[0] = 1;
+    remaining[1] = 1;
+    assert!(search::can_finish_sets(&counts, &remaining, 2));
+    remaining[1] = 0;
+    assert!(!search::can_finish_sets(&counts, &remaining, 2));
+    counts.fill(0);
+    counts[3] = 6;
+    assert!(!search::can_finish_sets(&counts, &remaining, 0));
+}
+
+#[test]
+fn speed_priority_is_explicit_and_respects_skill_and_stat_choices() {
+    let mut goal = Goal::default();
+    let mut useful = [true; 9];
+    assert!(!goal.speed_first(&useful));
+    goal.weights[3] = 10;
+    assert!(goal.speed_first(&useful));
+    goal.weights[0] = 10;
+    assert!(!goal.speed_first(&useful));
+    goal.style = Some(Style::Opener);
+    assert!(goal.speed_first(&useful));
+    goal.damage_skill = Some(3);
+    assert!(!goal.speed_first(&useful));
+    goal.damage_skill = None;
+    useful[3] = false;
+    assert!(!goal.speed_first(&useful));
+    useful[3] = true;
+    goal.tags.insert(Tag::Slow);
+    assert!(!goal.speed_first(&useful));
+}
+
+#[test]
+fn beam_keeps_fast_low_score_pieces_and_accounts_for_pending_speed_sets() {
+    let catalog = Catalog::embedded().unwrap();
+    let hero = &catalog.heroes["c1001"];
+    let mut inv = Inventory {
+        audit: Default::default(),
+        local: Default::default(),
+        path: Default::default(),
+        skipped: 0,
+        worn: vec![],
+        items: vec![],
+    };
+    for (slot, key) in SLOT_KEYS.iter().enumerate() {
+        for variant in 0..26 {
+            let (set, speed, health) = match variant {
+                0 => (0, 19, 1),
+                1 if slot < 4 => (3, 18, 1),
+                _ => (0, 17, 40),
+            };
+            let index = inv.items.len();
+            inv.items.push(Piece::parse(&json!({
+                "id":format!("beam-{index}"), "gear":key, "set":SETS[set].0,
+                "level":90, "enhance":15, "main":{"type":"Attack", "value":500},
+                "substats":[{"type":"Speed","value":speed},{"type":"HealthPercent","value":health}]
+            }), index).unwrap());
         }
     }
+    let mut goal = Goal {
+        style: Some(Style::Opener),
+        ..Default::default()
+    };
+    goal.weights[1] = 10;
+    let best = solve(&inv, hero, &goal).unwrap().remove(0);
+    assert!(best.approximate);
+    assert!(best.pieces[..4].iter().all(|p| p.set == 3));
+    assert!(best.pieces[4..].iter().all(|p| p.values[3] == 19.));
+}
+
+#[test]
+fn opener_takes_one_more_speed_over_a_preferred_full_set_unless_required() {
+    let catalog = Catalog::embedded().unwrap();
+    let hero = &catalog.heroes["c1001"];
+    let mut inventory = Inventory {
+        audit: Default::default(),
+        local: Default::default(),
+        path: Default::default(),
+        skipped: 0,
+        worn: vec![],
+        items: vec![],
+    };
+    for (index, set) in [3, 3, 3, 3, 0, 0, 1].into_iter().enumerate() {
+        let slot = index.min(5);
+        inventory.items.push(
+            Piece::parse(
+                &json!({
+                    "id":format!("speed-{index}"), "gear":SLOT_KEYS[slot], "set":SETS[set].0,
+                    "level":90, "enhance":15, "main":{"type":"Health", "value":525},
+                    "substats":[{"type":"Speed", "value":if index==6 { 17 } else { 16 }}]
+                }),
+                index,
+            )
+            .unwrap(),
+        );
+    }
+    let mut goal = Goal::default();
+    goal.tags.insert(Tag::Prefer(0));
+    goal.tags.insert(Tag::Opener);
+    let plans = solve(&inventory, hero, &goal).unwrap();
+    assert_eq!(plans[0].stats[3], plans[1].stats[3] + 1.);
+    assert_eq!(plans[0].combination(), "成套 4 件");
+    assert_eq!(plans[1].combination(), "4+2");
+    let batch = crate::gear::roster::solve_single_in_batch(
+        &inventory,
+        hero,
+        &goal,
+        &[],
+        &Default::default(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(batch.stats, plans[0].stats);
+    goal.full_sets = true;
+    let complete = solve(&inventory, hero, &goal).unwrap();
+    assert_eq!(complete.len(), 1);
+    assert_eq!(complete[0].combination(), "4+2");
+    goal.minimum[3] = plans[0].stats[3];
+    assert!(solve(&inventory, hero, &goal).is_err());
+    goal.minimum[3] = 0.;
+    goal.full_sets = false;
+    goal.tags.remove(&Tag::Opener);
+    goal.weights[3] = 10;
+    assert_eq!(
+        solve(&inventory, hero, &goal).unwrap()[0].stats,
+        plans[0].stats
+    );
+    goal.maximum[3] = Some(plans[1].stats[3]);
+    assert_eq!(
+        solve(&inventory, hero, &goal).unwrap()[0].stats,
+        plans[1].stats
+    );
+    goal.maximum[3] = None;
+    goal.sets.push("生命".into());
+    assert_eq!(
+        solve(&inventory, hero, &goal).unwrap()[0].combination(),
+        "4+2"
+    );
 }
 
 #[test]
@@ -2973,4 +3179,76 @@ fn non_crit_build_of_crittable_hero_penalizes_crit_overflow() {
         s_overflow < s_normal,
         "可暴击英雄的非暴击配装超出 100%/350% 上限时也应受溢出折减: normal={s_normal}, overflow={s_overflow}"
     );
+}
+
+#[test]
+fn single_effect_sets_cannot_be_recommended_twice_even_with_scattered_pieces() {
+    let catalog = Catalog::embedded().unwrap();
+    let hero = &catalog.heroes["c1001"];
+    let mut inventory = Inventory {
+        audit: Default::default(),
+        local: Default::default(),
+        path: Default::default(),
+        skipped: 0,
+        worn: vec![],
+        items: vec![],
+    };
+    for (slot, key) in SLOT_KEYS.iter().enumerate() {
+        inventory.items.push(
+            Piece::parse(
+                &json!({"id":format!("set-{slot}"), "gear":key,
+            "set":"HealthSet", "level":90, "enhance":15, "main":{"type":"Health","value":525},
+            "substats":[{"type":"Speed","value":10}]}),
+                slot,
+            )
+            .unwrap(),
+        );
+    }
+    for (set, &(key, name, size)) in SETS.iter().enumerate().filter(|(_, s)| s.2 == 2) {
+        let unique = matches!(
+            key,
+            "ImmunitySet" | "PenetrationSet" | "PursuitSet" | "FervorSet"
+        );
+        assert_eq!(single_effect_set(set), unique);
+        let mut goal = Goal {
+            sets: vec![key.into(), name.into()],
+            ..Default::default()
+        };
+        assert_eq!(goal.validate().is_err(), unique);
+        goal.sets.clear();
+        for piece in &mut inventory.items {
+            piece.set = set;
+        }
+        for full in [false, true] {
+            goal.full_sets = full;
+            assert_eq!(
+                solve(&inventory, hero, &goal).is_err(),
+                unique,
+                "{key} {full}"
+            );
+        }
+        if !unique {
+            continue;
+        }
+        assert_eq!(size, 2);
+        goal.full_sets = false;
+        for piece in &mut inventory.items[3..] {
+            piece.set = 0;
+        }
+        let scattered = solve(&inventory, hero, &goal).unwrap();
+        assert_eq!(
+            scattered[0]
+                .sets
+                .iter()
+                .filter(|s| s.as_str() == name)
+                .count(),
+            1
+        );
+        inventory.items[3].set = set;
+        assert!(solve(&inventory, hero, &goal).is_err());
+        inventory.items[2].set = 0;
+        inventory.items[3].set = 0;
+        goal.full_sets = true;
+        assert!(solve(&inventory, hero, &goal).is_ok());
+    }
 }

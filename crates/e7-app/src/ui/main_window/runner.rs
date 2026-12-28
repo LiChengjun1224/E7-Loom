@@ -191,9 +191,6 @@ fn run_forge(
                 observation.scene.label(),
                 tap.label
             )));
-            if state.logs.len() > MAX_LOG_LINES {
-                state.logs.remove(0);
-            }
         }
         state.bump();
     }
@@ -345,6 +342,53 @@ fn restore_game(
     Ok(())
 }
 
+#[derive(Default)]
+struct WindowOutage {
+    last: Option<String>,
+    count: usize,
+}
+
+impl WindowOutage {
+    fn record(&mut self, message: String, logs: &mut Vec<LogLine>) {
+        if self.last.as_ref() != Some(&message) {
+            logs.push(LogLine::now(message.clone()));
+            self.last = Some(message);
+        }
+        self.count += 1;
+    }
+
+    fn recovered(&mut self, logs: &mut Vec<LogLine>) {
+        if self.last.take().is_some() {
+            logs.push(LogLine::now(format!(
+                "窗口已恢复，连续 {} 次无法获取画面",
+                self.count
+            )));
+            self.count = 0;
+        }
+    }
+}
+
+impl RunnerShared {
+    fn sync_audit(&mut self, source: &std::collections::VecDeque<ActionAuditEntry>) {
+        // 同一轮可产生多条动作。只追加本轮新增的尾段，并同步环形队列淘汰的条数。
+        let old = &mut self.action_audit;
+        if old.len() == source.len() && old.last().map(|e| e.tick) == source.back().map(|e| e.tick)
+        {
+            return;
+        }
+        let start = old.last().map_or(0, |last| {
+            source.partition_point(|entry| entry.tick <= last.tick)
+        });
+        if start > old.len() {
+            old.clear();
+            old.extend(source.iter().cloned());
+            return;
+        }
+        old.drain(..old.len() - start);
+        old.extend(source.range(start..).cloned());
+    }
+}
+
 /// 在后台线程里驱动 runner，并把进度写回共享快照。
 pub(super) fn spawn_runner(config: BotConfig, handle: Option<u64>, shared: Shared) {
     spawn_emergency_stop_monitor(shared.clone());
@@ -371,7 +415,7 @@ pub(super) fn spawn_runner(config: BotConfig, handle: Option<u64>, shared: Share
             state.bump();
         }
 
-        let mut last_stats = RunStats::default();
+        let mut unavailable = WindowOutage::default();
         let mut preview_at = Instant::now();
         let interval = if fake_mode {
             Duration::from_millis(60)
@@ -471,12 +515,10 @@ pub(super) fn spawn_runner(config: BotConfig, handle: Option<u64>, shared: Share
                 };
             }
 
-            let delta = StatsDelta::between(&last_stats, runner.stats());
-            last_stats = runner.stats().clone();
-
             {
                 let mut state = shared.lock().expect("runner shared lock");
-                state.stats = last_stats.clone();
+                let delta = StatsDelta::between(&state.stats, runner.stats());
+                state.stats.clone_from(runner.stats());
                 if matches!(
                     event,
                     RunnerEvent::WindowUnavailable { .. } | RunnerEvent::Error { .. }
@@ -504,20 +546,12 @@ pub(super) fn spawn_runner(config: BotConfig, handle: Option<u64>, shared: Share
                     e7_core::state_machine::state_label(runner.current_state().unwrap_or("-"))
                         .to_string();
                 state.window_size = runner.ctx.actions.window_size();
-                if state.action_audit.last().map(|entry| entry.tick)
-                    != runner.ctx.action_audit.back().map(|entry| entry.tick)
-                {
-                    state.action_audit = runner.ctx.action_audit.iter().cloned().collect();
-                }
+                state.sync_audit(&runner.ctx.action_audit);
                 if let Some(message) = runner.ctx.scan_message.take() {
                     state.logs.push(LogLine::now(message));
                 }
                 for message in delta.messages() {
                     state.logs.push(LogLine::now(message));
-                }
-                if state.logs.len() > MAX_LOG_LINES {
-                    let overflow = state.logs.len() - MAX_LOG_LINES;
-                    state.logs.drain(0..overflow);
                 }
 
                 match event {
@@ -535,9 +569,9 @@ pub(super) fn spawn_runner(config: BotConfig, handle: Option<u64>, shared: Share
                         break;
                     }
                     RunnerEvent::WindowUnavailable { message } => {
-                        state.logs.push(LogLine::now(message));
+                        unavailable.record(message, &mut state.logs);
                     }
-                    RunnerEvent::Tick => {}
+                    RunnerEvent::Tick => unavailable.recovered(&mut state.logs),
                 }
                 state.bump();
             }
@@ -606,4 +640,76 @@ pub(super) fn build_runner(
         ),
         report,
     ))
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+
+    #[test]
+    fn audit_tracks_multiple_entries_per_tick_and_eviction() {
+        let mut state = RunnerShared::default();
+        let mut source = std::collections::VecDeque::new();
+        for tick in 0..300 {
+            for i in 0..2 {
+                if source.len() == 255 {
+                    source.pop_front();
+                }
+                source.push_back(ActionAuditEntry {
+                    tick,
+                    operation_id: tick * 2 + i,
+                    state: String::new(),
+                    operation: String::new(),
+                    result: String::new(),
+                    detail: String::new(),
+                    before_frame_hash: None,
+                    after_frame_hash: None,
+                });
+            }
+            state.sync_audit(&source);
+            state.sync_audit(&source);
+            assert!(
+                state
+                    .action_audit
+                    .iter()
+                    .map(|e| e.operation_id)
+                    .eq(source.iter().map(|e| e.operation_id))
+            );
+        }
+    }
+
+    #[test]
+    fn log_limit_keeps_newest_messages_when_many_arrive_at_once() {
+        let mut logs = (0..MAX_LOG_LINES + 8)
+            .map(|n| LogLine::now(n.to_string()))
+            .collect();
+        trim_logs(&mut logs);
+        assert_eq!(logs.len(), MAX_LOG_LINES);
+        assert_eq!(logs[0].message.as_ref(), "8");
+    }
+
+    #[test]
+    fn restarting_does_not_rearm_a_previous_monitor() {
+        let mut app = ShopBotApp::default();
+        app.begin_run("第一轮");
+        let old = app.shared.clone();
+        old.lock().unwrap().running = false;
+        app.begin_run("第二轮");
+        assert!(!old.lock().unwrap().running);
+        assert!(app.shared.lock().unwrap().running);
+    }
+
+    #[test]
+    fn repeated_window_errors_are_coalesced_until_recovery() {
+        let mut outage = WindowOutage::default();
+        let mut logs = Vec::new();
+        for _ in 0..500 {
+            outage.record("窗口不可用".into(), &mut logs);
+        }
+        outage.recovered(&mut logs);
+        outage.recovered(&mut logs);
+        outage.record("窗口不可用".into(), &mut logs);
+        assert_eq!(logs.len(), 3);
+        assert!(logs[1].message.contains("500"));
+    }
 }

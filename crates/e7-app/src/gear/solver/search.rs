@@ -314,15 +314,16 @@ fn search(
         inventory.items.iter().collect()
     };
     search_items(inventory, &items, hero, goal, reserved, analysis)
+        .map(|ranked| ranked.into_iter().map(|(build, _)| build).collect())
 }
 
-pub(crate) fn solve_with_items(
+pub(in crate::gear) fn solve_with_items(
     inventory: &Inventory,
     items: &[&Piece],
     hero: &Hero,
     goal: &Goal,
     reserved: &[bool],
-) -> Result<Vec<Build>, String> {
+) -> Result<Vec<(Build, PlanRank)>, String> {
     search_items(inventory, items, hero, goal, reserved, None)
 }
 
@@ -333,16 +334,18 @@ fn search_items(
     goal: &Goal,
     reserved: &[bool],
     analysis: Option<Analysis>,
-) -> Result<Vec<Build>, String> {
+) -> Result<Vec<(Build, PlanRank)>, String> {
     goal.validate()?;
     let style = goal.style.unwrap_or_else(|| hero.recommended());
     let useful = goal.effective_attributes(hero);
+    let speed_first = analysis.is_none() && goal.speed_first(&useful);
     let inactive: [bool; SETS.len()] =
         std::array::from_fn(|set| goal.inactive_set(hero, set, &useful));
     let preferred = goal.preferred_sets();
     let weights: [i16; 24] = std::array::from_fn(|set| {
         if preferred.contains(&set) && !inactive[set] {
-            return 8;
+            // 明确偏好优先于自动流派，同分时不让库存顺序决定偏好。
+            return 16;
         }
         let key = SETS[set].0;
         if matches!(
@@ -479,19 +482,27 @@ fn search_items(
 
     // 只要安全剪枝后的组合数可控，就完整枚举，保留所有符合硬条件的低分单件。
     let full = fits_exact_search(items, &slots, &required_sets);
-    let partial_score = |state: &Partial, raw: Stats, stats: Stats| {
-        let evaluate = || score(raw, &state.counts, false).total;
-        match analysis {
-            Some(a) => {
-                let points = if a.target == Objective::Score {
-                    evaluate()
-                } else {
-                    0.
-                };
-                a.target.value(stats, points, damage_score(state, stats))
-            }
-            None => damage_score(state, stats).unwrap_or_else(evaluate),
+    let partial_rank = |state: &Partial, raw: Stats, stats: Stats| {
+        let mut rank = state.plan_rank();
+        if let Some(a) = analysis {
+            let points = if a.target == Objective::Score {
+                score(raw, &state.counts, false).total
+            } else {
+                0.
+            };
+            rank.score = a.target.value(stats, points, damage_score(state, stats));
+        } else if let Some(damage) = damage_score(state, stats) {
+            rank.score = damage;
+        } else {
+            let parts = score(raw, &state.counts, false);
+            rank.target = parts.target;
+            rank.weighted = parts.weighted;
+            rank.score = parts.total;
         }
+        if analysis.is_some() || damage.is_some() {
+            rank.weighted = rank.score;
+        }
+        rank
     };
     let mut approximate = false;
     if !full {
@@ -513,15 +524,15 @@ fn search_items(
                         single.equip(items[index]);
                         let raw = single.uncapped(hero);
                         let stats = effective(raw);
-                        let mut rank = partial_score(&single, raw, stats);
+                        let mut rank = partial_rank(&single, raw, stats);
                         if has_minimum {
-                            rank += proximity(stats, goal);
+                            rank.weighted += proximity(stats, goal);
                         }
                         (index, rank, raw)
                     })
                     .collect();
-                let by_score = |a: &(usize, f64, Stats), b: &(usize, f64, Stats)| {
-                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                let by_score = |a: &(usize, PlanRank, Stats), b: &(usize, PlanRank, Stats)| {
+                    a.1.compare(b.1).then_with(|| a.0.cmp(&b.0))
                 };
                 // 有上下限时，单件可行仍不代表多件能同时可行。例如两个部位都只保留高速件，
                 // 组合后可能全部超速。按每条约束额外保留一个最有余量的候选，分析轴也保留最高点。
@@ -531,7 +542,14 @@ fn search_items(
                 let extremes = limits
                     .iter()
                     .map(|limit| (limit.attr, limit.maximum))
-                    .chain(analysis.map(|a| (a.axis, false)));
+                    .chain(analysis.map(|a| (a.axis, false)))
+                    .chain(speed_first.then_some((3, false)))
+                    .chain(
+                        goal.weights
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &w)| (w > 0 && useful[i]).then_some((i, false))),
+                    );
                 for (attr, prefer_low) in extremes {
                     let best = ranked
                         .iter()
@@ -565,6 +583,12 @@ fn search_items(
     let limit = goal.effective_plan_limit();
     let mut frontier = Frontier::default();
     let mut finalists = Finalists::with_limit(limit);
+    let finish = |state: &Partial, approximate| {
+        (
+            state.build(inventory, hero, imprint, &accessories, approximate, &score),
+            state.plan_rank(),
+        )
+    };
     let mut ranked = Vec::new();
     let mut damage_cutoff = f64::NEG_INFINITY;
     let ordered = |left: &(f64, Partial), right: &(f64, Partial)| {
@@ -577,10 +601,13 @@ fn search_items(
         let last = slot == 5;
         // 只记录本轮每个组合最先未通过的一项，避免把部分候选的极值当成全局上限。
         let mut rejected = [[(0usize, 0.0_f64); 2]; LABELS.len()];
+        let mut duplicate = None;
         let mask = ALL_SLOTS & (ALL_SLOTS << (slot + 1));
         let rest = ranges.remaining(mask);
         let combinations = candidates.len() * options.len();
         let rank_intermediate = !last && !full && combinations > BEAM_WIDTH;
+        let speed_bound =
+            (speed_first && rank_intermediate).then(|| SpeedBound::new(items, &slots[slot + 1..]));
         let mut spread = std::collections::BTreeMap::new();
         next.clear();
         if !last {
@@ -588,9 +615,19 @@ fn search_items(
         }
         for previous in &candidates {
             for &(index, piece_set, piece_values) in options {
+                if single_effect_set(piece_set)
+                    && previous.counts[piece_set] >= if goal.full_sets { 2 } else { 3 }
+                {
+                    duplicate = Some(piece_set);
+                    continue;
+                }
                 let mut state = *previous;
                 state.indices[slot] = index;
                 state.add_set(piece_set, !inactive[piece_set]);
+                if goal.full_sets && !can_finish_sets(&state.counts, &rest.possible, 5 - slot as u8)
+                {
+                    continue;
+                }
                 for (dst, value) in state.values.iter_mut().zip(piece_values) {
                     *dst += value;
                 }
@@ -635,7 +672,17 @@ fn search_items(
                     if estimate.is_some_and(|value| value < damage_cutoff) {
                         continue;
                     }
-                    state.score = score(raw, &state.counts, true).total;
+                    if speed_first {
+                        state.speed_priority = stats[3];
+                    }
+                    let parts = score(raw, &state.counts, true);
+                    state.score = parts.total;
+                    if analysis.is_none() {
+                        state.target = parts.target;
+                        state.weighted = parts.weighted;
+                    } else {
+                        state.weighted = state.score;
+                    }
                     if let Some(a) = analysis {
                         let value = a.target.value(stats, state.score, estimate);
                         frontier.insert(stats[a.axis], value, state);
@@ -653,12 +700,17 @@ fn search_items(
                 if rank_intermediate {
                     let raw = state.uncapped(hero);
                     let stats = effective(raw);
-                    state.score = partial_score(&state, raw, stats);
-                    if remainder > 0 && weight > 0 && size - remainder <= rest.possible[set] {
-                        state.score += f64::from(weight) * f64::from(remainder);
+                    let priority = partial_rank(&state, raw, stats);
+                    state.target = priority.target;
+                    state.weighted = priority.weighted;
+                    state.score = priority.score;
+                    if let Some(bound) = &speed_bound {
+                        state.speed_priority = bound
+                            .best(&state, hero)
+                            .min(goal.maximum[3].unwrap_or(f64::INFINITY));
                     }
                     if has_minimum {
-                        state.score += proximity(stats, goal);
+                        state.weighted += proximity(stats, goal);
                     }
                     if let Some(a) = analysis {
                         let key = (stats[a.axis] * 100.).round() as i64;
@@ -680,9 +732,7 @@ fn search_items(
             return Ok(frontier
                 .finish(limit)
                 .into_iter()
-                .map(|state| {
-                    state.build(inventory, hero, imprint, &accessories, approximate, &score)
-                })
+                .map(|state| finish(&state, approximate))
                 .collect());
         }
         if last && !ranked.is_empty() {
@@ -690,12 +740,10 @@ fn search_items(
             return Ok(ranked
                 .into_iter()
                 .take(limit)
-                .map(|(_, state)| {
-                    state.build(inventory, hero, imprint, &accessories, approximate, &score)
-                })
+                .map(|(_, state)| finish(&state, approximate))
                 .collect());
         }
-        if last && finalists.buckets.iter().any(|bucket| !bucket.is_empty()) {
+        if last && !finalists.plans.is_empty() {
             break;
         }
         if next.is_empty() {
@@ -721,6 +769,17 @@ fn search_items(
                 return Err(format!(
                     "{}{bound} {target}{unit}，{scope}未通过\n筛到{}时，{count} 个组合因{}被排除，{best}为 {closest}{unit}",
                     LABELS[attr], SLOTS[slot], LABELS[attr]
+                ));
+            }
+            if let Some(set) = duplicate {
+                return Err(format!(
+                    "{scope}无法完成配装：{}套不可叠加，请为{}或其他部位保留不同套装的装备",
+                    SETS[set].1, SLOTS[slot]
+                ));
+            }
+            if goal.full_sets {
+                return Err(format!(
+                    "{scope}未找到完整套装（4+2 或 2+2+2），请放宽条件或关闭「套装」"
                 ));
             }
             let sets = required_sets
@@ -756,8 +815,29 @@ fn search_items(
     Ok(finalists
         .ordered()
         .iter()
-        .map(|state| state.build(inventory, hero, imprint, &accessories, approximate, &score))
+        .map(|state| finish(state, approximate))
         .collect())
+}
+
+// 按实穿件数判断，与「纯净」的有效属性判定分开。末槽 remaining 为 0 时等价于每组均完整。
+pub(super) fn can_finish_sets(
+    counts: &[u8; SETS.len()],
+    available: &[u8; SETS.len()],
+    remaining: u8,
+) -> bool {
+    let mut free = remaining;
+    for (set, &count) in counts.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let size = SETS[set].2;
+        let missing = (size - count % size) % size;
+        if missing > free || missing > available[set] {
+            return false;
+        }
+        free -= missing;
+    }
+    true
 }
 
 const EXACT_LIMIT: usize = 32_768;
@@ -814,13 +894,69 @@ const BEAM_WIDTH: usize = 384;
 const BEAM_BATCH: usize = 4096;
 const PIECES_PER_SET: usize = 18;
 
-// 各档只保留能进入前 limit 的方案，避免最后一槽生成十几万份完整状态。
+// 四种速度套装均需四件，最多激活其中一种。逐套计算剩余部位从最快散件
+// 换成该套装的最小速度损失，避免漏掉尚未凑齐的高速组合。
+struct SpeedBound {
+    fastest: f64,
+    costs: [[f64; 5]; 4],
+}
+
+impl SpeedBound {
+    const SET_IDS: [usize; 4] = [3, 14, 18, 22];
+
+    fn new(items: &[&Piece], remaining: &[Vec<usize>]) -> Self {
+        let mut fastest = 0.;
+        let mut losses = [[f64::INFINITY; 6]; 4];
+        for (slot, options) in remaining.iter().enumerate() {
+            let mut best = 0_f64;
+            let mut by_set = [f64::NEG_INFINITY; SETS.len()];
+            for &idx in options {
+                let piece = items[idx];
+                best = best.max(piece.values[3]);
+                by_set[piece.set] = by_set[piece.set].max(piece.values[3]);
+            }
+            fastest += best;
+            for (i, set) in Self::SET_IDS.into_iter().enumerate() {
+                losses[i][slot] = best - by_set[set];
+            }
+        }
+        let costs = losses.map(|mut loss| {
+            loss.sort_unstable_by(f64::total_cmp);
+            let mut costs = [0.; 5];
+            for n in 1..=4 {
+                costs[n] = costs[n - 1] + loss[n - 1];
+            }
+            costs
+        });
+        Self { fastest, costs }
+    }
+
+    fn best(&self, state: &Partial, hero: &Hero) -> f64 {
+        let mut extra = [0.; 11];
+        extra[3] = self.fastest;
+        let mut best = state.attribute(hero, 3, &extra, |_| 0);
+        for (i, set) in Self::SET_IDS.into_iter().enumerate() {
+            let need = SETS[set].2.saturating_sub(state.counts[set]);
+            let loss = self.costs[i][usize::from(need)];
+            if loss.is_finite() {
+                extra[3] = self.fastest - loss;
+                best = best.max(
+                    state.attribute(hero, 3, &extra, |s| if s == set { SETS[s].2 } else { 0 }),
+                );
+            }
+        }
+        best
+    }
+}
+
+// 共用一个有界候选池，截断与输出采用同一排序，不给特定套装预留名额。
 pub(super) struct Finalists {
-    pub(super) buckets: [Vec<Partial>; SET_PATTERNS.len()],
-    cutoffs: [f64; SET_PATTERNS.len()],
+    plans: Vec<Partial>,
+    cutoff: Option<Partial>,
     limit: usize,
 }
 
+#[cfg(test)]
 impl Default for Finalists {
     fn default() -> Self {
         Self::with_limit(PLAN_LIMIT)
@@ -829,71 +965,33 @@ impl Default for Finalists {
 
 impl Finalists {
     fn with_limit(limit: usize) -> Self {
+        let limit = limit.clamp(PLAN_LIMIT_MIN, PLAN_LIMIT_MAX);
         Self {
-            buckets: std::array::from_fn(|_| Vec::new()),
-            cutoffs: [f64::NEG_INFINITY; SET_PATTERNS.len()],
-            limit: limit.clamp(PLAN_LIMIT_MIN, PLAN_LIMIT_MAX),
+            plans: Vec::with_capacity(2 * limit),
+            cutoff: None,
+            limit,
         }
     }
 
     pub(super) fn push(&mut self, state: Partial) {
-        let limit = self.limit;
-        let tier = state.tier();
-        // 只跳过严格低于截断分的组合，同分还需比较套装倾向和装备序号。
-        if state.score < self.cutoffs[tier] {
+        if self
+            .cutoff
+            .as_ref()
+            .is_some_and(|cutoff| rank(&state, cutoff).is_gt())
+        {
             return;
         }
-        let bucket = &mut self.buckets[tier];
-        bucket.push(state);
-        if bucket.len() == limit * 2 {
-            self.cutoffs[tier] = bucket.select_nth_unstable_by(limit - 1, rank).1.score;
-            bucket.truncate(limit);
+        self.plans.push(state);
+        if self.plans.len() == 2 * self.limit {
+            self.cutoff = Some(*self.plans.select_nth_unstable_by(self.limit - 1, rank).1);
+            self.plans.truncate(self.limit);
         }
     }
 
     pub(super) fn ordered(mut self) -> Vec<Partial> {
-        let limit = self.limit;
-        for bucket in &mut self.buckets {
-            bucket.sort_unstable_by(|a, b| rank(b, a));
-        }
-        let mut result = Vec::with_capacity(limit);
-        // 两两比较会循环（100、125、150）。每轮用剩余最高分作唯一基准。
-        while result.len() < limit {
-            let Some(best) = self
-                .buckets
-                .iter()
-                .filter_map(|b| b.last().map(|p| p.score))
-                .max_by(f64::total_cmp)
-            else {
-                break;
-            };
-            let winner = self
-                .buckets
-                .iter_mut()
-                .find(|bucket| bucket.last().is_some_and(|p| best <= p.score * 1.30 + 1e-9))
-                .unwrap();
-            result.push(winner.pop().unwrap());
-        }
-        // 保留两条三组两件套的备选，不能替换榜首。
-        let missing = 2usize.saturating_sub(result.iter().filter(|p| p.tier() == 1).count());
-        for _ in 0..missing {
-            let Some(extra) = self.buckets[1].pop() else {
-                break;
-            };
-            if result.len() < limit {
-                result.push(extra);
-            } else if let Some(index) = result
-                .iter()
-                .rposition(|p| p.tier() != 1)
-                .filter(|&index| index > 0)
-            {
-                result.remove(index);
-                result.push(extra);
-            } else {
-                break;
-            }
-        }
-        result
+        self.plans.sort_unstable_by(rank);
+        self.plans.truncate(self.limit);
+        self.plans
     }
 }
 
@@ -982,7 +1080,11 @@ impl Partial {
                 .flat_map(|(index, entry)| {
                     std::iter::repeat_n(
                         entry.1.to_owned(),
-                        usize::from(self.counts[index] / entry.2),
+                        usize::from(if single_effect_set(index) {
+                            (self.counts[index] / entry.2).min(1)
+                        } else {
+                            self.counts[index] / entry.2
+                        }),
                     )
                 })
                 .collect(),
@@ -997,9 +1099,9 @@ impl Partial {
 
 pub(super) fn rank(left: &Partial, right: &Partial) -> std::cmp::Ordering {
     right
-        .score
-        .total_cmp(&left.score)
-        .then_with(|| right.preference.cmp(&left.preference))
+        .speed_priority
+        .total_cmp(&left.speed_priority)
+        .then_with(|| left.plan_rank().compare(right.plan_rank()))
         .then_with(|| left.indices.cmp(&right.indices))
 }
 

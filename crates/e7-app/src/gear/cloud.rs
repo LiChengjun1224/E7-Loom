@@ -6,6 +6,9 @@
 //! [`capture::convert_account_data`] 转成 Fribbels 导出并写入 `cloud.json`，
 //! 云端和采集快照独立保存。只读云端数据，不上传。
 
+mod network;
+pub(crate) use network::recent_requests;
+
 use super::*;
 use capture::Report;
 use sha2::{Digest, Sha256};
@@ -121,8 +124,25 @@ pub fn send_code(email: &str) -> Result<(), String> {
         "/auth/send-code",
         Request::Post(json!({ "email": email })),
     )
-    .map(|_| ())
+    .and_then(confirm_code_sent)
     .map_err(|failure| failure.render())
+}
+
+// 兼容无正文的 204。即使 HTTP 成功，也不能把明确的业务失败当作发送成功。
+fn confirm_code_sent(reply: Value) -> Result<(), Failure> {
+    if reply == false
+        || ["ok", "success", "sent"]
+            .iter()
+            .any(|key| reply.get(*key).and_then(Value::as_bool) == Some(false))
+        || reply
+            .get("error")
+            .is_some_and(|error| error.is_object() || error.as_str().is_some_and(|v| !v.is_empty()))
+    {
+        return Err(Failure::local(
+            "百里未确认验证码发送成功，请检查邮箱地址或稍后重试",
+        ));
+    }
+    Ok(())
 }
 
 /// 验证码登录，成功后把会话写入配置目录。
@@ -345,21 +365,49 @@ enum Request<'a> {
 }
 
 fn api_at(base: &str, path: &str, request: Request<'_>) -> Result<Value, Failure> {
+    let mut route = network::Route::Direct;
+    loop {
+        let started = std::time::Instant::now();
+        let (output, exit) = transfer(base, path, &request, &route)?;
+        let reply = network::Transfer::parse(&output, exit);
+        network::record(path, &route, started.elapsed(), &reply);
+        if base == API_BASE
+            && matches!(route, network::Route::Direct)
+            && reply.can_switch()
+            && let Some(proxy) = network::proxy()
+        {
+            route = proxy;
+            continue;
+        }
+        if exit != Some(0) || reply.status == 0 {
+            return Err(reply.error(path, &route));
+        }
+        return decode_response(reply.status, reply.body);
+    }
+}
+
+fn transfer(
+    base: &str,
+    path: &str,
+    request: &Request<'_>,
+    route: &network::Route,
+) -> Result<(String, Option<i32>), Failure> {
     use std::io::Read;
     const MAX_API_BYTES: u64 = 32 * 1024 * 1024;
     let mut command = capture::curl_command().map_err(Failure::local)?;
     command.args([
         "-q",
         "-sS",
-        "--noproxy",
-        "*",
+        "--connect-timeout",
+        "6",
         "--max-time",
-        "30",
+        network::timeout(path),
         "-H",
         "Accept: application/json",
         "-w",
-        "\n%{http_code}",
+        network::TRAILER,
     ]);
+    route.configure(&mut command);
     if base.starts_with("https://") {
         command.args(["--proto", "=https"]);
     }
@@ -407,16 +455,13 @@ fn api_at(base: &str, path: &str, request: Request<'_>) -> Result<Value, Failure
     if stdout_bytes.len() as u64 > MAX_API_BYTES {
         return Err(Failure::local("云端响应内容过大，已中止读取"));
     }
-    let stdout =
-        std::str::from_utf8(&stdout_bytes).map_err(|_| Failure::local("云端响应编码无效"))?;
-    let (payload, status) = stdout.trim_end().rsplit_once('\n').unwrap_or(("", "0"));
-    let status: u16 = status.trim().parse().unwrap_or(0);
-    if !status_exit.success() || status == 0 {
-        return Err(Failure::local(if status_exit.code() == Some(28) {
-            "请求超时，请检查网络"
-        } else {
-            "网络不可用或请求超时"
-        }));
+    let stdout = String::from_utf8(stdout_bytes).map_err(|_| Failure::local("云端响应编码无效"))?;
+    Ok((stdout, status_exit.code()))
+}
+
+fn decode_response(status: u16, payload: &str) -> Result<Value, Failure> {
+    if status == 429 {
+        return Err(Failure::local("请求过于频繁，请稍后再试（HTTP 429）"));
     }
     if status >= 500 {
         return Err(Failure::local(format!("云端暂时不可用（HTTP {status}）")));
@@ -499,6 +544,26 @@ fn encode_component(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_code_rejects_rate_limits_and_negative_acknowledgements() {
+        assert!(
+            decode_response(429, "")
+                .unwrap_err()
+                .render()
+                .contains("429")
+        );
+        assert!(confirm_code_sent(decode_response(204, "").unwrap()).is_ok());
+        assert!(confirm_code_sent(json!({"success":true})).is_ok());
+        for reply in [
+            json!(false),
+            json!({"ok":false}),
+            json!({"sent":false}),
+            json!({"error":{"code":"INVALID_EMAIL"}}),
+        ] {
+            assert!(confirm_code_sent(reply).is_err());
+        }
+    }
 
     fn sample_account_data() -> Value {
         json!({

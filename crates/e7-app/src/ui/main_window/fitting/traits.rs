@@ -154,7 +154,7 @@ impl Fitting {
         }
         let explanation = match self.tag_page {
             Page::Basics => {
-                "选择定位与核心成长即可自动配分；两项均未选时，将在推荐方案上叠加你的偏好。"
+                "先比较配装目标，再比较属性权重。抢一速先比速度，高速循环兼顾定位，不堆速度会停用速度权重。"
             }
             Page::Hero => {
                 "按主力技能的伤害、治疗或护盾评分；也可点选高分参考中的单项面板作为目标。"
@@ -167,7 +167,7 @@ impl Fitting {
             .push(separator())
             .push(text(explanation).size(12))
             .push(
-                text("套装偏好仅影响评分；如需强制成套，请在主界面设置「指定套装」。点击「智能推荐」可还原。")
+                text("配装目标和权重相同时优先成套，再看套装偏好。「套装」过滤散件，必穿哪一套请用「指定套装」。")
                     .size(12)
                     .color(epic::MUTED),
             );

@@ -243,3 +243,116 @@ fn parked_blank_frame_cannot_reach_runner() {
     let frame = ::image::RgbImage::from_fn(320, 180, |x, y| ::image::Rgb([x as u8, y as u8, 127]));
     assert!(runner::check_park_frame(frame).is_ok());
 }
+
+#[test]
+fn tooltip_invalidation_does_not_flicker_responsive_controls() {
+    use iced::advanced::renderer::Headless as _;
+    use iced::advanced::widget::Tree;
+    use iced::advanced::{Layout, Renderer as _, Shell, clipboard, layout, renderer};
+    use iced::{Event, Point, Rectangle};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let mut renderer = test_renderer();
+    let builds = Rc::new(Cell::new(0usize));
+    let builds_clone = Rc::clone(&builds);
+    let mut root: Element<'_, Message> = responsive(move |_size| {
+        builds_clone.set(builds_clone.get() + 1);
+        row![
+            action_button("确认", Message::Dismiss, ButtonKind::Primary)
+                .width(100)
+                .height(36),
+            tip_element_delayed(
+                container(text("悬停")).width(80).height(36),
+                text("说明"),
+                tooltip::Position::Bottom,
+                Duration::ZERO,
+            ),
+        ]
+        .spacing(12)
+        .into()
+    })
+    .into();
+
+    let viewport = Rectangle::with_size(Size::new(260., 80.));
+    let limits = layout::Limits::new(Size::ZERO, viewport.size());
+    let mut tree = Tree::new(root.as_widget());
+    let mut node = root.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    assert_eq!(builds.get(), 1);
+
+    let theme = epic::app_theme();
+    let sample_button_pixel =
+        |root: &Element<'_, Message>, tree: &Tree, node: &layout::Node, r: &mut iced::Renderer| {
+            r.reset(viewport);
+            root.as_widget().draw(
+                tree,
+                r,
+                &theme,
+                &renderer::Style::default(),
+                Layout::new(node),
+                iced::mouse::Cursor::Unavailable,
+                &viewport,
+            );
+            let pixels = r.screenshot(Size::new(260, 80), 1., epic::BG);
+            let idx = (6 * 260 + 6) * 4;
+            [
+                pixels[idx],
+                pixels[idx + 1],
+                pixels[idx + 2],
+                pixels[idx + 3],
+            ]
+        };
+
+    // 首帧 RedrawRequested 初始化按钮状态为 Active。
+    let now = Instant::now();
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    root.as_widget_mut().update(
+        &mut tree,
+        &Event::Window(window::Event::RedrawRequested(now)),
+        Layout::new(&node),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut clipboard::Null,
+        &mut shell,
+        &viewport,
+    );
+    let active_pixel = sample_button_pixel(&root, &tree, &node, &mut renderer);
+
+    // 悬停到右侧提示触发器，触发 shell.invalidate_layout()，模拟 UserInterface::update
+    // 在 RedrawRequested 结束后立刻重跑 layout() 再 draw()（中间没有新一轮 RedrawRequested）。
+    let hover = iced::mouse::Cursor::Available(Point::new(140., 18.));
+    let mut shell = Shell::new(&mut messages);
+    root.as_widget_mut().update(
+        &mut tree,
+        &Event::Window(window::Event::RedrawRequested(
+            now + Duration::from_millis(16),
+        )),
+        Layout::new(&node),
+        hover,
+        &renderer,
+        &mut clipboard::Null,
+        &mut shell,
+        &viewport,
+    );
+    assert!(
+        shell.is_layout_invalid(),
+        "tooltip trigger should invalidate layout"
+    );
+    node = root.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    assert_eq!(
+        builds.get(),
+        1,
+        "same-size revalidate_layout must reuse responsive subtree instead of rebuilding"
+    );
+    let after_tooltip_pixel = sample_button_pixel(&root, &tree, &node, &mut renderer);
+    assert_eq!(
+        after_tooltip_pixel, active_pixel,
+        "sibling button must not flash to Disabled colors when tooltip triggers"
+    );
+
+    // 容器真正改变尺寸时仍应重建子树。
+    let resized = layout::Limits::new(Size::ZERO, Size::new(320., 80.));
+    let _ = root.as_widget_mut().layout(&mut tree, &renderer, &resized);
+    assert_eq!(builds.get(), 2);
+}

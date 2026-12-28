@@ -1,6 +1,172 @@
 use super::*;
+use iced::advanced::widget::{Operation, Tree};
+use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
 // 显式导入消歧：prelude 的 `column!` 与 glob 导入的同名宏会打架。
 use iced::widget::column;
+use iced::{Event, Rectangle, Vector};
+
+/// 按容器可用尺寸构建子树的自适应容器。
+///
+/// 与 `iced::widget::Responsive` 的区别：同一视图内若可用尺寸未变，`layout()` 直接复用已构建的
+/// 子树，避免悬停提示/浮层触发 `shell.invalidate_layout()` 时重建全部子按钮、输入框和开关，
+/// 导致它们在尚未收到新一轮 `RedrawRequested` 前按 `Status::Disabled` 闪成灰态。
+pub(super) struct Responsive<'a, Message> {
+    view: Box<dyn Fn(Size) -> Element<'a, Message> + 'a>,
+    width: Length,
+    height: Length,
+    content: Element<'a, Message>,
+    last_size: Option<Size>,
+}
+
+pub(super) fn responsive<'a, Message: 'a>(
+    view: impl Fn(Size) -> Element<'a, Message> + 'a,
+) -> Responsive<'a, Message> {
+    Responsive {
+        view: Box::new(view),
+        width: Length::Fill,
+        height: Length::Fill,
+        content: Space::new().into(),
+        last_size: None,
+    }
+}
+
+impl<Message> Responsive<'_, Message> {
+    pub(super) fn height(mut self, height: impl Into<Length>) -> Self {
+        self.height = height.into();
+        self
+    }
+}
+
+impl<Message> Widget<Message, Theme, iced::Renderer> for Responsive<'_, Message> {
+    fn diff(&self, _tree: &mut Tree) {}
+
+    fn size(&self) -> Size<Length> {
+        Size {
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let limits = limits.width(self.width).height(self.height);
+        let size = limits.max();
+        if self.last_size != Some(size) || tree.children.is_empty() {
+            self.content = (self.view)(size);
+            tree.diff_children(std::slice::from_ref(&self.content));
+            self.last_size = Some(size);
+        }
+        let node =
+            self.content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &limits.loose());
+        let resolved = limits.resolve(self.width, self.height, node.size());
+        layout::Node::with_children(resolved, vec![node])
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout.children().next().unwrap(),
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout.children().next().unwrap(),
+            cursor,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout.children().next().unwrap(),
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content.as_widget_mut().operate(
+            &mut tree.children[0],
+            layout.children().next().unwrap(),
+            renderer,
+            operation,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout.children().next().unwrap(),
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, Message: 'a> From<Responsive<'a, Message>> for Element<'a, Message> {
+    fn from(responsive: Responsive<'a, Message>) -> Self {
+        Self::new(responsive)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 小组件

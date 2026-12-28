@@ -625,6 +625,19 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
             }
         }
         if !self.effect.interactive() {
+            if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
+                // 动画期间屏蔽指针/键盘交互，但仍透传重绘事件，让子控件同步正常态而非闪成禁用态。
+                self.content.as_widget_mut().update(
+                    child,
+                    event,
+                    layout,
+                    mouse::Cursor::Unavailable,
+                    renderer,
+                    clipboard,
+                    shell,
+                    viewport,
+                );
+            }
             return;
         }
         let content = self.content.as_widget_mut();
@@ -674,9 +687,10 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 )
             {
                 // 仅在提示已显现时收回，避免未触发的提示闪现或被永久压制。
-                if state.to > 0. || state.value() > 0. {
+                if !state.hint_dismissed && (state.to > 0. || state.value() > 0.) {
+                    // 从当前位移收回，不能在快速点击时先跳到 65% 或重新开始收回。
                     state.hint_dismissed = true;
-                    state.start(state.value().max(0.65), 0.);
+                    state.start(state.value(), 0.);
                     shell.request_redraw();
                 }
             } else if shell.is_layout_invalid() && !state.hint_dismissed {

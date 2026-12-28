@@ -626,6 +626,7 @@ fn managing_sources_keeps_the_order_inventory_and_simulated_plans_in_sync() {
     assert!(app.fitting.request > old_request);
     let _ = app.gear_event(Event::Imported(
         old_request,
+        Default::default(),
         Source::default(),
         Err("过期".into()),
     ));

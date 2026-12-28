@@ -104,6 +104,7 @@ pub struct RunnerShared {
 impl RunnerShared {
     /// 标记快照已变更并唤醒 UI。所有写入点都必须调用，否则界面会「卡住不刷新」。
     pub fn bump(&mut self) {
+        trim_logs(&mut self.logs);
         self.revision = self.revision.wrapping_add(1);
         notify_ui();
     }
@@ -188,6 +189,13 @@ pub struct LogLine {
     /// `HH:MM:SS` 本地时间。
     pub stamp: Arc<str>,
     pub message: Arc<str>,
+}
+
+fn trim_logs(logs: &mut Vec<LogLine>) {
+    let overflow = logs.len().saturating_sub(MAX_LOG_LINES);
+    if overflow != 0 {
+        logs.drain(..overflow);
+    }
 }
 
 impl LogLine {

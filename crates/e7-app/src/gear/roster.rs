@@ -162,6 +162,7 @@ struct Candidate {
     plan: std::sync::Arc<Build>,
     slots: [usize; 6],
     value: f64,
+    rank: solver::PlanRank,
     waste: f64,
 }
 
@@ -169,12 +170,12 @@ impl Candidate {
     fn compare(a: &Self, b: &Self) -> std::cmp::Ordering {
         b.value
             .total_cmp(&a.value)
+            .then_with(|| a.rank.compare(b.rank))
             .then_with(|| a.waste.total_cmp(&b.waste))
     }
 
     fn improves(&self, current: &Self) -> bool {
-        self.value > current.value + 1e-4
-            || (self.value >= current.value - 1e-9 && self.waste + 1e-4 < current.waste)
+        Self::compare(self, current).is_lt()
     }
 }
 
@@ -374,7 +375,7 @@ impl Request {
             None
         };
         let working = pooled_inventory.as_ref().unwrap_or(inventory);
-        // 统一目标函数：指定伤害技能时以该技能预估伤害为优化目标，否则以有效分 score 为目标。
+        // 统一目标函数：按指定技能伤害、抢速或综合属性选择目标。
         // 使用原始未清空归属的 inventory 解析实测面板校验，避免混合池模式下误判缺少当前穿戴。
         let formulas: Vec<Option<battle::Formula<'_>>> = targets
             .iter()
@@ -383,9 +384,11 @@ impl Request {
                     .and_then(|n| goal.formula(inventory, hero, n))
             })
             .collect();
-        let objective = |index: usize, plan: &Build| -> f64 {
-            formulas[index].map_or(plan.score, |formula| formula.estimate(plan))
-        };
+        let speed_first: Vec<_> = targets
+            .iter()
+            .map(|(hero, goal, _)| goal.speed_first(&goal.effective_attributes(hero)))
+            .collect();
+        let protect_target = |i: usize| speed_first[i] || targets[i].1.has_build_target();
 
         let original: Vec<_> = working.items.iter().collect();
         let preview = targets
@@ -404,16 +407,29 @@ impl Request {
             };
             let plans = solver::solve_with_items(working, items, hero, goal, reserved)?;
             let useful = goal.effective_attributes(hero);
+            let explicit = goal.has_build_target();
             let mut mapped: Vec<Candidate> = plans
                 .into_iter()
-                .filter_map(|plan| {
+                .filter_map(|(plan, rank)| {
                     let slots = map_indices(&plan, &indices)?;
-                    let value = objective(idx, &plan);
+                    let value = formulas[idx].map_or_else(
+                        || {
+                            if speed_first[idx] {
+                                plan.stats[3]
+                            } else if explicit {
+                                rank.target
+                            } else {
+                                rank.weighted
+                            }
+                        },
+                        |formula| formula.estimate(&plan),
+                    );
                     let waste = plan.wasted_points(&useful, slots.map(|i| items[i]));
                     Some(Candidate {
                         plan: std::sync::Arc::new(plan),
                         slots,
                         value,
+                        rank,
                         waste,
                     })
                 })
@@ -421,7 +437,7 @@ impl Request {
             if mapped.is_empty() {
                 return Err("无可用方案".to_owned());
             }
-            // 求解器还会保留不同套装档位，批量截取前按本次实际目标重排。
+            // 目标、属性和套装相同时，优先减少无效词条。
             mapped.sort_by(Candidate::compare);
             Ok(mapped)
         };
@@ -544,7 +560,12 @@ impl Request {
                 .iter()
                 .find(|entry| disjoint_from(&entry.slots, reserved))?
                 .value;
-            let floor = best_free_val - best_free_val.abs() * 0.10;
+            // 明确目标只在目标收益相同的候选间让出热门装备。
+            let floor = if protect_target(target) {
+                best_free_val
+            } else {
+                best_free_val - best_free_val.abs() * 0.10
+            };
             let mut winner: Option<&Candidate> = None;
             let mut winner_util = f64::NEG_INFINITY;
             for entry in pool {
@@ -558,7 +579,7 @@ impl Request {
                 let contention: f64 = entry.slots.iter().map(|&item| rem_demand[item]).sum();
                 let util = weights[target] * norm - 0.015 * contention;
                 if util > winner_util
-                    || (util == winner_util && winner.is_some_and(|old| entry.waste < old.waste))
+                    || (util == winner_util && winner.is_some_and(|old| entry.improves(old)))
                 {
                     winner_util = util;
                     winner = Some(entry);
@@ -636,7 +657,9 @@ impl Request {
                         let retry = solve_for(holder, &targets[holder].1, &reserved)
                             .ok()
                             .and_then(|plans| plans.into_iter().next());
-                        if let Some(new_holder) = retry {
+                        if let Some(new_holder) = retry
+                            && (!protect_target(holder) || new_holder.value >= old_holder.value)
+                        {
                             set_reserved(
                                 &new_holder.slots,
                                 &mut reserved,
@@ -835,16 +858,26 @@ impl Request {
                         let pool_j = collect_pool(j, &old_j);
 
                         let mut best_obj = cur_obj;
+                        let mut best_rank = old_i.rank.combined(old_j.rank);
                         let mut best_waste = old_i.waste + old_j.waste;
                         let mut best_pair = None;
                         let mut consider = |a: &Candidate, b: &Candidate| {
+                            // 同层交换不牺牲已分配的明确配装目标。
+                            if (protect_target(i) && a.value < old_i.value)
+                                || (protect_target(j) && b.value < old_j.value)
+                            {
+                                return;
+                            }
                             let obj = weights[i] * (a.value / peaks[i])
                                 + weights[j] * (b.value / peaks[j]);
+                            let rank = a.rank.combined(b.rank);
                             let waste = a.waste + b.waste;
-                            if (obj > best_obj + 1e-4
-                                || (obj >= best_obj - 1e-9 && waste + 1e-4 < best_waste))
-                                && disjoint_pair(&a.slots, &b.slots)
-                            {
+                            let better = obj
+                                .total_cmp(&best_obj)
+                                .then_with(|| best_rank.compare(rank))
+                                .then_with(|| best_waste.total_cmp(&waste));
+                            if better.is_gt() && disjoint_pair(&a.slots, &b.slots) {
+                                best_rank = rank;
                                 best_waste = waste;
                                 best_obj = obj;
                                 best_pair = Some((a.clone(), b.clone()));
@@ -890,8 +923,8 @@ impl Request {
 
         drop(cache);
         drop(candidates);
-        // 收尾时固定其余五件逐槽精搜，补回束搜索剪掉的散件。只接受目标不降、
-        // 浪费不增的替换；不拿走其他人的装备，沿用原求解器的所有硬约束。
+        // 收尾时固定其余五件逐槽精搜，补回束搜索剪掉的散件。
+        // 允许跨套装升级，不拿走其他人的装备，沿用原求解器的所有硬约束。
         for &idx in &assigned_indices {
             let current = chosen[idx].as_mut().unwrap();
             if !current.plan.approximate {
@@ -910,11 +943,7 @@ impl Request {
                 let Ok(options) = solve_for(idx, &goal, &mask) else {
                     continue;
                 };
-                if let Some(mut next) = options.into_iter().find(|entry| {
-                    entry.improves(current)
-                        && entry.waste <= current.waste
-                        && entry.plan.combination() == current.plan.combination()
-                }) {
+                if let Some(mut next) = options.into_iter().find(|entry| entry.improves(current)) {
                     reserved[current.slots[slot]] = false;
                     reserved[next.slots[slot]] = true;
                     std::sync::Arc::make_mut(&mut next.plan).approximate = true;
@@ -1016,46 +1045,8 @@ pub fn solve_single_in_batch(
     let mut effective_goal = goal.clone();
     effective_goal.only_current = !pool_selected && !effective_goal.include_equipped;
     let plans = solver::solve_available(working, hero, &effective_goal, &reserved)?;
-    if plans.is_empty() {
-        return Err("无可用方案".into());
-    }
-    // 与 Request::run 保持一致的排序契约：按目标值降序、浪费点数升序挑选最优方案。
-    let formula = effective_goal
-        .damage_skill
-        .and_then(|n| effective_goal.formula(inventory, hero, n));
-    let useful = effective_goal.effective_attributes(hero);
-    let indices: HashMap<&str, usize> = working
-        .items
-        .iter()
-        .enumerate()
-        .map(|(idx, piece)| (piece.id.as_str(), idx))
-        .collect();
-    let preview = effective_goal
-        .assume_reforge
-        .then(|| solver::ReforgePreview::new(working));
-    let projected = preview.as_ref().map(|p| p.items(working));
-    let original: Vec<_> = working.items.iter().collect();
-    let items = projected.as_ref().unwrap_or(&original);
-    let mut best: Option<(Build, f64, f64)> = None;
-    for plan in plans {
-        let value = formula.map_or(plan.score, |f| f.estimate(&plan));
-        let waste = map_indices(&plan, &indices).map_or(f64::INFINITY, |slots| {
-            plan.wasted_points(&useful, slots.map(|i| items[i]))
-        });
-        let better = best.as_ref().is_none_or(|(_, bv, bw)| {
-            value
-                .total_cmp(bv)
-                .reverse()
-                .then_with(|| waste.total_cmp(bw))
-                .is_lt()
-        });
-        if better {
-            best = Some((plan, value, waste));
-        }
-    }
-    let Some((mut plan, _, _)) = best else {
-        return Err("无可用方案".into());
-    };
+    // 单人重算沿用求解器的精确顺序，避免用取整后的展示分再次排序。
+    let mut plan = plans.into_iter().next().ok_or("无可用方案")?;
     if pool_selected {
         let orig_owners: HashMap<&str, &str> = inventory
             .items
@@ -1201,6 +1192,7 @@ mod tests {
             plan: plan.clone(),
             slots: [0; 6],
             value,
+            rank: Default::default(),
             waste,
         };
         let mut choices = [
@@ -1212,5 +1204,13 @@ mod tests {
         assert_eq!(choices[0].waste, 4.);
         assert!(choices[0].improves(&choices[1]));
         assert!(!choices[2].improves(&choices[0]));
+        let mut full = candidate(100., 0.);
+        let mut faster = candidate(101., 20.);
+        faster.rank.tier = 4;
+        assert!(faster.improves(&full));
+        full.value = 101.;
+        assert!(full.improves(&faster));
+        faster.rank.weighted = 0.01;
+        assert!(faster.improves(&full));
     }
 }

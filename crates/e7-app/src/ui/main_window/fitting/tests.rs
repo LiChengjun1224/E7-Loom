@@ -544,7 +544,12 @@ fn first_gear_layout_waits_for_both_reads_but_never_hides_on_retry() {
         let _ = app.gear_event(Event::Poll);
         assert!(app.fitting.initial_load_pending());
         let catalog = Event::Loaded(Ok(Arc::new(Catalog::embedded().unwrap())));
-        let items = Event::Imported(1, Source::default(), Err("暂无导出".into()));
+        let items = Event::Imported(
+            1,
+            Default::default(),
+            Source::default(),
+            Err("暂无导出".into()),
+        );
         let (first, second) = if catalog_first {
             (catalog, items)
         } else {
@@ -569,12 +574,27 @@ fn sync_discards_old_requests_and_keeps_the_last_good_plans_on_errors() {
     state.revision = 7;
     state.weights[3] = 5;
     let previous = Arc::clone(&state.plans);
-    let _ = app.gear_event(Event::Imported(4, Source::default(), Err("旧请求".into())));
+    let _ = app.gear_event(Event::Imported(
+        4,
+        Default::default(),
+        Source::default(),
+        Err("旧请求".into()),
+    ));
     assert!(app.fitting.polling && app.fitting.source_error.is_empty());
-    let _ = app.gear_event(Event::Imported(5, Source::default(), Err("未写完".into())));
+    let _ = app.gear_event(Event::Imported(
+        5,
+        Default::default(),
+        Source::default(),
+        Err("未写完".into()),
+    ));
     assert!(!app.fitting.polling);
     assert_eq!(app.fitting.source_error, "未写完");
-    let _ = app.gear_event(Event::Imported(5, Source::default(), Ok(None)));
+    let _ = app.gear_event(Event::Imported(
+        5,
+        Default::default(),
+        Source::default(),
+        Ok(None),
+    ));
     assert!(app.fitting.source_error.is_empty());
     assert_eq!(app.fitting.revision, 7);
     assert_eq!(app.fitting.weights[3], 5);
@@ -640,7 +660,7 @@ fn only_generate_starts_a_solve_and_edits_keep_the_previous_table() {
             .latest_notice()
             .is_some_and(|entry| entry.kind == Notice::Warning && entry.message == "条件冲突")
     );
-    let _ = app.gear_event(Event::Failed);
+    let _ = app.gear_event(Event::Failed(Job::Solve(app.fitting.revision)));
     assert!(
         app.fitting
             .latest_notice()
@@ -869,6 +889,7 @@ fn reset_clears_plans_applied_goal_and_counts() {
     // 模拟已生成过一轮配装：有方案、已应用条件（纯净会让右侧三件计数归零）。
     app.fitting.style = Some(Style::Tank);
     app.fitting.strict = true;
+    app.fitting.full_sets = true;
     app.fitting.include_equipped = true;
     app.fitting.weights[3] = 5;
     app.fitting.inputs[0] = "100".into();
@@ -907,7 +928,7 @@ fn reset_clears_plans_applied_goal_and_counts() {
     assert_eq!(app.fitting.available, [1, 1, 1, 1, 1, 1]);
     let goal = app.fitting.goal();
     assert_eq!(goal.style, None);
-    assert!(!goal.strict && !goal.include_equipped);
+    assert!(!goal.strict && !goal.full_sets && !goal.include_equipped);
     assert_eq!(goal.weights, [0; LABELS.len()]);
     assert_eq!(goal.minimum, [0.; LABELS.len()]);
     assert_eq!(goal.accessories, Accessories::default());
@@ -1978,6 +1999,42 @@ fn cloud_and_capture_cannot_overwrite_each_other() {
         assert!(app.fitting.sniff.is_none());
         assert!(!app.fitting.capture_busy);
     }
+}
+
+#[test]
+fn cloud_send_code_cooldown_only_starts_after_success() {
+    let mut app = ShopBotApp::default();
+    let _ = app.gear_event(Event::CloudEmail("test@example.com".into()));
+    let _ = app.gear_event(Event::CloudSendCode);
+    assert_eq!(app.fitting.cloud_stage, cloud::Stage::Code);
+    assert_eq!(app.fitting.cloud_code_until, None);
+    let _ = app.gear_event(Event::CloudCodeSent(Err("请求失败".into())));
+    assert_eq!(app.fitting.cloud_code_until, None);
+    let _ = app.gear_event(Event::CloudSendCode);
+    assert_eq!(app.fitting.cloud_stage, cloud::Stage::Code);
+    let before = Instant::now();
+    let _ = app.gear_event(Event::CloudCodeSent(Ok(())));
+    let until = app.fitting.cloud_code_until.unwrap();
+    let start = until - Duration::from_secs(30);
+    assert!(start >= before && start <= Instant::now());
+    assert_eq!(app.fitting.code_seconds(start), 30);
+    assert_eq!(
+        app.fitting.next_code_tick(start),
+        Some(start + Duration::from_secs(1))
+    );
+    assert_eq!(
+        app.fitting.code_seconds(until - Duration::from_millis(1)),
+        1
+    );
+    assert_eq!(app.fitting.next_code_tick(until), None);
+    app.panel = None;
+    app.panel = Some(Panel::CloudSync);
+    let _ = app.gear_event(Event::CloudSendCode);
+    assert_eq!(app.fitting.cloud_stage, cloud::Stage::Idle);
+    assert_eq!(app.fitting.cloud_code_until, Some(until));
+    app.fitting.cloud_code_until = Some(Instant::now());
+    let _ = app.gear_event(Event::CloudSendCode);
+    assert_eq!(app.fitting.cloud_stage, cloud::Stage::Code);
 }
 
 #[test]
@@ -3272,6 +3329,8 @@ fn reset_confirm_clears_on_unrelated_interaction_but_survives_background_ticks()
     assert!(app.fitting.reset_confirm);
     let _ = app.gear_event(Event::Poll);
     assert!(app.fitting.reset_confirm);
+    let _ = app.gear_event(Event::UpdateTick);
+    assert!(app.fitting.reset_confirm);
     let _ = app.gear_event(Event::Select(0));
     assert!(!app.fitting.reset_confirm);
 
@@ -3295,8 +3354,15 @@ fn required_and_excluded_set_row_do_not_overlap_and_update_button_is_single_line
     app.fitting.catalog = Some(Arc::new(Catalog::embedded().unwrap()));
     app.fitting.hero = "c1170".into();
 
-    for width in [338., 460.] {
-        let mut controls = app.gear_conditions(width < 400.);
+    for (width, compact, confirm) in [
+        (338., true, false),
+        (338., true, true),
+        (391., false, true),
+        (460., false, false),
+    ] {
+        app.fitting.reset_confirm = confirm;
+        app.fitting.full_sets = confirm;
+        let mut controls = app.gear_conditions(compact);
         let mut tree = Tree::new(controls.as_widget());
         let node = controls.as_widget_mut().layout(
             &mut tree,
@@ -3323,6 +3389,20 @@ fn required_and_excluded_set_row_do_not_overlap_and_update_button_is_single_line
         let controls_row = node.children().last().unwrap();
         let ctrl_items = controls_row.children();
         assert_eq!(ctrl_items.len(), 6);
+        for (i, item) in ctrl_items.iter().enumerate() {
+            assert!(
+                item.bounds().width >= 48. && item.bounds().height <= 31.,
+                "width={width} control={i} clipped: {:?}",
+                item.bounds()
+            );
+        }
+        let toggles = &ctrl_items[..4];
+        let step = toggles[1].bounds().x - toggles[0].bounds().x;
+        for pair in toggles.windows(2) {
+            assert!((pair[0].bounds().width - pair[1].bounds().width).abs() < 0.5);
+            assert!((pair[1].bounds().x - pair[0].bounds().x - step).abs() < 0.5);
+            assert!(pair[0].children()[0].bounds().width <= pair[0].bounds().width + 0.5);
+        }
         for pair in ctrl_items.windows(2) {
             assert!(
                 pair[0].bounds().x + pair[0].bounds().width <= pair[1].bounds().x + 0.5,
@@ -3332,6 +3412,10 @@ fn required_and_excluded_set_row_do_not_overlap_and_update_button_is_single_line
             );
         }
         let last_ctrl = ctrl_items.last().unwrap().bounds();
+        assert!(
+            last_ctrl.width >= 66.,
+            "width={width}: generate button {last_ctrl:?}"
+        );
         assert!(
             last_ctrl.x + last_ctrl.width <= width + 0.5,
             "width={width}: controls overflow right edge {:?}",
@@ -3866,5 +3950,75 @@ fn hint_body_wraps_long_unbroken_filename_without_overflowing() {
                 "glyph overflowed past tooltip border at ({x}, {y})"
             );
         }
+    }
+}
+
+#[test]
+fn catalog_completion_preserves_independent_app_tasks() {
+    let mut app = ShopBotApp::default();
+    app.fitting.checking = true;
+    app.fitting.app_checking = true;
+    app.fitting.update_progress = Some(Default::default());
+    let _ = app.gear_event(Event::Updated(Err("离线".into())));
+    assert!(!app.fitting.checking);
+    assert!(app.fitting.app_checking);
+    assert!(app.fitting.update_progress.is_some());
+}
+
+#[test]
+fn worker_failure_only_releases_its_own_request() {
+    let mut app = ShopBotApp::default();
+    app.fitting.request = 8;
+    app.fitting.polling = true;
+    app.fitting.opening = true;
+    app.fitting.library.busy = true;
+    app.fitting.running = true;
+    app.fitting.update_progress = Some(Default::default());
+    let _ = app.gear_event(Event::Failed(Job::Source(7)));
+    assert!(app.fitting.polling && app.fitting.opening);
+    let _ = app.gear_event(Event::Failed(Job::Source(8)));
+    assert!(!app.fitting.polling && !app.fitting.opening);
+    assert!(app.fitting.running && app.fitting.library.busy);
+    assert!(!app.fitting.update_progress.unwrap().is_cancelled());
+}
+
+#[test]
+fn full_sets_preferences_and_batch_overrides_are_independent_of_strict() {
+    let mut app = ShopBotApp::default();
+    let mut goal = app.fitting.goal();
+    assert!(!goal.full_sets);
+    goal.full_sets = true;
+    let pref = gear::prefs::HeroPref::from_goal(&goal);
+    let saved = serde_json::to_vec(&pref).unwrap();
+    let pref: gear::prefs::HeroPref = serde_json::from_slice(&saved).unwrap();
+    let batch = &mut app.fitting.batch;
+    assert!(batch.effective_goal("c1001", &pref, 10, false).full_sets);
+    batch.shared.full_sets = batch::TriState::Off;
+    assert!(!batch.effective_goal("c1001", &pref, 10, false).full_sets);
+    batch.mark_override("c1001", batch::OverrideField::FullSets);
+    let own = batch.effective_goal("c1001", &pref, 10, false);
+    assert!(own.full_sets && !own.strict);
+    assert!(!batch.effective_goal("c1002", &pref, 10, false).full_sets);
+}
+
+#[test]
+fn unique_sets_toggle_off_without_adding_duplicate_or_consuming_revision() {
+    for set in [12, 13, 21, 23] {
+        let mut app = ShopBotApp::default();
+        let _ = app.gear_event(Event::CycleSet(set));
+        let revision = app.fitting.revision;
+        let _ = app.gear_event(Event::AddSet(set));
+        assert_eq!(app.fitting.revision, revision);
+        assert_eq!(ordered_sets(&app.fitting.sets), [set]);
+        let _ = app.gear_event(Event::CycleSet(set));
+        assert_eq!(selected_pieces(&app.fitting.sets), 0);
+        let mut pref = gear::prefs::HeroPref::default();
+        pref.sets.extend([
+            SETS[set].0.to_owned(),
+            SETS[set].1.to_owned(),
+            "生命".into(),
+        ]);
+        assert_eq!(pref.to_goal(10).sets, [SETS[set].0, "生命"]);
+        assert_eq!(pref.sets.len(), 3);
     }
 }

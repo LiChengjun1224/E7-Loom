@@ -79,7 +79,16 @@ impl Source {
         })
     }
 
-    pub fn poll(&self, previous: Option<&Stamp>) -> Result<Option<Update>, String> {
+    #[cfg(test)]
+    fn poll(&self, previous: Option<&Stamp>) -> Result<Option<Update>, String> {
+        self.poll_cached(previous, &mut FailedExports::default())
+    }
+
+    pub(crate) fn poll_cached(
+        &self,
+        previous: Option<&Stamp>,
+        failed: &mut FailedExports,
+    ) -> Result<Option<Update>, String> {
         if self.paused || self.library {
             return Ok(None);
         }
@@ -88,7 +97,7 @@ impl Source {
         } else {
             default_files(&documents_dir().ok_or("无法确定本机文档目录")?)
         };
-        read_latest(files, previous)
+        read_latest(files, previous, failed)
     }
 }
 
@@ -133,8 +142,17 @@ pub struct Update {
     pub inventory: Arc<Inventory>,
 }
 
-fn read_latest(files: Vec<PathBuf>, previous: Option<&Stamp>) -> Result<Option<Update>, String> {
+// 只保存当前候选文件的稳定内容错误。读取失败、写入中、本地配装错误均可重试。
+#[derive(Clone, Debug, Default)]
+pub struct FailedExports(Vec<(Stamp, String)>);
+
+fn read_latest(
+    files: Vec<PathBuf>,
+    previous: Option<&Stamp>,
+    failed: &mut FailedExports,
+) -> Result<Option<Update>, String> {
     let mut stamps: Vec<_> = files.iter().filter_map(|path| Stamp::read(path)).collect();
+    failed.0.retain(|(stamp, _)| stamps.contains(stamp));
     stamps.sort_by_key(|stamp| std::cmp::Reverse(stamp.modified));
     let mut reason = "等待本机装备导出文件".to_owned();
     for stamp in stamps {
@@ -146,7 +164,14 @@ fn read_latest(files: Vec<PathBuf>, previous: Option<&Stamp>) -> Result<Option<U
                 continue;
             }
         }
-        let result = Inventory::load(&stamp.path);
+        if let Some((_, error)) = failed.0.iter().find(|(bad, _)| *bad == stamp) {
+            reason.clone_from(error);
+            if previous.is_some() {
+                break;
+            }
+            continue;
+        }
+        let result = Inventory::load_checked(&stamp.path);
         if Stamp::read(&stamp.path).as_ref() != Some(&stamp) {
             return Err("导出文件正在写入".into());
         }
@@ -159,8 +184,15 @@ fn read_latest(files: Vec<PathBuf>, previous: Option<&Stamp>) -> Result<Option<U
                     inventory: Arc::new(inventory),
                 }));
             }
-            Ok(_) => reason = "导出文件没有可用装备".into(),
-            Err(error) => reason = error,
+            Ok(_) => {
+                reason = "导出文件没有可用装备".into();
+                failed.0.push((stamp, reason.clone()));
+            }
+            Err(super::LoadError::Content(error)) => {
+                failed.0.push((stamp, error.clone()));
+                reason = error;
+            }
+            Err(super::LoadError::Retry(error)) => reason = error,
         }
         if previous.is_some() {
             break;
@@ -411,7 +443,11 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let load = || read_latest(default_files(&root), None).unwrap().unwrap();
+        let load = || {
+            read_latest(default_files(&root), None, &mut FailedExports::default())
+                .unwrap()
+                .unwrap()
+        };
         let update = load();
         assert_eq!(update.stamp.path, custom_save);
         assert_eq!(update.inventory.items.len(), 1);
@@ -419,14 +455,54 @@ mod tests {
         let source = Source::selected(custom_save.clone()).unwrap();
         assert!(source.poll(Some(&update.stamp)).unwrap().is_none());
         fs::write(&custom_save, b"not json").unwrap();
-        assert!(source.poll(Some(&update.stamp)).is_err());
+        let mut failed = FailedExports::default();
+        assert!(
+            source
+                .poll_cached(Some(&update.stamp), &mut failed)
+                .is_err()
+        );
+        assert_eq!(failed.0.len(), 1);
+        failed.0[0].1 = "已缓存".into();
+        assert_eq!(
+            source
+                .poll_cached(Some(&update.stamp), &mut failed)
+                .unwrap_err(),
+            "已缓存"
+        );
+        assert_ne!(source.poll(None).unwrap_err(), "已缓存");
         assert_eq!(load().stamp.path, default_save);
+        fs::write(
+            &custom_save,
+            r#"{"heroes":[{"code":"c1002","artifact":"ef101"}],"items":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            source
+                .poll_cached(Some(&update.stamp), &mut failed)
+                .unwrap_err(),
+            "导出文件没有可用装备"
+        );
+        assert_eq!(failed.0.len(), 1);
+        // 仅英雄数据的文件仍可手动导入。
+        assert!(
+            source
+                .poll(None)
+                .unwrap()
+                .unwrap()
+                .inventory
+                .items
+                .is_empty()
+        );
         fs::write(
             &custom_save,
             valid.replace("525", "501").replace("\"a\"", "\"another\""),
         )
         .unwrap();
-        let changed = source.poll(Some(&update.stamp)).unwrap().unwrap();
+        let changed = source
+            .poll_cached(Some(&update.stamp), &mut failed)
+            .unwrap()
+            .unwrap();
+        assert!(failed.0.is_empty());
         assert_eq!(changed.inventory.items[0].id, "another");
         assert_ne!(changed.inventory.key(), update.inventory.key());
         let paused = Source {

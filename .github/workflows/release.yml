@@ -121,9 +121,13 @@ jobs:
           $tag = "${{ steps.meta.outputs.tag }}"
           $zip = "${{ steps.meta.outputs.zip }}"
           $setup = "${{ steps.meta.outputs.setup }}"
+          $notesFile = "docs/releases/$tag.md"
+          $notesArgs = if (Test-Path $notesFile) { @("--notes-file", $notesFile) } else { @("--generate-notes") }
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --title "E7-Loom $tag" --generate-notes
+            gh release create $tag --title "E7-Loom $tag" @notesArgs
+          } else {
+            gh release edit $tag --title "E7-Loom $tag" @notesArgs
           }
           gh release upload $tag `
             "release/$zip" "release/$zip.sha256" `

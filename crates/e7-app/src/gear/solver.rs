@@ -137,6 +137,8 @@ pub struct Goal {
     pub include_equipped: bool,
     pub only_current: bool,
     pub strict: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_sets: bool,
     /// 将未重铸的 Lv85 +15 可重铸装备按重铸后 Lv90 属性参与配装（仅配装界面预览用）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub assume_reforge: bool,
@@ -157,6 +159,41 @@ impl Goal {
 }
 
 impl Goal {
+    // 套装偏好与排除项不构成独立的正向配装目标。
+    pub(super) fn has_build_target(&self) -> bool {
+        self.style.is_some()
+            || self.tags.iter().any(|tag| {
+                !matches!(
+                    tag,
+                    Tag::Prefer(_) | Tag::NonCrit | Tag::Slow | Tag::Guaranteed
+                )
+            })
+    }
+
+    pub(super) fn has_active_weights(&self, useful: &[bool; 9]) -> bool {
+        self.weights
+            .iter()
+            .zip(useful)
+            .any(|(&w, &enabled)| w > 0 && enabled)
+    }
+
+    pub(super) fn speed_first(&self, useful: &[bool; 9]) -> bool {
+        self.damage_skill.is_none()
+            && useful[3]
+            && !self.tags.contains(&Tag::Slow)
+            && (self.tags.contains(&Tag::Opener)
+                || (self.style == Some(Style::Opener) && !self.tags.contains(&Tag::Cycling))
+                || (!self.has_build_target()
+                    && self.weights[3] == 10
+                    && self
+                        .weights
+                        .iter()
+                        .zip(useful)
+                        .filter(|&(&w, &enabled)| w == 10 && enabled)
+                        .count()
+                        == 1))
+    }
+
     fn preferred_sets(&self) -> Vec<usize> {
         self.tags
             .iter()
@@ -583,6 +620,15 @@ impl Goal {
             || self.target_defense.is_some_and(|v| v > 9999)
         {
             return Err("技能须选 S1 至 S3，目标防御须在 0 至 9999 之间".into());
+        }
+        let mut seen = [false; SETS.len()];
+        for name in &self.sets {
+            if let Some(index) = SETS.iter().position(|s| s.0 == name || s.1 == name)
+                && single_effect_set(index)
+                && std::mem::replace(&mut seen[index], true)
+            {
+                return Err(format!("{}套不可叠加，只能指定一组", SETS[index].1));
+            }
         }
         if self.sets.len() > 3 || self.min_enhance > 15 || self.min_grade > 5 {
             return Err("请检查套装数量、最低强化和品质".into());
@@ -1580,12 +1626,47 @@ impl Build {
     }
 }
 
+/// 批量配装沿用单人求解的未取整属性分、有效成套档位和套装偏好。
+#[derive(Clone, Copy, Default)]
+pub(super) struct PlanRank {
+    pub(super) target: f64,
+    pub(super) weighted: f64,
+    pub(super) score: f64,
+    pub(super) tier: usize,
+    pub(super) preference: i16,
+}
+
+impl PlanRank {
+    pub(super) fn compare(self, other: Self) -> std::cmp::Ordering {
+        other
+            .target
+            .total_cmp(&self.target)
+            .then_with(|| other.weighted.total_cmp(&self.weighted))
+            .then_with(|| self.tier.cmp(&other.tier))
+            .then_with(|| other.preference.cmp(&self.preference))
+            .then_with(|| other.score.total_cmp(&self.score))
+    }
+
+    pub(super) fn combined(self, other: Self) -> Self {
+        Self {
+            target: self.target + other.target,
+            weighted: self.weighted + other.weighted,
+            score: self.score + other.score,
+            tier: self.tier + other.tier,
+            preference: self.preference + other.preference,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Partial {
     indices: [usize; 6],
     counts: [u8; 24],
     values: [f64; 12],
     guardian_bonus: bool,
+    speed_priority: f64,
+    target: f64,
+    weighted: f64,
     score: f64,
     pairs: u8,
     four_piece: bool,
@@ -1633,7 +1714,7 @@ impl Partial {
 
     fn add_set(&mut self, set: usize, active: bool) {
         self.counts[set] += 1;
-        if !active {
+        if !active || (single_effect_set(set) && self.counts[set] > SETS[set].2) {
             self.unmatched_pairs = None;
             return;
         }
@@ -1662,6 +1743,16 @@ impl Partial {
         self.add_set(piece.set, active);
         for (sum, value) in self.values.iter_mut().zip(piece.values) {
             *sum += value;
+        }
+    }
+
+    fn plan_rank(&self) -> PlanRank {
+        PlanRank {
+            target: self.target,
+            weighted: self.weighted,
+            score: self.score,
+            tier: self.tier(),
+            preference: self.preference,
         }
     }
 
@@ -1775,6 +1866,9 @@ impl Goal {
     }
 }
 
+mod equipment_index;
+pub(crate) use equipment_index::EquipmentIndex;
+
 impl Inventory {
     /// 每槽位当前穿戴的单件装备（不要求六件齐全）：供现况预览逐槽显示，
     /// 已配的槽位显示该件专属图标，未配的槽位才用扁平占位。
@@ -1783,13 +1877,23 @@ impl Inventory {
         hero: &Hero,
         goal: &Goal,
     ) -> (Option<Build>, [Option<&Piece>; 6]) {
+        self.equipment_from(hero, goal, 0..self.items.len())
+    }
+
+    fn equipment_from(
+        &self,
+        hero: &Hero,
+        goal: &Goal,
+        candidates: impl IntoIterator<Item = usize>,
+    ) -> (Option<Build>, [Option<&Piece>; 6]) {
         let mut records = self.worn.iter().filter(|record| record.matches(hero));
         let record = records.next();
         let mut conflict = records.next().is_some();
         let mut slots = [None; 6];
         let mut indices = [0; 6];
         if !conflict {
-            for (index, piece) in self.items.iter().enumerate() {
+            for index in candidates {
+                let piece = &self.items[index];
                 if !owned_by(piece, hero, record) {
                     continue;
                 }

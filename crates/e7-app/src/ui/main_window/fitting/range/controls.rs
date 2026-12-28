@@ -29,7 +29,7 @@ pub(super) fn number_strip(
     current: Option<u8>,
     edit: fn(u8) -> Edit,
 ) -> Element<'static, Message> {
-    iced::widget::responsive(move |size| {
+    responsive(move |size| {
         let count = f32::from(max.saturating_sub(min) + 1);
         let spans = (count - 1.).max(1.);
         let side = ((size.width - 2. * (count - 1.)) / count)
@@ -61,7 +61,7 @@ pub(super) fn digits(
     edit: fn(u8) -> Edit,
     output: String,
 ) -> Element<'static, Message> {
-    iced::widget::responsive(move |size| {
+    responsive(move |size| {
         let count = f32::from(max - min + 1);
         let side = digit_side(size.width, 74., count);
         let buttons = (min..=max).fold(row![].spacing(3), |r, i| {
@@ -173,7 +173,7 @@ pub(super) fn condition(
         ["否", "是"]
     };
     let label_width = if label.chars().count() <= 6 { 74. } else { 98. };
-    iced::widget::responsive(move |size| {
+    responsive(move |size| {
         let width = 3. * digit_side(size.width, label_width, 6.) + 6.;
         let option = |i: usize| {
             let selected = active == (i == 1);

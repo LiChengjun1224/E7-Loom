@@ -1,3 +1,6 @@
+mod cloud_events;
+mod source;
+mod updates;
 use super::*;
 
 impl ShopBotApp {
@@ -15,6 +18,7 @@ impl ShopBotApp {
             Event::Equipped(_) => Some(batch::OverrideField::Borrow),
             Event::AssumeReforge(_) => Some(batch::OverrideField::Reforge),
             Event::Strict(_) => Some(batch::OverrideField::Strict),
+            Event::FullSets(_) => Some(batch::OverrideField::FullSets),
             Event::CycleSet(_) | Event::AddSet(_) | Event::RemoveSet(_) | Event::ClearSets => {
                 Some(batch::OverrideField::ReqSet)
             }
@@ -46,6 +50,7 @@ impl ShopBotApp {
                 Event::Equipped(_)
                 | Event::AssumeReforge(_)
                 | Event::Strict(_)
+                | Event::FullSets(_)
                 | Event::Useful(_) => Some(format!("修改 {hero_name} 配装选项")),
                 Event::Imprint(_)
                 | Event::Preview(_)
@@ -91,6 +96,13 @@ impl ShopBotApp {
             Event::AskReset
                 | Event::Reset
                 | Event::Poll
+                | Event::Failed(_)
+                | Event::UpdateTick
+                | Event::AppChecked(..)
+                | Event::UpdateReady(_)
+                | Event::BatchSingleReady(..)
+                | Event::Check(false)
+                | Event::CheckApp(false)
                 | Event::HotspotPoll
                 | Event::AnimationCleanup
                 | Event::NoticeHover(..)
@@ -127,220 +139,16 @@ impl ShopBotApp {
                 }
                 return task;
             }
-            Event::Failed => {
-                state.loading = false;
-                state.opening = false;
-                state.polling = false;
-                state.running = false;
-                state.checking = false;
-                state.app_checking = false;
-                state.library.busy = false;
-                if let Some(progress) = state.update_progress.take() {
-                    progress.cancel();
-                }
-                state.capture_busy = false;
-                state.cloud_stage = cloud::Stage::Idle;
-                state.cloud_confirm = false;
-                state.status.clear();
-                state.notify(Notice::Failure, "操作未完成，请重试");
-                return Task::none();
-            }
-            Event::Load => {
-                if state.loading || state.catalog.is_some() {
-                    return Task::none();
-                }
-                state.loading = true;
-                return background(|| Event::Loaded(Catalog::load().map(Arc::new)));
-            }
-            Event::Loaded(result) => {
-                state.loading = false;
-                match result {
-                    Ok(catalog) => {
-                        state.catalog = Some(catalog);
-                        state.prefs = gear::prefs::HeroPrefStore::load();
-                        if let Some(e) = state.prefs.load_error.clone() {
-                            state.notify(Notice::Failure, e);
-                        }
-                        state.migrate_active_scope();
-                        let saved_limit = Source::load_plan_limit();
-                        state.plan_limit = saved_limit;
-                        state.plan_limit_input = saved_limit.to_string();
-                        state.library.invalidate_matches();
-                        state.focus_imported_hero();
-                        state.load_pref_for_current();
-                        state.invalidate();
-                        let library = state.source.get_or_insert_with(Source::restore).library
-                            && !state.opening;
-                        let check = self.gear_event(Event::Check(false));
-                        return if self.page == Page::Library || library {
-                            Task::batch([self.open_library(), check])
-                        } else {
-                            check
-                        };
-                    }
-                    Err(message) => {
-                        state.status = message.clone();
-                        state.notify(Notice::Failure, message);
-                    }
-                }
-                return Task::none();
-            }
-            Event::Check(force) => {
-                let catalog = if force || state.catalog.as_ref().is_some_and(|db| db.due()) {
-                    state.sync(None)
-                } else {
-                    Task::none()
-                };
-                if force {
-                    let app = self.gear_event(Event::CheckApp(true));
-                    return Task::batch([catalog, app]);
-                }
-                return catalog;
-            }
-            Event::CheckApp(manual) => {
-                if state.app_checking || state.update_progress.is_some() {
-                    return Task::none();
-                }
-                state.app_checking = true;
-                return background(move || {
-                    Event::AppChecked(manual, crate::app_update::check_latest())
-                });
-            }
-            Event::AppChecked(manual, result) => {
-                state.app_checking = false;
-                match result {
-                    Ok(Some(release)) => {
-                        let tag = release.tag.clone();
-                        let message = if release.can_self_update() {
-                            format!("发现新版本 {tag}，点击「更新 {tag}」即可应用内更新")
-                        } else {
-                            format!("发现新版本 {tag}，点击「下载 {tag}」前往 GitHub 下载")
-                        };
-                        state.available_update = Some(release);
-                        state.notify(Notice::Warning, message);
-                    }
-                    Ok(None) => {
-                        state.available_update = None;
-                        if manual {
-                            state.notify(
-                                Notice::Success,
-                                format!("当前已是最新版本 v{}", crate::app_update::CURRENT_VERSION),
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        if manual {
-                            state.notify(Notice::Failure, format!("检查软件更新失败：{error}"));
-                        }
-                    }
-                }
-                return Task::none();
-            }
-            Event::ApplyUpdate => {
-                if let Some(progress) = &state.update_progress {
-                    if progress.phase() != crate::app_update::Phase::Verifying {
-                        progress.cancel();
-                    }
-                    return Task::none();
-                }
-                let Some(release) = state.available_update.clone() else {
-                    return Task::none();
-                };
-                if !release.can_self_update() {
-                    match crate::app_update::open_releases_page(&release.html_url) {
-                        Ok(()) => state.notify(
-                            Notice::Success,
-                            "已打开 GitHub 下载页面（便携版请手动下载替换）",
-                        ),
-                        Err(error) => state.notify(Notice::Failure, error),
-                    }
-                    return Task::none();
-                }
-                if self.is_running
-                    || self.preview_busy
-                    || self.export_busy
-                    || self.fitting.busy_for_restart()
-                {
-                    self.fitting
-                        .notify(Notice::Warning, "请先停止当前任务或操作，再安装更新");
-                    return Task::none();
-                }
-                let progress = Arc::new(crate::app_update::DownloadProgress::new());
-                let worker_progress = Arc::clone(&progress);
-                self.fitting.update_progress = Some(progress);
-                self.fitting.notify(
-                    Notice::Warning,
-                    format!("正在下载 {}（再次点击按钮可取消并保留进度）", release.tag),
-                );
-                return background(move || {
-                    Event::UpdateReady(crate::app_update::download_and_verify(
-                        &release,
-                        worker_progress,
-                    ))
-                });
-            }
+            Event::Failed(job) => return self.on_failed(job),
+            Event::Load => return self.on_load(),
+            Event::Loaded(result) => return self.on_loaded(result),
+            Event::Check(force) => return self.on_check(force),
+            Event::CheckApp(manual) => return self.on_check_app(manual),
+            Event::AppChecked(manual, result) => return self.on_app_checked(manual, result),
+            Event::ApplyUpdate => return self.on_apply_update(),
             Event::UpdateTick => return Task::none(),
-            Event::UpdateReady(result) => {
-                state.update_progress = None;
-                let path = match result {
-                    Ok(path) => path,
-                    Err(crate::app_update::DownloadError::Cancelled) => {
-                        state.notify(Notice::Warning, "已取消下载，下次点击可断点续传");
-                        return Task::none();
-                    }
-                    Err(crate::app_update::DownloadError::Failed(error)) => {
-                        state.notify(Notice::Failure, error);
-                        return Task::none();
-                    }
-                };
-                if self.is_running
-                    || self.preview_busy
-                    || self.export_busy
-                    || self.fitting.busy_for_restart()
-                {
-                    self.fitting.notify(
-                        Notice::Warning,
-                        "安装包已校验就绪，请先停止当前任务后再点击更新",
-                    );
-                    return Task::none();
-                }
-                if let Err(error) = crate::app_update::launch_installer(&path) {
-                    self.fitting.notify(Notice::Failure, error);
-                    return Task::none();
-                }
-                self.fitting.stop_hotspot();
-                self.request_stop();
-                std::thread::spawn(|| {
-                    std::thread::sleep(Duration::from_millis(1500));
-                    std::process::exit(0);
-                });
-                return iced::exit::<Message>();
-            }
-            Event::Updated(result) => {
-                state.checking = false;
-                state.app_checking = false;
-                if let Some(progress) = state.update_progress.take() {
-                    progress.cancel();
-                }
-                match result {
-                    Ok((catalog, note)) => {
-                        let previous = state.current().cloned();
-                        state.notify(Notice::Success, note);
-                        state.library.refresh_catalog(&catalog);
-                        state.external_heroes.take();
-                        state.catalog = Some(catalog);
-                        state.picker.invalidate();
-                        state.sync_instance(
-                            previous.as_ref().and_then(|hero| hero.instance.as_deref()),
-                        );
-                        if previous.as_ref() != state.current() {
-                            state.invalidate();
-                        }
-                    }
-                    Err(error) => state.notify(Notice::Failure, error),
-                }
-                return Task::none();
-            }
+            Event::UpdateReady(result) => return self.on_update_ready(result),
+            Event::Updated(result) => return self.on_updated(result),
             Event::AnimationCleanup => {
                 let now = Instant::now();
                 state.notices.retain_mut(|entry| entry.tick(now));
@@ -360,43 +168,8 @@ impl ShopBotApp {
                 }
                 return Task::none();
             }
-            Event::Poll => {
-                if state.opening
-                    || state.polling
-                    || state.library.busy
-                    || state.importing_capture()
-                    || self.panel.is_some()
-                {
-                    return Task::none();
-                }
-                let source = state.source.get_or_insert_with(Source::restore).clone();
-                if source.library {
-                    if state.library.initialized {
-                        return Task::none();
-                    }
-                    return self.open_library();
-                }
-                if source.paused || state.inventory.is_some() && state.snapshot_label().is_some() {
-                    return Task::none();
-                }
-                return state.read_source(source, false);
-            }
-            Event::Automatic(enabled) => {
-                if state.using_library_source()
-                    || state.snapshot_label().is_some()
-                    || state.opening
-                    || state.library.busy
-                {
-                    return Task::none();
-                }
-                state.request += 1;
-                state.polling = false;
-                state.opening = false;
-                let source = state.source.get_or_insert_with(Source::restore);
-                source.paused = !enabled;
-                state.source_error = source.remember().err().unwrap_or_default();
-                return self.gear_event(Event::Poll);
-            }
+            Event::Poll => return self.on_poll(),
+            Event::Automatic(enabled) => return self.on_automatic(enabled),
             Event::DefaultSource | Event::Browse | Event::File(Some(_))
                 if state.importing_capture() =>
             {
@@ -404,200 +177,14 @@ impl ShopBotApp {
                 state.notify(Notice::Warning, "正在处理当前数据，请稍后再切换");
                 return Task::none();
             }
-            Event::DefaultSource => {
-                if state.opening || state.library.busy {
-                    return Task::none();
-                }
-                return state.read_source(Source::default(), true);
+            Event::DefaultSource => return self.on_default_source(),
+            Event::Browse => return self.on_browse(),
+            Event::Picked(request, path) => return self.on_picked(request, path),
+            Event::File(path) => return self.on_file(path),
+            Event::Imported(request, failed, source, result) => {
+                return self.on_imported(request, failed, source, result);
             }
-            Event::Browse => {
-                if state.opening || state.library.busy {
-                    return Task::none();
-                }
-                state.request += 1;
-                state.polling = false;
-                state.opening = true;
-                let request = state.request;
-                return background(move || Event::Picked(request, gear::browse(false)));
-            }
-            Event::Picked(request, path) => {
-                if request != state.request {
-                    return Task::none();
-                }
-                return self.gear_event(Event::File(path));
-            }
-            Event::File(path) => {
-                state.opening = false;
-                let Some(path) = path else {
-                    return Task::none();
-                };
-                if path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
-                {
-                    return state.sync(Some(path));
-                }
-                if path.extension().is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("pcap") || ext.eq_ignore_ascii_case("pcapng")
-                }) {
-                    if state.sniff.is_some() || state.library.busy {
-                        return Task::none();
-                    }
-                    state.capture_busy = true;
-                    return background(move || {
-                        Event::CaptureDone(gear::capture::finish_capture(&path, "pcap-file"))
-                    });
-                }
-                return match Source::selected(path) {
-                    Ok(source) => state.read_source(source, true),
-                    Err(error) => {
-                        if self.page == Page::Library {
-                            state.source_error = error;
-                        } else {
-                            state.notify(Notice::Failure, error);
-                        }
-                        Task::none()
-                    }
-                };
-            }
-            Event::Imported(request, source, result) => {
-                if request != state.request {
-                    return Task::none();
-                }
-                state.polling = false;
-                let manual = state.opening;
-                state.opening = false;
-                match result {
-                    Ok(None) => state.source_error.clear(),
-                    Ok(Some(Update { stamp, inventory })) => {
-                        if self.panel == Some(Panel::CloudSync)
-                            && stamp.path == gear::cloud::output_path()
-                        {
-                            state.cloud_summary = Some((
-                                stamp.clone(),
-                                Arc::new(gear::baili::Summary::from_items(&inventory.items)),
-                            ));
-                        }
-                        let same = state.inventory.as_ref().is_some_and(|old| {
-                            old.path == inventory.path && old.same_loadout(&inventory)
-                        });
-                        state.source_error.clear();
-                        match gear::mcp::switch_inventory(&inventory) {
-                            Ok(shared) => state.shared = shared,
-                            Err(error) => {
-                                state.source_error = error;
-                                return Task::none();
-                            }
-                        }
-                        if manual && self.page == Page::Library && state.managing_sources() {
-                            self.close_library_facets();
-                            self.fitting.close_source_manager();
-                            self.page = Page::Gear;
-                        }
-                        let state = &mut self.fitting;
-                        let previous_scope = state.pref_scope();
-                        if state.source.as_ref() != Some(&source) {
-                            if let Err(error) = source.remember() {
-                                state.source_error = error;
-                            }
-                            state.source = Some(source);
-                        }
-                        if same {
-                            if manual {
-                                state.notify(Notice::Success, "装备已是最新，无需重新载入");
-                            }
-                            state.stamp = Some(stamp);
-                            if !state.using_library_source() {
-                                return self.library_event(library::Command::Refresh);
-                            }
-                            return Task::none();
-                        }
-                        let first = state.inventory.is_none();
-                        state.changes = state
-                            .inventory
-                            .as_ref()
-                            .and_then(|old| inventory.changes(old))
-                            .unwrap_or_default();
-                        state.status = if state.changes.is_empty() {
-                            format!(
-                                "{} · 已载入{}",
-                                local_hhmmss(),
-                                state.snapshot_label().unwrap_or("外部文件")
-                            )
-                        } else {
-                            state.changes.clone()
-                        };
-                        state.stamp = Some(stamp);
-                        let preferred = state.current().and_then(|hero| hero.instance.clone());
-                        state.picker.invalidate();
-                        state.external_heroes.take();
-                        if manual && state.notice_deadline().is_none() {
-                            state.notify(
-                                Notice::Success,
-                                format!("已载入 {} 件装备", inventory.items.len()),
-                            );
-                        }
-                        state.batch = Default::default();
-                        state.library.reset_transient();
-                        if matches!(self.panel, Some(Panel::Vault | Panel::BatchRefine)) {
-                            self.panel = None;
-                        }
-                        state.inventory = Some(inventory);
-                        let owned: std::collections::HashSet<String> =
-                            state.owned_ids().iter().cloned().collect();
-                        state
-                            .picker
-                            .selected
-                            .retain(|id| owned.contains(id.as_str()));
-                        if state.picker.selected.is_empty() {
-                            state.picker.only_selected = false;
-                        }
-                        if first && !state.adjusted || state.current().is_none() {
-                            state.focus_imported_hero();
-                            state.load_pref_for_current();
-                            state.invalidate();
-                        } else {
-                            state.sync_instance(preferred.as_deref());
-                            if previous_scope != state.pref_scope()
-                                || state.current().and_then(|h| h.instance.clone()) != preferred
-                            {
-                                state.load_pref_for_current();
-                            }
-                            state.invalidate();
-                        }
-                        if !state.using_library_source() {
-                            return self.library_event(library::Command::Refresh);
-                        }
-                        return Task::none();
-                    }
-                    Err(message)
-                        if state.source.as_ref() != Some(&source) && self.page != Page::Library =>
-                    {
-                        state.notify(Notice::Failure, message);
-                    }
-                    Err(message) => state.source_error = message,
-                }
-                return Task::none();
-            }
-            Event::SniffToggle => {
-                if state.importing_capture() || state.opening || state.library.busy {
-                    return Task::none();
-                }
-                if let Some(sniffer) = state.sniff.take() {
-                    state.capture_busy = true;
-                    return background(move || {
-                        Event::CaptureDone(gear::capture::finish_sniff(sniffer))
-                    });
-                }
-                match gear::capture::Sniffer::start() {
-                    Ok(sniffer) => {
-                        state.status = "正在采集游戏流量，请登录游戏进入大厅".into();
-                        state.sniff = Some(sniffer);
-                    }
-                    Err(error) => state.notify(Notice::Failure, error),
-                }
-                return Task::none();
-            }
+            Event::SniffToggle => return self.on_sniff_toggle(),
             Event::HotspotToggle => {
                 state.toggle_hotspot();
                 return self.show_panel(Panel::Hotspot);
@@ -611,59 +198,9 @@ impl ShopBotApp {
                 }
                 return Task::none();
             }
-            Event::CaptureDone(result) => {
-                state.capture_busy = false;
-                state.status.clear();
-                return state.import_report("采集", result);
-            }
-            Event::CloudOpen => {
-                let open = self.show_panel(Panel::CloudSync);
-                let state = &mut self.fitting;
-                if state.cloud_stage != cloud::Stage::Idle {
-                    return open;
-                }
-                let (email, stamp) = gear::cloud::account().unzip();
-                state.cloud = email;
-                state.cloud_note.clear();
-                let Some(stamp) = stamp.flatten() else {
-                    state.cloud_summary = None;
-                    return open;
-                };
-                if state
-                    .cloud_summary
-                    .as_ref()
-                    .is_some_and(|(cached, _)| cached == &stamp)
-                {
-                    return open;
-                }
-                state.cloud_summary = None;
-                state.cloud_stage = cloud::Stage::Reading;
-                let current = state
-                    .inventory
-                    .clone()
-                    .filter(|_| state.stamp.as_ref() == Some(&stamp));
-                return Task::batch([
-                    open,
-                    background(move || {
-                        let data =
-                            current.map_or_else(|| Inventory::load(&stamp.path).map(Arc::new), Ok);
-                        Event::CloudSummary(data.map(|inv| {
-                            (
-                                stamp,
-                                Arc::new(gear::baili::Summary::from_items(&inv.items)),
-                            )
-                        }))
-                    }),
-                ]);
-            }
-            Event::CloudSummary(result) => {
-                state.cloud_stage = cloud::Stage::Idle;
-                match result {
-                    Ok(data) => state.cloud_summary = Some(data),
-                    Err(error) => state.cloud_note = error,
-                }
-                return Task::none();
-            }
+            Event::CaptureDone(result) => return self.on_capture_done(result),
+            Event::CloudOpen => return self.on_cloud_open(),
+            Event::CloudSummary(result) => return self.on_cloud_summary(result),
             Event::CloudQuality(quality) => {
                 state.cloud_quality = quality;
                 return Task::none();
@@ -684,28 +221,8 @@ impl ShopBotApp {
                 state.cloud_note.clear();
                 return Task::none();
             }
-            Event::CloudSendCode => {
-                if state.cloud_stage != cloud::Stage::Idle {
-                    return Task::none();
-                }
-                let email = state.cloud_email.clone();
-                state.cloud_stage = cloud::Stage::Code;
-                state.cloud_note.clear();
-                return background(move || Event::CloudCodeSent(gear::cloud::send_code(&email)));
-            }
-            Event::CloudCodeSent(result) => {
-                state.cloud_stage = cloud::Stage::Idle;
-                match result {
-                    Ok(()) => {
-                        state.cloud_note = "验证码已发送，请查收邮箱（含垃圾邮件）".into();
-                    }
-                    Err(error) => {
-                        state.cloud_note.clone_from(&error);
-                        state.notify(Notice::Failure, error);
-                    }
-                }
-                return Task::none();
-            }
+            Event::CloudSendCode => return self.on_cloud_send_code(),
+            Event::CloudCodeSent(result) => return self.on_cloud_code_sent(result),
             Event::CloudLogin | Event::CloudAskSync | Event::CloudSync
                 if state.capture_busy
                     || state.sniff.is_some()
@@ -717,17 +234,7 @@ impl ShopBotApp {
                 state.cloud_note = "请等待当前数据操作完成后再同步".into();
                 return Task::none();
             }
-            Event::CloudLogin => {
-                if state.cloud_stage != cloud::Stage::Idle {
-                    return Task::none();
-                }
-                let email = state.cloud_email.clone();
-                let code = state.cloud_code.clone();
-                state.cloud_stage = cloud::Stage::Login;
-                state.cloud_confirm = false;
-                state.cloud_note.clear();
-                return background(move || Event::CloudLoggedIn(gear::cloud::login(&email, &code)));
-            }
+            Event::CloudLogin => return self.on_cloud_login(),
             Event::CloudLoggedIn(result) => match result {
                 Ok(email) => {
                     state.cloud = Some(email);
@@ -751,166 +258,15 @@ impl ShopBotApp {
                     return Task::none();
                 }
             },
-            Event::CloudAskSync => {
-                if state.cloud_stage != cloud::Stage::Idle {
-                    return Task::none();
-                }
-                if state.cloud.is_none() {
-                    state.notify(Notice::Warning, "请先登录百里账号");
-                    return Task::none();
-                }
-                if state.catalog.is_none() {
-                    state.notify(Notice::Warning, "英雄图鉴尚未加载完成，请稍后再同步");
-                    return Task::none();
-                }
-                state.cloud_confirm = true;
-                return Task::none();
-            }
+            Event::CloudAskSync => return self.on_cloud_ask_sync(),
             Event::CloudCancelSync => {
                 state.cloud_confirm = false;
                 return Task::none();
             }
-            Event::CloudSync => {
-                if state.cloud_stage != cloud::Stage::Idle {
-                    return Task::none();
-                }
-                if state.cloud.is_none() {
-                    state.notify(Notice::Warning, "请先登录百里账号");
-                    return Task::none();
-                }
-                let Some(catalog) = state.catalog.clone() else {
-                    state.cloud_confirm = false;
-                    state.notify(Notice::Warning, "英雄图鉴尚未加载完成，请稍后再同步");
-                    return Task::none();
-                };
-                state.cloud_confirm = false;
-                state.cloud_stage = cloud::Stage::Sync;
-                state.cloud_note.clear();
-                let previous = state
-                    .using_library_source()
-                    .then(|| state.library.active.clone())
-                    .flatten();
-                return background(move || {
-                    let result = (|| {
-                        let (report, synced) =
-                            gear::cloud::sync_inventory(previous.as_deref(), catalog.as_ref())?;
-                        Ok((report, Arc::new(synced)))
-                    })();
-                    Event::CloudSynced(result)
-                });
-            }
-            Event::CloudSynced(result) => {
-                state.cloud_stage = cloud::Stage::Idle;
-                match result {
-                    Ok((report, synced)) => {
-                        let kept_copies = synced.kept_copies;
-                        let removed_units = synced.removed_units;
-                        let unequipped = synced.unequipped_pieces;
-                        let stored = synced.stored_units;
-                        let stored_items = synced.stored_items;
-                        let entries = synced.entries.clone();
-                        let snapshot = Arc::new(synced.snapshot.clone());
-                        state.request += 1;
-                        state.polling = false;
-                        state.opening = false;
-                        state.changes.clear();
-                        state.source_error.clear();
-                        if let Err(error) = gear::sync::Source::library().remember() {
-                            state.source_error = error;
-                        }
-                        state.library.entries = entries;
-                        state.library.active = Some(snapshot.clone());
-                        state.library.preview = None;
-                        state.library.initialized = true;
-                        state.library.reset_transient();
-                        if matches!(self.panel, Some(Panel::Vault | Panel::BatchRefine)) {
-                            self.panel = None;
-                        }
-                        state.source = Some(Source::library());
-                        state.batch = Default::default();
-                        state.inventory = snapshot.inventory.clone();
-                        state.sync_mcp_inventory();
-                        state.external_heroes.take();
-                        state.picker.invalidate();
-                        state.stamp = Stamp::read(&report.path);
-                        state.cloud_summary = state.stamp.clone().zip(
-                            snapshot
-                                .inventory
-                                .as_deref()
-                                .map(|inv| Arc::new(gear::baili::Summary::from_items(&inv.items))),
-                        );
-                        state.hero.clear();
-                        state.instance = None;
-                        state.focus_imported_hero();
-                        state.load_pref_for_current();
-                        state.invalidate();
-                        state.status = format!("资源库 · {}", snapshot.entry.name);
-                        let mut message = format!(
-                            "云同步完成 · 英雄 {} · 装备 {} · 保留副本 {} 套",
-                            report.heroes, report.items, kept_copies
-                        );
-                        if removed_units > 0 {
-                            message.push_str(&format!(" · 删除本地 {removed_units} 个"));
-                        }
-                        if unequipped > 0 {
-                            message.push_str(&format!("（卸下装备 {unequipped} 件）"));
-                        }
-                        if stored > 0 {
-                            message.push_str(&format!(" · 库存英雄 {stored} 个"));
-                        }
-                        if stored_items > 0 {
-                            message.push_str(&format!(" · 库存装备 {stored_items} 件"));
-                        }
-                        if !report.notes.is_empty() {
-                            message.push_str(" · ");
-                            message.push_str(&report.notes.join("、"));
-                        }
-                        state.cloud_note.clone_from(&message);
-                        state.notify(
-                            if report.skipped > 0 || !report.notes.is_empty() {
-                                Notice::Warning
-                            } else {
-                                Notice::Success
-                            },
-                            message,
-                        );
-                    }
-                    Err(error) => {
-                        state.cloud = gear::cloud::account().map(|(email, _)| email);
-                        state.cloud_note.clone_from(&error);
-                        state.notify(Notice::Failure, error);
-                    }
-                }
-                return Task::none();
-            }
-            Event::CloudLogout => {
-                if state.cloud_stage != cloud::Stage::Idle {
-                    return Task::none();
-                }
-                state.cloud_confirm = false;
-                state.cloud_stage = cloud::Stage::Logout;
-                state.cloud_note.clear();
-                return background(|| Event::CloudLoggedOut(gear::cloud::logout()));
-            }
-            Event::CloudLoggedOut(result) => {
-                state.cloud_stage = cloud::Stage::Idle;
-                match result {
-                    Ok(()) => {
-                        state.cloud = None;
-                        state.cloud_summary = None;
-                        state.cloud_code.clear();
-                    }
-                    Err(error) => {
-                        state.cloud = gear::cloud::account().map(|(email, _)| email);
-                        if state.cloud.is_none() {
-                            state.cloud_summary = None;
-                            state.cloud_code.clear();
-                        }
-                        state.cloud_note = error;
-                    }
-                }
-                return Task::none();
-            }
+            Event::CloudSync => return self.on_cloud_sync(),
+            Event::CloudSynced(result) => return self.on_cloud_synced(result),
+            Event::CloudLogout => return self.on_cloud_logout(),
+            Event::CloudLoggedOut(result) => return self.on_cloud_logged_out(result),
             Event::Heroes => {
                 state.picker = picker::State::default();
                 return self.show_panel(Panel::Heroes);
@@ -1146,6 +502,7 @@ impl ShopBotApp {
                 return Task::none();
             }
             Event::Strict(enabled) => state.strict = enabled,
+            Event::FullSets(enabled) => state.full_sets = enabled,
             Event::Useful(index) => {
                 if let Some(hero) = state.current() {
                     let mut useful = state.goal().effective_attributes(hero);
@@ -1210,34 +567,21 @@ impl ShopBotApp {
             }
             Event::MainStat(index, stat) => state.main_stats[index] = stat,
             Event::ClearSets => state.sets.fill(None),
-            Event::AddSet(index) => {
-                if selected_pieces(&state.sets) + SETS[index].2 > 6 {
-                    return Task::none();
-                }
-                if let Some(slot) = state.sets.iter_mut().find(|slot| slot.is_none()) {
+            Event::AddSet(index) | Event::CycleSet(index) => {
+                let selected = state.sets.contains(&Some(index));
+                let fits = selected_pieces(&state.sets) + SETS[index].2 <= 6
+                    && !(selected && gear::single_effect_set(index));
+                if fits && let Some(slot) = state.sets.iter_mut().find(|slot| slot.is_none()) {
                     *slot = Some(index);
                     state.excluded[index] = false;
-                }
-            }
-            Event::CycleSet(index) => {
-                let size = SETS[index].2;
-                let count = state.sets.iter().filter(|&&s| s == Some(index)).count();
-                let fits = selected_pieces(&state.sets) + size <= 6;
-                if size == 2 && fits {
-                    if let Some(slot) = state.sets.iter_mut().find(|slot| slot.is_none()) {
-                        *slot = Some(index);
-                        state.excluded[index] = false;
-                    }
-                } else if count > 0 {
+                } else if selected && matches!(event, Event::CycleSet(_)) {
                     for slot in &mut state.sets {
                         if *slot == Some(index) {
                             *slot = None;
                         }
                     }
-                } else if fits && let Some(slot) = state.sets.iter_mut().find(|slot| slot.is_none())
-                {
-                    *slot = Some(index);
-                    state.excluded[index] = false;
+                } else {
+                    return Task::none();
                 }
             }
             Event::RemoveSet(index) => {
@@ -1454,7 +798,7 @@ impl ShopBotApp {
                 state.invalidate();
                 state.running = true;
                 let revision = state.revision;
-                return background(move || {
+                return background(Job::Solve(revision), move || {
                     let report = if agent {
                         gear::mcp::roster_preview(&inventory, &catalog)
                     } else {

@@ -2,10 +2,12 @@ use super::*;
 
 pub(super) struct Score {
     pub(super) total: f64,
+    pub(super) target: f64,
+    pub(super) weighted: f64,
+    manual_weights: bool,
     growth: f64,
     growth_mask: [bool; 9],
     conversion: Option<(usize, usize, f64, f64)>,
-    sets: f64,
     threshold: f64,
     turn: f64,
     crit_shortfall: f64,
@@ -20,6 +22,12 @@ impl Score {
             "总计 {:.1} 分（按装备带来的属性提升评分）",
             self.total
         )];
+        if self.target != 0. {
+            lines.push(format!("配装目标收益 {:.2}，优先于属性权重", self.target));
+        }
+        if self.manual_weights {
+            lines.push(format!("权重收益 {:.2}，同分优先成套", self.weighted));
+        }
         if self.growth > 0. {
             let attrs = (0..9)
                 .filter(|&i| self.growth_mask[i])
@@ -35,9 +43,6 @@ impl Score {
                 "被动转化：装备{}转为{recipient}{}{delta:+.1}{unit}，加分 {points:+.1}",
                 LABELS[source], LABELS[dest]
             ));
-        }
-        if self.sets != 0. {
-            lines.push(format!("套装加分 {:+.1}", self.sets));
         }
         if self.turn > 0. {
             lines.push("暴击率达标（触发额外回合）+3".into());
@@ -139,7 +144,7 @@ pub(super) fn score_parts<'a>(
         UNITY_BONUS,
     ];
     let core = goal.core_attributes(hero);
-    let preferred = goal.preferred_sets();
+    let weights: Stats = std::array::from_fn(|i| f64::from(goal.weights[i]) / units[i].max(1.));
     let factors: Stats =
         // 每次等价强化保留少量基础收益，手动纳入的非主攻属性也有价值。
         std::array::from_fn(|index| {
@@ -149,6 +154,7 @@ pub(super) fn score_parts<'a>(
         });
     let useful = goal.effective_attributes(hero);
     let automatic = goal.style.is_none();
+    let manual_weights = goal.has_active_weights(&useful);
     let profile = (!goal.tags.is_empty()).then(|| traits::Profile::new(goal, hero));
     let style_crit = if automatic {
         hero.crit_needed() && !hero.crit_damage_only
@@ -167,10 +173,12 @@ pub(super) fn score_parts<'a>(
         (p.crit && !p.damage_only) || (!p.custom && style_crit)
     }) || goal.tags.contains(&Tag::Reference(4));
     let custom = profile.as_ref().is_some_and(|p| p.custom);
-    let value = move |stats, skills| match &profile {
-        None => style.score(stats, hero, automatic, cap),
-        Some(p) if p.custom => p.value(stats, cap, skills),
-        Some(p) => style.score(stats, hero, automatic, cap) + p.value(stats, cap, skills),
+    let value = move |profile: &Option<traits::Profile>, stats: Stats, skills: [Option<f64>; 3]| {
+        match profile {
+            None => style.score(stats, hero, automatic, cap),
+            Some(p) if p.custom => p.value(stats, cap, skills),
+            Some(p) => style.score(stats, hero, automatic, cap) + p.value(stats, cap, skills),
+        }
     };
     // 每个槽位只算一次，单项偏好与任意数量的联动共享同一份期望伤害。
     let mut starts = [None; 3];
@@ -198,7 +206,16 @@ pub(super) fn score_parts<'a>(
         && useful[4]
         && useful[5]
         && !(hero.id == "c2188" && goal.battle.alternate);
-    let baseline = value(base, starts);
+    let baseline = value(&profile, base, starts);
+    let explicit = goal.has_build_target();
+    // 仅指定辅助标签时让标签自身决定目标收益，避免角色自动流派淹没手动选择。
+    // 高速循环保留角色本职与速度的平衡，抢一速则由搜索器直接比较实战面板速度。
+    let tags_only = automatic && !custom && !goal.tags.contains(&Tag::Cycling);
+    let target_base = if tags_only {
+        profile.as_ref().map_or(0., |p| p.value(base, cap, starts))
+    } else {
+        0.
+    };
     let alternate = goal.battle.alternate;
     let selected_skill = !skills.is_empty() || goal.damage_skill.is_some();
     let auto_fit = automatic && !custom && !selected_skill;
@@ -215,31 +232,6 @@ pub(super) fn score_parts<'a>(
             0.
         }
     });
-    let set_fit: Vec<_> = SETS
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &(key, _, size))| {
-            if !auto_fit
-                || preferred.contains(&i)
-                || goal.sets.iter().any(|name| matches_set(i, name))
-            {
-                return None;
-            }
-            let points = if goal.inactive_set(hero, i, &useful) {
-                if matches!(i, 4 | 6) {
-                    return None;
-                }
-                -2.
-            } else {
-                let rank = hero.gear_sets.iter().position(|name| name == key)?;
-                if Goal::set_attribute(i).is_some_and(|j| !useful[j]) {
-                    return None;
-                }
-                if rank < 2 { 1.5 } else { 0.75 }
-            };
-            Some((i, size, points))
-        })
-        .collect();
     let non_crit = !hero.crit;
     let guaranteed_crit = hero.crit_damage_only && cap == 0.;
     let rate_target = if non_crit || guaranteed_crit {
@@ -293,39 +285,35 @@ pub(super) fn score_parts<'a>(
         let multiplier = hero.score_multiplier(stats[2])
             * dual_overflow
             * crit_deviation_factor(crit_shortfall, excess_crit[0], excess_crit[1]);
-        let sets = preferred
-            .iter()
-            .map(|&i| f64::from(counts[i] / SETS[i].2 * SETS[i].2) * 8.)
-            .sum::<f64>()
-            + set_fit
-                .iter()
-                .map(|&(i, size, points)| f64::from(counts[i] / size) * points)
-                .sum::<f64>();
+        // 套装面板已计入 raw，战斗效果由技能公式处理。偏好只参与同分排序。
         let turn = if trigger && stats[4] >= cap && starting[4] < cap {
             3.
         } else {
             0.
         };
-        let mut extra = sets + threshold + turn;
+        let mut extra = threshold + turn;
+        let mut weighted = 0.;
         for i in 0..stats.len() {
             if useful[i] {
                 // 期望伤害已经包含暴击概率，只校正独立的暴伤词条分。
-                let gain = (stats[i] - base[i]) * factors[i];
-                extra += if i == 5 && needs_crit && gain > 0. {
-                    gain * (stats[4] + 100. - cap).clamp(0., 100.) / 100.
-                } else {
-                    gain
-                };
+                let mut gain = stats[i] - base[i];
+                if i == 5 && needs_crit && gain > 0. {
+                    gain *= (stats[4] + 100. - cap).clamp(0., 100.) / 100.;
+                }
+                extra += gain * factors[i];
+                // 同一强化档为一个单位，保留小数。0 权重只在综合分中保留基础价值。
+                weighted += gain * weights[i];
             } else {
                 stats[i] = base[i];
             }
         }
+        let mut skill_gain = 0.;
         let mut values = [None; 3];
         for &(idx, formula, start, unit, standalone) in &skills {
             let damage = formula.score(stats, counts[13] >= 2, counts[17] / 2, counts[11] >= 4);
             values[idx] = Some(damage / unit);
             if standalone {
-                extra += 40. * (damage - start) / unit;
+                skill_gain += 40. * (damage - start) / unit;
             }
         }
         let growth = (0..9)
@@ -339,12 +327,25 @@ pub(super) fn score_parts<'a>(
             (delta != 0.).then(|| (source, dest, delta, 0.5 * delta / units[dest]))
         });
         let points = conversion.map_or(0., |(_, _, _, points)| points);
+        let gain = value(&profile, stats, values) - baseline;
+        let target = if !explicit {
+            0.
+        } else if tags_only {
+            profile
+                .as_ref()
+                .map_or(0., |p| p.value(stats, cap, values) - target_base)
+        } else {
+            gain
+        };
+        let total = (gain + skill_gain + extra + growth + points).max(0.) * multiplier;
         Score {
-            total: (value(stats, values) - baseline + extra + growth + points).max(0.) * multiplier,
+            target: target + skill_gain,
+            weighted: if manual_weights { weighted } else { total },
+            manual_weights,
+            total,
             growth,
             growth_mask,
             conversion,
-            sets,
             threshold,
             turn,
             crit_shortfall,

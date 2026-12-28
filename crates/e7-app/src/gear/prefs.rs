@@ -28,6 +28,8 @@ pub struct HeroPref {
     pub excluded_sets: Vec<String>,
     pub include_equipped: bool,
     pub strict: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_sets: bool,
     pub assume_reforge: bool,
     #[serde(deserialize_with = "read_useful")]
     pub useful: Option<[bool; 9]>,
@@ -49,6 +51,7 @@ impl Default for HeroPref {
             excluded_sets: Vec::new(),
             include_equipped: false,
             strict: false,
+            full_sets: false,
             assume_reforge: true,
             useful: None,
         }
@@ -71,12 +74,25 @@ impl HeroPref {
             excluded_sets: goal.excluded_sets.clone(),
             include_equipped: goal.include_equipped,
             strict: goal.strict,
+            full_sets: goal.full_sets,
             assume_reforge: goal.assume_reforge,
             useful: goal.useful,
         }
     }
 
     pub fn to_goal(&self, plan_limit: usize) -> Goal {
+        // 旧版本的中英文混合重复偏好只在读取时归一化，不覆盖原始存档。
+        let mut sets = self.sets.clone();
+        let mut seen = [false; super::SETS.len()];
+        sets.retain(|name| {
+            let Some(i) = super::SETS
+                .iter()
+                .position(|set| name == set.0 || name == set.1)
+            else {
+                return true;
+            };
+            !super::single_effect_set(i) || !std::mem::replace(&mut seen[i], true)
+        });
         Goal {
             style: self.style,
             tags: self.tags.clone(),
@@ -87,11 +103,12 @@ impl HeroPref {
             weights: self.weights,
             imprint: self.imprint,
             accessories: self.accessories.clone(),
-            sets: self.sets.clone(),
+            sets,
             excluded_sets: self.excluded_sets.clone(),
             include_equipped: self.include_equipped,
             only_current: !self.include_equipped,
             strict: self.strict,
+            full_sets: self.full_sets,
             assume_reforge: self.assume_reforge,
             useful: self.useful,
             plan_limit,

@@ -228,7 +228,7 @@ impl ShopBotApp {
                 .spacing(5);
                 if excluded {
                     label = label.push(text("×").size(16).color(iced::Color::WHITE));
-                } else if active && size == 2 {
+                } else if active && size == 2 && !gear::single_effect_set(index) {
                     let badge = container(text(format!("×{count}")).size(11).color(epic::GOLD))
                         .padding([1, 5])
                         .style(move |_| container::Style {
@@ -280,6 +280,15 @@ impl ShopBotApp {
                 } else {
                     area.into()
                 };
+                let cell = if mode == SetPicker::Required && gear::single_effect_set(index) {
+                    tip(
+                        cell,
+                        "此套装不可叠加，再次点击取消指定",
+                        tooltip::Position::Top,
+                    )
+                } else {
+                    cell
+                };
                 line = line.push(cell);
                 filled += 1;
                 if filled == 4 {
@@ -317,6 +326,9 @@ impl ShopBotApp {
         let state = &self.fitting;
         let in_refine = !allow_damage;
         let refine_hero = in_refine.then_some(state.hero.as_str());
+        // 直接读取求解使用的值。只显示共同条件，不把其他继承字段写入个人偏好。
+        let effective = refine_hero.map(|id| state.batch_effective_goal(id));
+        let strict = effective.as_ref().map_or(state.strict, |g| g.strict);
         let style = state.tag_trigger();
         let choose_set = |mode: SetPicker| {
             let excluded = mode == SetPicker::Excluded && state.excluded.contains(&true);
@@ -371,7 +383,6 @@ impl ShopBotApp {
         let name_width = if compact { 73 } else { 79 };
         let useful = state
             .current()
-            .filter(|_| state.strict)
             .map(|hero| state.goal().effective_attributes(hero))
             .unwrap_or_default();
         let field = |index: usize| {
@@ -383,7 +394,7 @@ impl ShopBotApp {
                     if index >= 4 { " %" } else { "" }
                 ))
                 .size(12)
-                .color(if !state.strict {
+                .color(if !strict {
                     epic::MUTED
                 } else if useful[index] {
                     epic::GOLD
@@ -402,7 +413,7 @@ impl ShopBotApp {
                     _ => true,
                 };
             let note = hero.and_then(Hero::scoring_note);
-            let label: Element<'_, Message> = if state.strict {
+            let label: Element<'_, Message> = if strict {
                 let hint = if blocked.is_some() {
                     "当前配装目标已排除此项"
                 } else if !allowed {
@@ -489,40 +500,47 @@ impl ShopBotApp {
             let min_widget = bound_input(false);
             let max_widget = bound_input(true);
             let focused_target = in_refine && state.batch.refine_focus_stat == Some(index);
-            let line = row![
-                label,
-                min_widget,
-                max_widget,
-                row![
-                    motion::slider(
-                        iced::widget::slider(0..=10, state.weights[index], move |weight| action(
-                            Event::Weight(index, weight)
-                        ))
-                        .height(17)
-                        .default(0)
-                    ),
-                    motion::change(
-                        state.weights[index],
-                        0,
-                        text(state.weights[index])
-                            .size(12)
-                            .width(18)
-                            .align_x(iced::alignment::Horizontal::Right)
-                            .color(if state.weights[index] == 0 {
-                                epic::SUBTLE
-                            } else {
-                                epic::GOLD
+            // 被配装目标或个人有效属性排除时保留原权重，上下限仍是独立的硬约束。
+            let weight: Element<'_, Message> =
+                if !allowed || (state.useful.is_some() && !useful[index]) {
+                    container(text("已排除").size(12).color(epic::SUBTLE))
+                        .width(Length::FillPortion(3))
+                        .height(21)
+                        .align_y(Center)
+                        .into()
+                } else {
+                    row![
+                        motion::slider(
+                            iced::widget::slider(0..=10, state.weights[index], move |weight| {
+                                action(Event::Weight(index, weight))
                             })
-                    ),
-                ]
+                            .height(17)
+                            .default(0)
+                        ),
+                        motion::change(
+                            state.weights[index],
+                            0,
+                            text(state.weights[index])
+                                .size(12)
+                                .width(18)
+                                .align_x(iced::alignment::Horizontal::Right)
+                                .color(if state.weights[index] == 0 {
+                                    epic::SUBTLE
+                                } else {
+                                    epic::GOLD
+                                })
+                        ),
+                    ]
+                    .align_y(Center)
+                    .spacing(4)
+                    .width(Length::FillPortion(3))
+                    .height(21)
+                    .into()
+                };
+            let line = row![label, min_widget, max_widget, weight]
+                .spacing(7)
                 .align_y(Center)
-                .spacing(4)
-                .width(Length::FillPortion(3))
-                .height(21)
-            ]
-            .spacing(7)
-            .align_y(Center)
-            .height(Length::Fill);
+                .height(Length::Fill);
             if in_refine {
                 container(line)
                     .padding([1, 4])
@@ -553,7 +571,7 @@ impl ShopBotApp {
         };
         let caption = |name: &'static str| text(name).size(12).color(epic::MUTED);
         let labels = row![
-            caption(if state.strict {
+            caption(if strict {
                 "有效属性"
             } else {
                 "属性"
@@ -561,7 +579,11 @@ impl ShopBotApp {
             .width(name_width),
             caption("下限").width(Length::FillPortion(2)),
             caption("上限").width(Length::FillPortion(2)),
-            caption("权重").width(Length::FillPortion(3)),
+            container(tip(
+                caption("权重"),
+                "先比较配装目标，再按每项有效属性的强化次数乘权重比较。全为 0 时使用综合分，同分优先成套。".to_owned(),
+                tooltip::Position::Top,
+            )).width(Length::FillPortion(3)),
         ]
         .spacing(7)
         .padding(if in_refine { [0, 4] } else { [0, 0] });
@@ -625,8 +647,8 @@ impl ShopBotApp {
             )
             .center_x(Length::Fill),
         )
-        .width(100)
-        .padding(6)
+        .width(if compact { 68 } else { 86 })
+        .padding([6, 4])
         .style(|_, status| epic::button_style(ButtonKind::Primary, status))
         .on_press_maybe(
             (!state.running && !state.opening && !refine_locked).then(|| {
@@ -669,9 +691,9 @@ impl ShopBotApp {
                 .center_x(Length::Fill)
                 .center_y(Length::Fill),
         )
-        .width(68)
+        .width(if compact { 54 } else { 60 })
         .height(30)
-        .padding([0, 6])
+        .padding([0, 2])
         .on_press(action(reset_event))
         .style(move |_, status| epic::button_style(reset_kind, status));
         let option_toggle = |label: &'static str,
@@ -686,53 +708,67 @@ impl ShopBotApp {
                     || default_tip.to_owned(),
                     |h| format!("{h}\n直接切换将改为个人覆写并永久保存"),
                 );
-            tooltip(
-                motion::toggle(
-                    checked,
-                    toggler(checked)
-                        .label(label)
-                        .size(16)
-                        .spacing(4)
-                        .text_size(12)
-                        .on_toggle(move |enabled| action(on_toggle(enabled))),
-                ),
-                text(tip_text).size(12),
-                tooltip::Position::Top,
+            container(
+                tooltip(
+                    motion::toggle(
+                        checked,
+                        toggler(checked)
+                            .label(label)
+                            .size(if compact { 13 } else { 15 })
+                            .spacing(if compact { 2 } else { 3 })
+                            .text_size(if compact { 11 } else { 12 })
+                            .on_toggle(move |enabled| action(on_toggle(enabled))),
+                    ),
+                    text(tip_text).size(12),
+                    tooltip::Position::Top,
+                )
+                .delay(epic::TIP_HELP)
+                .padding(pad)
+                .style(epic::well_style),
             )
-            .delay(epic::TIP_HELP)
-            .padding(pad)
-            .style(epic::well_style)
+            .center_x(Length::Fill)
         };
         let controls = row![
             option_toggle(
                 "借装",
-                state.include_equipped,
+                effective
+                    .as_ref()
+                    .map_or(state.include_equipped, |g| g.include_equipped),
                 batch::OverrideField::Borrow,
-                "含其他英雄未锁定装备",
+                batch::TIP_BORROW,
                 6,
                 Event::Equipped,
             ),
             option_toggle(
                 "重铸",
-                state.assume_reforge.0,
+                effective
+                    .as_ref()
+                    .map_or(state.assume_reforge.0, |g| g.assume_reforge),
                 batch::OverrideField::Reforge,
-                "未重铸装备按重铸后属性参与配装与预览（仅配装界面生效）",
+                batch::TIP_REFORGE,
                 6,
                 Event::AssumeReforge,
             ),
-            Space::new().width(Length::Fill),
+            option_toggle(
+                "套装",
+                effective.as_ref().map_or(state.full_sets, |g| g.full_sets),
+                batch::OverrideField::FullSets,
+                batch::TIP_FULL_SETS,
+                5,
+                Event::FullSets,
+            ),
             option_toggle(
                 "纯净",
-                state.strict,
+                strict,
                 batch::OverrideField::Strict,
-                "仅选有效词条装备，开启后可点击属性名调整",
+                batch::TIP_STRICT,
                 5,
                 Event::Strict,
             ),
             reset_btn,
             run
         ]
-        .spacing(if compact { 4 } else { 6 })
+        .spacing(if compact { 2 } else { 3 })
         .align_y(Center);
         let middle: Element<'_, Message> = if allow_damage {
             state.range_controls(fields.into())
@@ -961,7 +997,7 @@ impl ShopBotApp {
         motion::change(
             (&self.fitting.hero, self.fitting.initial_load_pending()),
             0,
-            iced::widget::responsive(move |size| self.gear_layout(size)),
+            responsive(move |size| self.gear_layout(size)),
         )
     }
 

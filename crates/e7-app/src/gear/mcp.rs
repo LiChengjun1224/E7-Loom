@@ -153,6 +153,7 @@ fn tools() -> Value {
             "sets":{"type":"array","maxItems":3,"items":{"type":"string"},"description":"必选套装，若含四件套请放在首位"},
             "excluded_sets":{"type":"array","items":{"type":"string"}},
             "include_equipped":{"type":"boolean","description":"允许使用其他英雄已佩戴的未锁定装备，默认关闭"},
+            "full_sets":{"type":"boolean","description":"只接受 4+2 或 2+2+2，默认关闭；仅允许重复可叠加的两件套"},
             "strict":{"type":"boolean","description":"仅筛选有效词条和套装，不改变评分公式；暴击率、暴伤、夹攻率仍可溢出，但按全局规则折减有效分。"},
             "useful":{"type":"array","minItems":8,"maxItems":9,"items":{"type":"boolean"},"description":"有效属性掩码，顺序与 minimum 相同。不能暴击的英雄不允许暴击、暴伤"},
             "min_grade":{"type":"integer","minimum":0,"maximum":5},
@@ -170,7 +171,7 @@ fn tools() -> Value {
         {"name":"gear_context","description":"分页获取全图鉴角色特性、导入名单、技能倍率和条件变体、装备明细与归属。offset 从 0 开始，next 为空表示结束。","inputSchema":{"type":"object","additionalProperties":false,"required":["section"],"properties":{"section":{"enum":["catalog","owned","skills","equipment"]},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":60}}}},
         {"name":"gear_roster","description":"一键分配全队，默认导入名单、纯净模式、不借用其他英雄装备。priority 按英雄 ID 从高到低排列，未列的导入英雄依导入顺序追加。goals 按 ID 设定个性条件，优先依据技能、用途给出 useful 和属性需求。listed 仅指定名单，catalog 为不可保存的全图鉴模拟。只提交本地预览，不能自动保存。","inputSchema":{"type":"object","additionalProperties":false,"properties":{"scope":{"enum":["imported","listed","catalog"]},"priority":{"type":"array","items":{"type":"string"},"uniqueItems":true},"strict":{"type":"boolean"},"include_equipped":{"type":"boolean"},"goals":{"type":"object","additionalProperties":goal}}}},
         {"name":"gear_hero","description":"用中英文名或 ID 查英雄、技能加成方向、当前面板与可选套装。空查询列出已导入英雄。","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"additionalProperties":false}},
-        {"name":"gear_solve","description":format!("调用内置算法求解最多 {PLAN_LIMIT} 套。按推荐顺序返回：4+2、三组两件、部分成套、散件；有效分 score 高出 30% 以上（不含等于）才越档。指定伤害技能时按伤害排序。mean 为装备均分；core 为核心属性，useful 中其余为次要属性，无效项不加分。返回可提交的候选 token，不修改装备。"),"inputSchema":{"type":"object","required":["hero"],"properties":{"hero":{"type":"string"},"goal":goal},"additionalProperties":false}},
+        {"name":"gear_solve","description":format!("调用内置算法求解最多 {PLAN_LIMIT} 套。先满足硬条件，再依次比较配装目标、有效属性权重和成套情况。无有效手动权重时使用综合分。抢一速、极限抢速或无明确目标且只有速度权重达到 10 时先比最终速度。指定伤害技能时优先按伤害排序。mean 为装备均分；core 为核心属性，useful 中其余为次要属性，无效项不加分。返回可提交的候选 token，不修改装备。"),"inputSchema":{"type":"object","required":["hero"],"properties":{"hero":{"type":"string"},"goal":goal},"additionalProperties":false}},
         {"name":"gear_recommend","description":"将同一服务最近一次求解的候选和简短中文理由提交到本地界面预览，由玩家确认保存。","inputSchema":{"type":"object","required":["token","note"],"properties":{"token":{"type":"string"},"note":{"type":"string","maxLength":160}},"additionalProperties":false}}
     ]})
 }

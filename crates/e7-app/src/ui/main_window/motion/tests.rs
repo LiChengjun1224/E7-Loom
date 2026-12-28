@@ -334,6 +334,8 @@ fn click_animates_hint_retraction_and_dispatches_the_button_once() {
     };
     let now = Instant::now();
     check(frame(now), cursor, true);
+    check(frame(now + Duration::from_millis(16)), cursor, true);
+    check(frame(now + Duration::from_millis(32)), cursor, true);
     check(
         Event::Mouse(Mouse::ButtonPressed(Button::Left)),
         cursor,
@@ -480,4 +482,139 @@ fn keep_on_press_hint_stays_visible_and_closed_hint_does_not_suppress_on_click()
     let state = tree.state.downcast_ref::<State>();
     assert!(!state.hint_dismissed);
     assert_eq!(state.value(), 0.);
+}
+
+#[test]
+fn non_interactive_motion_keeps_child_buttons_active_while_blocking_clicks() {
+    use iced::advanced::renderer::Headless as _;
+    let mut renderer = test_renderer();
+    let viewport = Rectangle::with_size(Size::new(140., 56.));
+    let make_btn = || {
+        button(text("确认"))
+            .width(100)
+            .height(36)
+            .on_press(Message::Dismiss)
+            .style(|_, status| epic::button_style(epic::ButtonKind::Primary, status))
+    };
+
+    let mut plain: Element<'_, Message> = make_btn().into();
+    let mut plain_tree = Tree::new(plain.as_widget());
+    let limits = layout::Limits::new(Size::ZERO, viewport.size());
+    let plain_node = plain
+        .as_widget_mut()
+        .layout(&mut plain_tree, &renderer, &limits);
+    let now = Instant::now();
+    let _ = update(
+        &mut plain,
+        &mut plain_tree,
+        &renderer,
+        frame(now),
+        Cursor::Unavailable,
+        viewport,
+    );
+    let theme = epic::app_theme();
+    renderer.reset(viewport);
+    plain.as_widget().draw(
+        &plain_tree,
+        &mut renderer,
+        &theme,
+        &renderer::Style::default(),
+        Layout::new(&plain_node),
+        Cursor::Unavailable,
+        &viewport,
+    );
+    let expected = renderer.screenshot(Size::new(140, 56), 1., epic::BG);
+
+    let mut sliding = animate(make_btn().into(), |_| Frame {
+        offset: Vector::ZERO,
+        scale: 1.,
+        interactive: false,
+        redraw: NextFrame,
+        replacement: None,
+    });
+    let mut sliding_tree = Tree::new(sliding.as_widget());
+    let sliding_node = sliding
+        .as_widget_mut()
+        .layout(&mut sliding_tree, &renderer, &limits);
+    let over = Cursor::Available(iced::Point::new(20., 18.));
+    let _ = update(
+        &mut sliding,
+        &mut sliding_tree,
+        &renderer,
+        frame(now),
+        over,
+        viewport,
+    );
+    let (_, messages) = update(
+        &mut sliding,
+        &mut sliding_tree,
+        &renderer,
+        Event::Mouse(Mouse::ButtonPressed(Button::Left)),
+        over,
+        viewport,
+    );
+    assert!(messages.is_empty());
+    let (_, messages) = update(
+        &mut sliding,
+        &mut sliding_tree,
+        &renderer,
+        Event::Mouse(Mouse::ButtonReleased(Button::Left)),
+        over,
+        viewport,
+    );
+    assert!(messages.is_empty());
+
+    renderer.reset(viewport);
+    sliding.as_widget().draw(
+        &sliding_tree,
+        &mut renderer,
+        &theme,
+        &renderer::Style::default(),
+        Layout::new(&sliding_node),
+        over,
+        &viewport,
+    );
+    let actual = renderer.screenshot(Size::new(140, 56), 1., epic::BG);
+    let idx = (6 * 140 + 6) * 4;
+    assert_eq!(
+        &actual[idx..idx + 4],
+        &expected[idx..idx + 4],
+        "non-interactive animating button should keep Active style instead of Disabled"
+    );
+}
+
+#[test]
+fn rapid_hint_click_never_jumps_forward_or_restarts_exit() {
+    let renderer = test_renderer();
+    let viewport = Rectangle::with_size(Size::new(240., 64.));
+    let cursor = Cursor::Available(iced::Point::new(10., 10.));
+    let mut hint: Element<'_, Message> = tooltip(
+        Space::new().width(80).height(28),
+        text("提示"),
+        tooltip::Position::Bottom,
+    )
+    .into();
+    let mut tree = Tree::new(hint.as_widget());
+    let state = tree.state.downcast_mut::<State>();
+    state.start(0., 1.);
+    state.progress = 0.1;
+    let before = state.value();
+    assert!(before > 0. && before < 0.65);
+    for n in 0..2 {
+        let progress = tree.state.downcast_ref::<State>().progress;
+        update(
+            &mut hint,
+            &mut tree,
+            &renderer,
+            Event::Mouse(Mouse::ButtonPressed(Button::Left)),
+            cursor,
+            viewport,
+        );
+        let state = tree.state.downcast_mut::<State>();
+        assert!(state.hint_dismissed && state.value() <= before);
+        if n == 1 {
+            assert_eq!(state.progress, progress);
+        }
+        state.progress = 0.5;
+    }
 }

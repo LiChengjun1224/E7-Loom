@@ -29,12 +29,12 @@ pub use catalog::{Catalog, Hero};
 pub use imprint::{GRADES as IMPRINT_GRADES, Imprint, ImprintChoice};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-pub(crate) use solver::set_shortage;
 pub use solver::{
     Analysis, Build, ConversionHint, ConversionKind, ConversionLoss, ConversionTarget, Goal,
     Objective, Overflow, PLAN_LIMIT, PLAN_LIMIT_MAX, PLAN_LIMIT_MIN, Style, analyze, effective_hp,
     solve,
 };
+pub(crate) use solver::{EquipmentIndex, set_shortage};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -200,6 +200,11 @@ pub const SETS: [(&str, &str, u8); 24] = [
     ("WeakeningSet", "弱化", 4),
     ("FervorSet", "全力", 2),
 ];
+
+/// 同名效果不叠加。第三件仍可作为散件，第四件会凑出无效的第二套。
+pub(crate) const fn single_effect_set(index: usize) -> bool {
+    matches!(index, 12 | 13 | 21 | 23)
+}
 
 fn imported_set(item: &Value) -> Option<usize> {
     let index = |key: &str| SETS.iter().position(|entry| entry.0 == key);
@@ -472,21 +477,35 @@ pub struct Inventory {
     pub path: PathBuf,
 }
 
+enum LoadError {
+    Content(String),
+    Retry(String),
+}
+
 impl Inventory {
     pub fn load(path: &Path) -> Result<Self, String> {
+        Self::load_checked(path).map_err(|error| match error {
+            LoadError::Content(message) | LoadError::Retry(message) => message,
+        })
+    }
+
+    fn load_checked(path: &Path) -> Result<Self, LoadError> {
         use std::io::Read;
         let mut bytes = Vec::new();
         fs::File::open(path)
             .and_then(|file| file.take(32 * 1024 * 1024 + 1).read_to_end(&mut bytes))
-            .map_err(|_| "无法读取装备文件")?;
+            .map_err(|_| LoadError::Retry("无法读取装备文件".into()))?;
         if bytes.len() > 32 * 1024 * 1024 {
-            return Err("装备文件超过 32 MiB".into());
+            return Err(LoadError::Content("装备文件超过 32 MiB".into()));
         }
         let doc: Value =
             serde_json::from_slice(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))
-                .map_err(|_| "请使用 Fribbels 导出的 JSON 或 gear.txt")?;
-        Self::from_export(path, &bytes, &doc)?
-            .ok_or_else(|| "没有可识别的装备或英雄穿戴记录".into())
+                .map_err(|_| {
+                    LoadError::Content("请使用 Fribbels 导出的 JSON 或 gear.txt".into())
+                })?;
+        Self::from_export(path, &bytes, &doc)
+            .map_err(LoadError::Retry)?
+            .ok_or_else(|| LoadError::Content("没有可识别的装备或英雄穿戴记录".into()))
     }
 
     pub(crate) fn from_export(

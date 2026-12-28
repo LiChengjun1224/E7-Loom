@@ -1859,7 +1859,7 @@ impl ShopBotApp {
                 };
             container(empty).center(Length::Fill).into()
         } else {
-            iced::widget::responsive(move |size| {
+            responsive(move |size| {
                 let lines =
                     groups.map(|groups| artifacts::lines(groups, size.width - SCROLL_GUTTER));
                 let columns = if lines.is_some() {

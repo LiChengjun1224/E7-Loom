@@ -14,6 +14,22 @@ pub(super) enum Stage {
     Logout,
 }
 
+impl Fitting {
+    pub(super) fn code_seconds(&self, now: Instant) -> u64 {
+        self.cloud_code_until.map_or(0, |until| {
+            until
+                .saturating_duration_since(now)
+                .as_nanos()
+                .div_ceil(1_000_000_000) as u64
+        })
+    }
+
+    pub(super) fn next_code_tick(&self, now: Instant) -> Option<Instant> {
+        let seconds = self.code_seconds(now).checked_sub(1)?;
+        Some(self.cloud_code_until? - Duration::from_secs(seconds))
+    }
+}
+
 impl ShopBotApp {
     pub(in crate::ui::main_window) fn gear_cloud(&self) -> Element<'_, Message> {
         let state = &self.fitting;
@@ -128,6 +144,7 @@ impl ShopBotApp {
                 .into(),
             },
             None => {
+                let seconds = state.code_seconds(Instant::now());
                 let has_email = !state.cloud_email.trim().is_empty();
                 let can_login = has_email && !state.cloud_code.trim().is_empty();
                 column![
@@ -160,15 +177,17 @@ impl ShopBotApp {
                         ),
                         button(
                             text(if state.cloud_stage == Stage::Code {
-                                "发送中…"
+                                "发送中…".to_owned()
+                            } else if seconds > 0 {
+                                format!("{seconds} 秒后重发")
                             } else {
-                                "获取验证码"
+                                "获取验证码".to_owned()
                             })
                             .size(13)
                             .align_x(Center),
                         )
                         .on_press_maybe(
-                            (state.cloud_stage == Stage::Idle && has_email)
+                            (state.cloud_stage == Stage::Idle && has_email && seconds == 0)
                                 .then_some(action(Event::CloudSendCode)),
                         )
                         .padding([6, 12])

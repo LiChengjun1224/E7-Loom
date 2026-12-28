@@ -21,6 +21,11 @@ use iced::{Element, Point, Rectangle, Size, Transformation, Vector, window};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
+pub(super) const TIP_BORROW: &str = "可借用其他英雄的装备";
+pub(super) const TIP_REFORGE: &str = "按重铸后属性计算";
+pub(super) const TIP_FULL_SETS: &str = "仅保留 4+2 或 2+2+2";
+pub(super) const TIP_STRICT: &str = "仅保留有效词条和套装";
+
 const MAX_UNDO_STEPS: usize = 30;
 const BATCH_LIST_ID: &str = "batch-roster-list";
 const PRIO_INPUT_ID: &str = "batch-prio-input";
@@ -50,6 +55,7 @@ pub enum TriField {
     Borrow,
     Reforge,
     Strict,
+    FullSets,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +82,7 @@ pub enum OverrideField {
     Borrow,
     Reforge,
     Strict,
+    FullSets,
     ReqSet,
     ExclSet,
     MainStat(usize),
@@ -97,6 +104,7 @@ pub struct SharedConditions {
     pub borrow: TriState,
     pub reforge: TriState,
     pub strict: TriState,
+    pub full_sets: TriState,
     pub stat_min: [Option<f64>; 9],
     pub stat_max: [Option<f64>; 9],
     pub req_sets: Vec<usize>,
@@ -112,6 +120,7 @@ impl Default for SharedConditions {
             borrow: TriState::Each,
             reforge: TriState::Each,
             strict: TriState::Each,
+            full_sets: TriState::Each,
             stat_min: [None; 9],
             stat_max: [None; 9],
             req_sets: Vec::new(),
@@ -128,6 +137,7 @@ impl SharedConditions {
         self.borrow != TriState::Each
             || self.reforge != TriState::Each
             || self.strict != TriState::Each
+            || self.full_sets != TriState::Each
             || self.stat_min.iter().any(Option::is_some)
             || self.stat_max.iter().any(Option::is_some)
             || !self.req_sets.is_empty()
@@ -140,8 +150,7 @@ impl SharedConditions {
 
 #[derive(Debug, Clone)]
 pub enum SharedChipKey {
-    StatMin(usize),
-    StatMax(usize),
+    StatRange(usize),
     ReqSet(usize),
     ExclSet(usize),
     Main(usize),
@@ -343,6 +352,68 @@ fn short_stat_name(attr: usize) -> &'static str {
     }
 }
 
+impl SharedConditions {
+    fn stat_label(&self, i: usize) -> Option<String> {
+        let name = short_stat_name(i);
+        Some(match (self.stat_min[i], self.stat_max[i]) {
+            (Some(min), Some(max)) => {
+                format!("{name} {}–{}", stat_amount(i, min), stat_amount(i, max))
+            }
+            (Some(min), None) => format!("{name} ≥ {}", stat_amount(i, min)),
+            (None, Some(max)) => format!("{name} ≤ {}", stat_amount(i, max)),
+            (None, None) => return None,
+        })
+    }
+}
+
+fn set_group(
+    label: &'static str,
+    sets: &[usize],
+    key: fn(usize) -> SharedChipKey,
+) -> Element<'static, Message> {
+    let mut group = row![text(label).size(12).color(epic::GOLD)]
+        .spacing(4)
+        .align_y(Center);
+    for (pos, &idx) in sets.iter().enumerate() {
+        let mut part = row![].spacing(4).align_y(Center);
+        if pos != 0 {
+            part = part.push(container(Space::new().width(1).height(13)).style(|_| {
+                container::Style {
+                    background: Some(epic::MUTED.scale_alpha(0.45).into()),
+                    ..Default::default()
+                }
+            }));
+        }
+        group = group.push(
+            part.push(
+                plain_button(
+                    row![
+                        icon(20 + idx, 15),
+                        text(SETS[idx].1).size(12).color(epic::TEXT),
+                        text("×").size(12).color(epic::MUTED),
+                    ]
+                    .spacing(4)
+                    .align_y(Center),
+                )
+                .padding([1, 2])
+                .on_press(msg(Command::RemoveCondition(key(idx))))
+                .style(|_, status| epic::button_style(ButtonKind::Ghost, status)),
+            ),
+        );
+    }
+    container(group.wrap())
+        .padding([2, 6])
+        .style(|_| {
+            let selected = epic::list_item_style(true, iced::widget::button::Status::Active);
+            container::Style {
+                background: selected.background,
+                border: selected.border,
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
 impl State {
     pub(super) fn needs_solve(&self) -> bool {
         self.dirty || !self.pending_heroes.is_empty()
@@ -398,6 +469,11 @@ impl State {
                 TriState::Each => None,
                 TriState::On => Some("本批统一：开启纯净".into()),
                 TriState::Off => Some("本批统一：关闭纯净".into()),
+            },
+            OverrideField::FullSets => match self.shared.full_sets {
+                TriState::Each => None,
+                TriState::On => Some("本批统一：开启套装".into()),
+                TriState::Off => Some("本批统一：关闭套装".into()),
             },
             OverrideField::ReqSet => self.shared.set_summary(true),
             OverrideField::ExclSet => self.shared.set_summary(false),
@@ -459,6 +535,13 @@ impl State {
                 TriState::Each => {}
                 TriState::On => goal.strict = true,
                 TriState::Off => goal.strict = false,
+            }
+        }
+        if !self.has_override(hero_id, OverrideField::FullSets) {
+            match self.shared.full_sets {
+                TriState::Each => {}
+                TriState::On => goal.full_sets = true,
+                TriState::Off => goal.full_sets = false,
             }
         }
         if !self.shared.req_sets.is_empty() && !self.has_override(hero_id, OverrideField::ReqSet) {
@@ -563,1250 +646,6 @@ fn hero_avatar(hero: &Hero, fallback_size: u32) -> Element<'static, Message> {
     }
 }
 
-// ---------------------------------------------------------------------
-// 控件 1：悬停六点手柄 + 卡片真实跟手拖拽 + 其余卡片 60fps 平滑避让补位
-// ---------------------------------------------------------------------
-
-struct ActiveDrag {
-    from_idx: usize,
-    grab_offset_y: f32,
-    cursor_y: f32,
-    target_idx: usize,
-    offsets: Vec<f32>,
-    last_tick: Instant,
-}
-
-#[derive(Default)]
-struct DragListState {
-    hovered: Option<usize>,
-    hover_grip: bool,
-    pressed: Option<(usize, Point, bool)>,
-    dragging: Option<ActiveDrag>,
-}
-
-struct DragCardList<'a> {
-    items: Vec<Element<'a, Message>>,
-    ids: Vec<String>,
-    can_reorder: bool,
-    editing_prio: bool,
-    spacing: f32,
-}
-
-impl<'a> DragCardList<'a> {
-    fn new(
-        items: Vec<Element<'a, Message>>,
-        ids: Vec<String>,
-        can_reorder: bool,
-        editing_prio: bool,
-    ) -> Self {
-        Self {
-            items,
-            ids,
-            can_reorder,
-            editing_prio,
-            spacing: CARD_GAP,
-        }
-    }
-
-    fn card_at(layout: Layout<'_>, pos: Point) -> Option<(usize, Rectangle)> {
-        for (idx, child) in layout.children().enumerate() {
-            let bounds = child.bounds();
-            if bounds.contains(pos) {
-                return Some((idx, bounds));
-            }
-        }
-        None
-    }
-
-    /// 拖拽态的光标位置更新：Levitating 光标同样携带位置（land 还原），避免越出列表边界后卡住。
-    fn sync_cursor(drag: &mut ActiveDrag, child_bounds: &[Rectangle], cursor: mouse::Cursor) {
-        if let Some(position) = cursor.land().position() {
-            drag.cursor_y = position.y;
-            let dragged_h = child_bounds.get(drag.from_idx).map_or(58.0, |b| b.height);
-            let dragged_center = (drag.cursor_y - drag.grab_offset_y) + dragged_h * 0.5;
-            drag.target_idx = Self::target_index(child_bounds, dragged_center);
-        }
-    }
-
-    /// 计算一次重绘期间的自动滚动增量，并推进卡片避让动画。
-    ///
-    /// `drag.cursor_y` 与 `viewport` 使用同一坐标系（scrollable 传给子组件的坐标，均含滚动平移）；
-    /// `content` 是 `layout.bounds()`，包含不含滚动偏移的内容顶部屏幕 y，因此内容底边必须加 `content.y`。
-    /// 返回 `(scroll_dy, moving)`；同时按滚动后的位置重算插入目标并推进其余卡片避让动画。
-    fn autoscroll_step(
-        child_bounds: &[Rectangle],
-        drag: &mut ActiveDrag,
-        viewport: &iced::Rectangle,
-        content: iced::Rectangle,
-        spacing: f32,
-        dt: f32,
-    ) -> (f32, bool) {
-        let (vp_top, vp_bottom) = (viewport.y, viewport.y + viewport.height);
-        let (content_top, content_bottom) = (content.y, content.y + content.height);
-        let edge_zone = 56.0_f32;
-        let max_speed = 460.0_f32;
-        let mut scroll_dy = 0.0_f32;
-        if drag.cursor_y < vp_top + edge_zone && vp_top > content_top + 0.5 {
-            let ratio = 1.0 - ((drag.cursor_y - vp_top).max(0.0) / edge_zone).clamp(0.0, 1.0);
-            scroll_dy = -(max_speed * ratio.max(0.18) * dt).min(vp_top - content_top);
-        } else if drag.cursor_y > vp_bottom - edge_zone && vp_bottom < content_bottom - 0.5 {
-            let ratio = 1.0 - ((vp_bottom - drag.cursor_y).max(0.0) / edge_zone).clamp(0.0, 1.0);
-            scroll_dy = (max_speed * ratio.max(0.18) * dt).min(content_bottom - vp_bottom);
-        }
-
-        let mut moving = false;
-        if scroll_dy.abs() > 0.01 {
-            drag.cursor_y = (drag.cursor_y + scroll_dy).clamp(content_top, content_bottom);
-            let dragged_h = child_bounds.get(drag.from_idx).map_or(58.0, |b| b.height);
-            let dragged_center = (drag.cursor_y - drag.grab_offset_y) + dragged_h * 0.5;
-            drag.target_idx = Self::target_index(child_bounds, dragged_center);
-            moving = true;
-        }
-
-        let pitch = child_bounds
-            .get(drag.from_idx)
-            .map_or(64.0, |b| b.height + spacing);
-        let alpha = 1.0 - (-20.0 * dt).exp();
-        for (i, offset) in drag.offsets.iter_mut().enumerate() {
-            let desired = Self::desired_offset(drag.from_idx, drag.target_idx, i, pitch);
-            let diff = desired - *offset;
-            if diff.abs() > 0.35 {
-                *offset += diff * alpha;
-                moving = true;
-            } else {
-                *offset = desired;
-            }
-        }
-        (scroll_dy, moving)
-    }
-
-    fn target_index(bounds: &[Rectangle], dragged_center_y: f32) -> usize {
-        if bounds.is_empty() {
-            return 0;
-        }
-        let mut idx = 0;
-        for (i, b) in bounds.iter().enumerate() {
-            if dragged_center_y > b.center_y() {
-                idx = i;
-            }
-        }
-        // 拖过最后一张中线时落到末位，拖到第一张中线之上时落到首位
-        if dragged_center_y < bounds[0].center_y() {
-            0
-        } else {
-            idx.min(bounds.len() - 1)
-        }
-    }
-
-    fn desired_offset(from_idx: usize, target_idx: usize, i: usize, pitch: f32) -> f32 {
-        if i == from_idx {
-            0.0
-        } else if from_idx < target_idx && i > from_idx && i <= target_idx {
-            -pitch
-        } else if from_idx > target_idx && i >= target_idx && i < from_idx {
-            pitch
-        } else {
-            0.0
-        }
-    }
-}
-
-impl<'a> Widget<Message, iced::Theme, iced::Renderer> for DragCardList<'a> {
-    fn tag(&self) -> Tag {
-        Tag::of::<DragListState>()
-    }
-
-    fn state(&self) -> TreeState {
-        TreeState::new(DragListState::default())
-    }
-
-    fn children(&self) -> Vec<Tree> {
-        self.items
-            .iter()
-            .map(|el| Tree::new(el.as_widget()))
-            .collect()
-    }
-
-    fn diff(&self, tree: &mut Tree) {
-        tree.diff_children(&self.items);
-    }
-
-    fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Shrink)
-    }
-
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &iced::Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        let max_w = limits.max().width;
-        let inner_w = (max_w - 10.0).max(0.0);
-        let child_limits =
-            layout::Limits::new(Size::new(inner_w, 0.0), Size::new(inner_w, f32::INFINITY));
-        let mut nodes = Vec::with_capacity(self.items.len());
-        let mut y = 0.0f32;
-        for (idx, (child, child_tree)) in self
-            .items
-            .iter_mut()
-            .zip(tree.children.iter_mut())
-            .enumerate()
-        {
-            if idx > 0 {
-                y += self.spacing;
-            }
-            let mut node = child
-                .as_widget_mut()
-                .layout(child_tree, renderer, &child_limits);
-            node.move_to_mut(Point::new(0.0, y));
-            y += node.size().height;
-            nodes.push(node);
-        }
-        layout::Node::with_children(Size::new(max_w, y), nodes)
-    }
-
-    fn update(
-        &mut self,
-        tree: &mut Tree,
-        event: &iced::Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &iced::Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
-        viewport: &Rectangle,
-    ) {
-        let state = tree.state.downcast_mut::<DragListState>();
-        let len = self.items.len();
-        if state.hovered.is_some_and(|i| i >= len) {
-            state.hovered = None;
-            state.hover_grip = false;
-        }
-        if state.pressed.is_some_and(|(i, _, _)| i >= len) {
-            state.pressed = None;
-        }
-        if state
-            .dragging
-            .as_ref()
-            .is_some_and(|d| d.from_idx >= len || d.offsets.len() != len)
-        {
-            state.dragging = None;
-        }
-
-        let child_bounds: Vec<Rectangle> = layout.children().map(|c| c.bounds()).collect();
-
-        // 1. 正在拖拽排序：使用 scroll 偏移后的 cursor.position()，确保卡片与光标 1:1 同步
-        if let Some(drag) = state.dragging.as_mut() {
-            match event {
-                iced::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                    Self::sync_cursor(drag, &child_bounds, cursor);
-                    shell.capture_event();
-                    shell.request_redraw();
-                }
-                iced::Event::Window(window::Event::RedrawRequested(now)) => {
-                    Self::sync_cursor(drag, &child_bounds, cursor);
-                    let dt = now
-                        .saturating_duration_since(drag.last_tick)
-                        .as_secs_f32()
-                        .clamp(0.001, 0.05);
-                    drag.last_tick = *now;
-
-                    // viewport.y 与 cursor.position().y 在同一坐标系（均含滚动平移），
-                    // 内容范围对应 [layout.bounds().y, layout.bounds().y + content_h]，
-                    // 不能拿不含原点的 content_h 直接与 vp_bottom 比较。
-                    let (scroll_dy, moving) = Self::autoscroll_step(
-                        &child_bounds,
-                        drag,
-                        viewport,
-                        layout.bounds(),
-                        self.spacing,
-                        dt,
-                    );
-                    if scroll_dy.abs() > 0.01 {
-                        shell.publish(msg(Command::AutoScroll(scroll_dy)));
-                    }
-
-                    if moving {
-                        shell.request_redraw_at(window::RedrawRequest::NextFrame);
-                    }
-                }
-                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                    let from_idx = drag.from_idx;
-                    let target_idx = drag.target_idx;
-                    state.dragging = None;
-                    state.pressed = None;
-                    if target_idx != from_idx
-                        && let Some(id) = self.ids.get(from_idx)
-                    {
-                        shell.publish(msg(Command::ReorderHero(id.clone(), target_idx)));
-                    }
-                    shell.capture_event();
-                    shell.request_redraw();
-                }
-                iced::Event::Window(window::Event::Unfocused)
-                | iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-                    ..
-                }) => {
-                    state.dragging = None;
-                    state.pressed = None;
-                    shell.capture_event();
-                    shell.request_redraw();
-                }
-                _ => {}
-            }
-            return;
-        }
-
-        // 2. 更新悬停状态与进入拖拽判断（必须用 cursor.position() 以扣掉 scrollable 滚动偏移）
-        match event {
-            iced::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                let pos = cursor.land().position();
-                let (next_hover, next_grip) = if cursor.is_over(*viewport)
-                    && let Some(position) = pos
-                {
-                    Self::card_at(layout, position)
-                        .map(|(idx, bounds)| (Some(idx), position.x <= bounds.x + GRIP_ZONE_WIDTH))
-                        .unwrap_or((None, false))
-                } else {
-                    (None, false)
-                };
-                if next_hover != state.hovered || next_grip != state.hover_grip {
-                    state.hovered = next_hover;
-                    state.hover_grip = next_grip;
-                    shell.request_redraw();
-                }
-                if let (Some((p_idx, start, on_grip)), Some(position)) = (state.pressed, pos) {
-                    let threshold = if on_grip { 3.0 } else { 7.0 };
-                    if self.can_reorder && (position.y - start.y).abs() > threshold {
-                        let card_y = child_bounds.get(p_idx).map_or(start.y, |b| b.y);
-                        let grab_offset_y = start.y - card_y;
-                        let card_h = child_bounds.get(p_idx).map_or(58.0, |b| b.height);
-                        let target_idx = Self::target_index(
-                            &child_bounds,
-                            (position.y - grab_offset_y) + card_h * 0.5,
-                        );
-                        state.pressed = None;
-                        state.dragging = Some(ActiveDrag {
-                            from_idx: p_idx,
-                            grab_offset_y,
-                            cursor_y: position.y,
-                            target_idx,
-                            offsets: vec![0.0; len],
-                            last_tick: Instant::now(),
-                        });
-                        shell.capture_event();
-                        shell.request_redraw_at(window::RedrawRequest::NextFrame);
-                        return;
-                    }
-                }
-            }
-            iced::Event::Window(window::Event::Unfocused) => {
-                if state.hovered.is_some() || state.hover_grip || state.pressed.is_some() {
-                    state.hovered = None;
-                    state.hover_grip = false;
-                    state.pressed = None;
-                    shell.request_redraw();
-                }
-            }
-            iced::Event::Mouse(mouse::Event::CursorLeft) => {
-                if state.hovered.is_some() || state.hover_grip {
-                    state.hovered = None;
-                    state.hover_grip = false;
-                    shell.request_redraw();
-                }
-            }
-            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if let Some((p_idx, _, on_grip)) = state.pressed.take() {
-                    let still_over = cursor.position().is_some_and(|pos| {
-                        Self::card_at(layout, pos).is_some_and(|(idx, _)| idx == p_idx)
-                    });
-                    if still_over
-                        && !on_grip
-                        && let Some(id) = self.ids.get(p_idx)
-                    {
-                        shell.publish(msg(Command::OpenRefine(id.clone(), None)));
-                    }
-                    shell.capture_event();
-                    shell.request_redraw();
-                    return;
-                }
-            }
-            _ => {}
-        }
-
-        // 2.5 正在就地编辑序号时，按 Esc 取消编辑
-        if self.editing_prio
-            && matches!(
-                event,
-                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-                    ..
-                })
-            )
-        {
-            shell.publish(msg(Command::CancelPrioEdit));
-            shell.capture_event();
-            return;
-        }
-
-        // 3. 优先派发给子控件（序号按钮/输入框、锁图标、未达标属性按钮、Tooltip）
-        for ((child, child_tree), child_layout) in self
-            .items
-            .iter_mut()
-            .zip(tree.children.iter_mut())
-            .zip(layout.children())
-        {
-            child.as_widget_mut().update(
-                child_tree,
-                event,
-                child_layout,
-                cursor,
-                renderer,
-                clipboard,
-                shell,
-                viewport,
-            );
-        }
-
-        // 4. 未被子按钮截获的左键按下：
-        // 若正在编辑序号，点空白处或列表外都提交并收起（列表外不截获事件，避免挡住工具栏按钮）；
-        // 否则记录卡片按压（点击开精调 / 拖曳调序）。
-        if matches!(
-            event,
-            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-        ) && !shell.is_event_captured()
-        {
-            if self.editing_prio {
-                shell.publish(msg(Command::CommitPrioEdit));
-                if cursor.is_over(*viewport) {
-                    shell.capture_event();
-                }
-                return;
-            }
-            if cursor.is_over(*viewport)
-                && let Some(pos) = cursor.position()
-                && let Some((idx, bounds)) = Self::card_at(layout, pos)
-            {
-                let on_grip = self.can_reorder && pos.x <= bounds.x + GRIP_ZONE_WIDTH;
-                state.pressed = Some((idx, pos, on_grip));
-                shell.capture_event();
-                shell.request_redraw();
-            }
-        }
-    }
-
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut iced::Renderer,
-        theme: &iced::Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        let state = tree.state.downcast_ref::<DragListState>();
-        let layouts: Vec<Layout<'_>> = layout.children().collect();
-        let child_bounds: Vec<Rectangle> = layouts.iter().map(|l| l.bounds()).collect();
-
-        let draw_grip = |renderer: &mut iced::Renderer, bounds: Rectangle, color: iced::Color| {
-            let dot = 2.5_f32;
-            let gap_x = 4.5_f32;
-            let gap_y = 5.0_f32;
-            // 位于左状态条（x+5..x+8）与序号（x+27）之间，三者互不遮挡
-            let start_x = bounds.x + 12.0;
-            let start_y = bounds.center_y() - gap_y - dot * 0.5;
-            for r in 0..3 {
-                for c in 0..2 {
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: Rectangle::new(
-                                Point::new(start_x + c as f32 * gap_x, start_y + r as f32 * gap_y),
-                                Size::new(dot, dot),
-                            ),
-                            border: iced::Border {
-                                radius: (dot * 0.5).into(),
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        },
-                        color,
-                    );
-                }
-            }
-        };
-
-        // 拖拽中：先画目标空槽占位 + 其余避让/补位的卡片，最后在顶层画跟手移动的卡片
-        if let Some(drag) = &state.dragging {
-            if let Some(&slot_b) = child_bounds.get(drag.target_idx) {
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: slot_b,
-                        border: iced::Border {
-                            color: epic::GOLD.scale_alpha(0.32),
-                            width: 1.0,
-                            radius: epic::RADIUS_CARD.into(),
-                        },
-                        ..Default::default()
-                    },
-                    epic::WELL.scale_alpha(0.75),
-                );
-            }
-
-            for (i, ((child, child_tree), child_layout)) in self
-                .items
-                .iter()
-                .zip(tree.children.iter())
-                .zip(layouts.iter().copied())
-                .enumerate()
-            {
-                if i == drag.from_idx {
-                    continue;
-                }
-                let dy = drag.offsets.get(i).copied().unwrap_or(0.0);
-                if dy.abs() < 0.01 {
-                    child.as_widget().draw(
-                        child_tree,
-                        renderer,
-                        theme,
-                        style,
-                        child_layout,
-                        mouse::Cursor::Unavailable,
-                        viewport,
-                    );
-                } else {
-                    let local_vp = *viewport - Vector::new(0.0, dy);
-                    renderer.with_transformation(Transformation::translate(0.0, dy), |renderer| {
-                        child.as_widget().draw(
-                            child_tree,
-                            renderer,
-                            theme,
-                            style,
-                            child_layout,
-                            mouse::Cursor::Unavailable,
-                            &local_vp,
-                        );
-                    });
-                }
-            }
-
-            if let (Some(child), Some(child_tree), Some(&orig_b), Some(&child_layout)) = (
-                self.items.get(drag.from_idx),
-                tree.children.get(drag.from_idx),
-                child_bounds.get(drag.from_idx),
-                layouts.get(drag.from_idx),
-            ) {
-                let first_y = child_bounds.first().map_or(0.0, |b| b.y);
-                let last_y = child_bounds.last().map_or(orig_b.y, |b| b.y);
-                let clamped_y =
-                    (drag.cursor_y - drag.grab_offset_y).clamp(first_y - 6.0, last_y + 6.0);
-                let dy = clamped_y - orig_b.y;
-                let local_vp = *viewport - Vector::new(0.0, dy);
-                renderer.with_layer(*viewport, |renderer| {
-                    renderer.with_transformation(Transformation::translate(0.0, dy), |renderer| {
-                        child.as_widget().draw(
-                            child_tree,
-                            renderer,
-                            theme,
-                            style,
-                            child_layout,
-                            mouse::Cursor::Unavailable,
-                            &local_vp,
-                        );
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: orig_b,
-                                border: iced::Border {
-                                    color: epic::GOLD.scale_alpha(0.85),
-                                    width: 1.5,
-                                    radius: epic::RADIUS_CARD.into(),
-                                },
-                                ..Default::default()
-                            },
-                            epic::GOLD.scale_alpha(0.06),
-                        );
-                        draw_grip(renderer, orig_b, epic::GOLD);
-                    });
-                });
-            }
-            return;
-        }
-
-        // 非拖拽态：正常绘制所有卡片，仅在悬停卡片左边缘绘制六点拖动手柄与柔和亮边
-        for ((child, child_tree), child_layout) in self
-            .items
-            .iter()
-            .zip(tree.children.iter())
-            .zip(layouts.iter().copied())
-        {
-            child.as_widget().draw(
-                child_tree,
-                renderer,
-                theme,
-                style,
-                child_layout,
-                cursor,
-                viewport,
-            );
-        }
-
-        if let Some(hi) = state.hovered
-            && let Some(&b) = child_bounds.get(hi)
-        {
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: b,
-                    border: iced::Border {
-                        color: epic::GOLD.scale_alpha(0.42),
-                        width: 1.0,
-                        radius: epic::RADIUS_CARD.into(),
-                    },
-                    ..Default::default()
-                },
-                iced::Color::TRANSPARENT,
-            );
-            if self.can_reorder {
-                let color = if state.hover_grip {
-                    epic::GOLD
-                } else {
-                    epic::MUTED.scale_alpha(0.75)
-                };
-                draw_grip(renderer, b, color);
-            }
-        }
-    }
-
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &iced::Renderer,
-    ) -> mouse::Interaction {
-        let state = tree.state.downcast_ref::<DragListState>();
-        if state.dragging.is_some() {
-            return mouse::Interaction::Grabbing;
-        }
-        for ((child, child_tree), child_layout) in self
-            .items
-            .iter()
-            .zip(tree.children.iter())
-            .zip(layout.children())
-        {
-            let interaction = child.as_widget().mouse_interaction(
-                child_tree,
-                child_layout,
-                cursor,
-                viewport,
-                renderer,
-            );
-            if interaction != mouse::Interaction::None {
-                return interaction;
-            }
-        }
-        if state.hovered.is_some() {
-            if self.can_reorder && state.hover_grip {
-                mouse::Interaction::Grab
-            } else {
-                mouse::Interaction::Pointer
-            }
-        } else {
-            mouse::Interaction::None
-        }
-    }
-
-    fn operate(
-        &mut self,
-        tree: &mut Tree,
-        layout: Layout<'_>,
-        renderer: &iced::Renderer,
-        operation: &mut dyn iced::advanced::widget::Operation,
-    ) {
-        for ((child, child_tree), child_layout) in self
-            .items
-            .iter_mut()
-            .zip(tree.children.iter_mut())
-            .zip(layout.children())
-        {
-            child
-                .as_widget_mut()
-                .operate(child_tree, child_layout, renderer, operation);
-        }
-    }
-
-    fn overlay<'b>(
-        &'b mut self,
-        tree: &'b mut Tree,
-        layout: Layout<'b>,
-        renderer: &iced::Renderer,
-        viewport: &Rectangle,
-        translation: Vector,
-    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
-        if tree
-            .state
-            .downcast_ref::<DragListState>()
-            .dragging
-            .is_some()
-        {
-            return None;
-        }
-        overlay::from_children(
-            &mut self.items,
-            tree,
-            layout,
-            renderer,
-            viewport,
-            translation,
-        )
-    }
-}
-
-// ---------------------------------------------------------------------
-// 控件 2：锚定式「+ 条件」浮层（不挤压主页面布局，内部可切换标签与输入）
-// ---------------------------------------------------------------------
-
-struct ConditionPopover<'a> {
-    trigger: Element<'a, Message>,
-    open: bool,
-    menu: Option<Element<'a, Message>>,
-    menu_width: f32,
-}
-
-impl<'a> ConditionPopover<'a> {
-    fn new(
-        trigger: impl Into<Element<'a, Message>>,
-        open: bool,
-        menu: Option<Element<'a, Message>>,
-        menu_width: f32,
-    ) -> Self {
-        Self {
-            trigger: trigger.into(),
-            open,
-            menu,
-            menu_width,
-        }
-    }
-}
-
-impl<'a> Widget<Message, iced::Theme, iced::Renderer> for ConditionPopover<'a> {
-    fn children(&self) -> Vec<Tree> {
-        let mut trees = vec![Tree::new(self.trigger.as_widget())];
-        if let Some(menu) = &self.menu {
-            trees.push(Tree::new(menu.as_widget()));
-        } else {
-            trees.push(Tree::empty());
-        }
-        trees
-    }
-
-    fn diff(&self, tree: &mut Tree) {
-        tree.children[0].diff(self.trigger.as_widget());
-        if let Some(menu) = &self.menu {
-            tree.children[1].diff(menu.as_widget());
-        } else {
-            tree.children[1] = Tree::empty();
-        }
-    }
-
-    fn size(&self) -> Size<Length> {
-        self.trigger.as_widget().size()
-    }
-
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &iced::Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        self.trigger
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
-    }
-
-    fn update(
-        &mut self,
-        tree: &mut Tree,
-        event: &iced::Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &iced::Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
-        viewport: &Rectangle,
-    ) {
-        self.trigger.as_widget_mut().update(
-            &mut tree.children[0],
-            event,
-            layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
-        );
-    }
-
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut iced::Renderer,
-        theme: &iced::Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        self.trigger.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            layout,
-            cursor,
-            viewport,
-        );
-    }
-
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &iced::Renderer,
-    ) -> mouse::Interaction {
-        self.trigger.as_widget().mouse_interaction(
-            &tree.children[0],
-            layout,
-            cursor,
-            viewport,
-            renderer,
-        )
-    }
-
-    fn overlay<'b>(
-        &'b mut self,
-        tree: &'b mut Tree,
-        layout: Layout<'b>,
-        _renderer: &iced::Renderer,
-        _viewport: &Rectangle,
-        translation: Vector,
-    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
-        if !self.open {
-            return None;
-        }
-        let menu = self.menu.as_mut()?;
-        Some(overlay::Element::new(Box::new(ConditionOverlay {
-            menu,
-            tree: &mut tree.children[1],
-            trigger: layout.bounds() + translation,
-            width: self.menu_width,
-        })))
-    }
-}
-
-struct ConditionOverlay<'b, 'a> {
-    menu: &'b mut Element<'a, Message>,
-    tree: &'b mut Tree,
-    trigger: Rectangle,
-    width: f32,
-}
-
-impl Overlay<Message, iced::Theme, iced::Renderer> for ConditionOverlay<'_, '_> {
-    fn layout(&mut self, renderer: &iced::Renderer, bounds: Size) -> layout::Node {
-        let width = self.width.min((bounds.width - 24.0).max(260.0));
-        let limits = layout::Limits::new(
-            Size::ZERO,
-            Size::new(width, (bounds.height - 24.0).max(120.0)),
-        )
-        .width(Length::Fixed(width));
-        let node = self
-            .menu
-            .as_widget_mut()
-            .layout(&mut *self.tree, renderer, &limits);
-        let size = node.size();
-        let left = self
-            .trigger
-            .x
-            .min((bounds.width - size.width - 12.0).max(12.0))
-            .max(12.0);
-        let top = (self.trigger.y + self.trigger.height + 6.0)
-            .min((bounds.height - size.height - 12.0).max(12.0));
-        node.move_to(Point::new(left, top))
-    }
-
-    fn update(
-        &mut self,
-        event: &iced::Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &iced::Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
-    ) {
-        let bounds = layout.bounds();
-        match event {
-            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-                ..
-            }) => {
-                shell.publish(msg(Command::SetAddCondition(false)));
-                shell.capture_event();
-                return;
-            }
-            iced::Event::Mouse(mouse::Event::ButtonPressed(
-                mouse::Button::Left | mouse::Button::Right | mouse::Button::Middle,
-            )) => {
-                if cursor.is_over(bounds) {
-                    self.menu.as_widget_mut().update(
-                        &mut *self.tree,
-                        event,
-                        layout,
-                        cursor,
-                        renderer,
-                        clipboard,
-                        shell,
-                        &bounds,
-                    );
-                } else {
-                    shell.publish(msg(Command::SetAddCondition(false)));
-                }
-                // 无论点击弹层内留白还是弹层外，都阻止鼠标按下穿透到底层卡片。
-                shell.capture_event();
-                return;
-            }
-            iced::Event::Mouse(mouse::Event::ButtonReleased(
-                mouse::Button::Left | mouse::Button::Right | mouse::Button::Middle,
-            )) if cursor.is_over(bounds) => {
-                self.menu.as_widget_mut().update(
-                    &mut *self.tree,
-                    event,
-                    layout,
-                    cursor,
-                    renderer,
-                    clipboard,
-                    shell,
-                    &bounds,
-                );
-                shell.capture_event();
-                return;
-            }
-            iced::Event::Mouse(mouse::Event::WheelScrolled { .. }) if cursor.is_over(bounds) => {
-                self.menu.as_widget_mut().update(
-                    &mut *self.tree,
-                    event,
-                    layout,
-                    cursor,
-                    renderer,
-                    clipboard,
-                    shell,
-                    &bounds,
-                );
-                shell.capture_event();
-                return;
-            }
-            _ => {}
-        }
-        self.menu.as_widget_mut().update(
-            &mut *self.tree,
-            event,
-            layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            &bounds,
-        );
-    }
-
-    fn mouse_interaction(
-        &self,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &iced::Renderer,
-    ) -> mouse::Interaction {
-        let interaction = self.menu.as_widget().mouse_interaction(
-            &*self.tree,
-            layout,
-            cursor,
-            &layout.bounds(),
-            renderer,
-        );
-        // 阻止光标落在条件浮层上时透传到底层英雄行或 Tooltip。
-        if interaction == mouse::Interaction::None && cursor.is_over(layout.bounds()) {
-            mouse::Interaction::Idle
-        } else {
-            interaction
-        }
-    }
-
-    fn draw(
-        &self,
-        renderer: &mut iced::Renderer,
-        theme: &iced::Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-    ) {
-        let bounds = layout.bounds().expand(1.0);
-        renderer.with_layer(bounds, |renderer| {
-            self.menu.as_widget().draw(
-                &*self.tree,
-                renderer,
-                theme,
-                style,
-                layout,
-                cursor,
-                &bounds,
-            );
-        });
-    }
-}
-
-// ---------------------------------------------------------------------
-// 控件 3：长按一键重置的撤销按钮（短按单步撤销，长按 550ms 蓄力重置全部）
-// ---------------------------------------------------------------------
-
-#[derive(Default)]
-struct HoldUndoState {
-    pressed_at: Option<Instant>,
-    progress: f32,
-    fired_reset: bool,
-}
-
-struct HoldUndoButton<'a> {
-    content: Element<'a, Message>,
-    on_undo: Message,
-    on_reset_all: Message,
-}
-
-impl<'a> HoldUndoButton<'a> {
-    fn new(
-        content: impl Into<Element<'a, Message>>,
-        on_undo: Message,
-        on_reset_all: Message,
-    ) -> Self {
-        Self {
-            content: content.into(),
-            on_undo,
-            on_reset_all,
-        }
-    }
-}
-
-impl<'a> Widget<Message, iced::Theme, iced::Renderer> for HoldUndoButton<'a> {
-    fn tag(&self) -> Tag {
-        Tag::of::<HoldUndoState>()
-    }
-
-    fn state(&self) -> TreeState {
-        TreeState::new(HoldUndoState::default())
-    }
-
-    fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(self.content.as_widget())]
-    }
-
-    fn diff(&self, tree: &mut Tree) {
-        tree.children[0].diff(self.content.as_widget());
-    }
-
-    fn size(&self) -> Size<Length> {
-        self.content.as_widget().size()
-    }
-
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &iced::Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        self.content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
-    }
-
-    fn update(
-        &mut self,
-        tree: &mut Tree,
-        event: &iced::Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &iced::Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
-        viewport: &Rectangle,
-    ) {
-        let state = tree.state.downcast_mut::<HoldUndoState>();
-        let bounds = layout.bounds();
-        let over = cursor.is_over(bounds) && cursor.is_over(*viewport);
-
-        match event {
-            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if over => {
-                state.pressed_at = Some(Instant::now());
-                state.progress = 0.0;
-                state.fired_reset = false;
-                shell.capture_event();
-                shell.request_redraw_at(window::RedrawRequest::NextFrame);
-                return;
-            }
-            iced::Event::Window(window::Event::RedrawRequested(now)) => {
-                if let Some(start) = state.pressed_at {
-                    if !over {
-                        state.pressed_at = None;
-                        state.progress = 0.0;
-                        shell.request_redraw();
-                    } else {
-                        let ms = now.saturating_duration_since(start).as_secs_f32() * 1000.0;
-                        state.progress = (ms / HOLD_RESET_MS).clamp(0.0, 1.0);
-                        if state.progress >= 1.0 && !state.fired_reset {
-                            state.fired_reset = true;
-                            state.pressed_at = None;
-                            state.progress = 0.0;
-                            shell.publish(self.on_reset_all.clone());
-                            shell.request_redraw();
-                        } else {
-                            shell.request_redraw_at(window::RedrawRequest::NextFrame);
-                        }
-                    }
-                }
-            }
-            iced::Event::Window(window::Event::Unfocused)
-                if state.pressed_at.is_some() || state.progress > 0.0 =>
-            {
-                state.pressed_at = None;
-                state.progress = 0.0;
-                state.fired_reset = false;
-                shell.request_redraw();
-            }
-            iced::Event::Mouse(mouse::Event::CursorMoved { .. }) if state.pressed_at.is_some() => {
-                if !over {
-                    state.pressed_at = None;
-                    state.progress = 0.0;
-                    shell.request_redraw();
-                }
-            }
-            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-                if state.pressed_at.is_some() || state.fired_reset =>
-            {
-                let was_holding = state.pressed_at.take().is_some();
-                let fired = std::mem::take(&mut state.fired_reset);
-                state.progress = 0.0;
-                if was_holding && !fired && over {
-                    shell.publish(self.on_undo.clone());
-                }
-                shell.capture_event();
-                shell.request_redraw();
-                return;
-            }
-            _ => {}
-        }
-
-        self.content.as_widget_mut().update(
-            &mut tree.children[0],
-            event,
-            layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
-        );
-    }
-
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut iced::Renderer,
-        theme: &iced::Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        let state = tree.state.downcast_ref::<HoldUndoState>();
-        let bounds = layout.bounds();
-        let hovered = cursor.is_over(bounds) && cursor.is_over(*viewport);
-        let holding = state.pressed_at.is_some();
-
-        // 按钮底色与边框
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds,
-                border: iced::Border {
-                    color: if holding {
-                        AMBER.scale_alpha(0.75)
-                    } else if hovered {
-                        epic::BORDER_HI
-                    } else {
-                        epic::BORDER
-                    },
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                ..Default::default()
-            },
-            if hovered || holding {
-                iced::Color::from_rgb8(0x25, 0x2C, 0x37)
-            } else {
-                epic::SURFACE_HI
-            },
-        );
-
-        // 长按蓄力进度填充（从左到右充能，提示松手前达到 100% 即一键重置）
-        if state.progress > 0.01 {
-            let fill_w = (bounds.width - 2.0) * state.progress;
-            let fill_color = if state.progress > 0.72 {
-                epic::RED.scale_alpha(0.32)
-            } else {
-                AMBER.scale_alpha(0.24)
-            };
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: Rectangle::new(
-                        Point::new(bounds.x + 1.0, bounds.y + 1.0),
-                        Size::new(fill_w.max(0.0), (bounds.height - 2.0).max(0.0)),
-                    ),
-                    border: iced::Border {
-                        radius: 7.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                fill_color,
-            );
-        }
-
-        self.content.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            layout,
-            cursor,
-            viewport,
-        );
-    }
-
-    fn mouse_interaction(
-        &self,
-        _tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        _renderer: &iced::Renderer,
-    ) -> mouse::Interaction {
-        if cursor.is_over(layout.bounds()) && cursor.is_over(*viewport) {
-            mouse::Interaction::Pointer
-        } else {
-            mouse::Interaction::None
-        }
-    }
-}
-
 struct BatchRow {
     prio: usize,
     hero: Hero,
@@ -1827,19 +666,27 @@ impl Fitting {
     }
 
     pub(super) fn batch_effective_goal(&self, hero_id: &str) -> Goal {
+        self.goal_for_batch_row(hero_id, self.batch_hero(hero_id).as_ref())
+    }
+
+    fn goal_for_batch_row(&self, hero_id: &str, hero: Option<&Hero>) -> Goal {
         let inst = self.batch.instances.get(hero_id).and_then(|v| v.as_deref());
         let pref = self.hero_pref(hero_id, inst);
-        let imported_team = self
-            .batch_hero(hero_id)
+        let imported_team = hero
             .zip(self.inventory.as_deref())
-            .and_then(|(hero, inv)| inv.imprint(&hero))
+            .and_then(|(hero, inv)| inv.imprint(hero))
             .is_some_and(|bonus| bonus.choice.team);
         self.batch
             .effective_goal(hero_id, &pref, self.effective_plan_limit(), imported_team)
     }
 
     /// 取该英雄当前在批量页展示的方案（优先已生成的批量结果，否则回退为当前穿戴）。
-    pub(super) fn batch_shown_build(&self, hero: &Hero, goal: &Goal) -> Option<Arc<Build>> {
+    fn batch_shown_build(
+        &self,
+        hero: &Hero,
+        goal: &Goal,
+        index: &gear::EquipmentIndex,
+    ) -> Option<Arc<Build>> {
         if let Some(plan) = self.batch.results.get(&hero.id) {
             return Some(self.batch_preview_build(plan.clone(), hero, goal));
         }
@@ -1847,7 +694,7 @@ impl Fitting {
         let mut base_goal = goal.clone();
         base_goal.imprint = None;
         base_goal.accessories = Accessories::default();
-        let (build, _) = inventory.current_equipment(hero, &base_goal);
+        let build = index.current(inventory, hero, &base_goal);
         build.map(|plan| self.batch_preview_build(Arc::new(plan), hero, goal))
     }
 
@@ -1938,15 +785,10 @@ impl Fitting {
         })
     }
 
-    fn batch_row(
-        &self,
-        prio: usize,
-        id: &str,
-        pieces: &std::collections::HashMap<(usize, &str), &gear::Piece>,
-    ) -> Option<BatchRow> {
+    fn batch_row(&self, prio: usize, id: &str, index: &gear::EquipmentIndex) -> Option<BatchRow> {
         let hero = self.batch_hero(id)?;
-        let goal = self.batch_effective_goal(id);
-        let mut shown = self.batch_shown_build(&hero, &goal);
+        let goal = self.goal_for_batch_row(id, Some(&hero));
+        let mut shown = self.batch_shown_build(&hero, &goal, index);
         let gaps = self.batch_hero_gaps(&hero, &goal, shown.as_deref());
         let unmet = self.batch.skipped.contains_key(id)
             || gaps
@@ -1959,7 +801,10 @@ impl Fitting {
             // 方案是生成时的快照。一键穿戴后只刷新归属，保留重铸预览与方案属性。
             for i in 0..plan.pieces.len() {
                 let p = &plan.pieces[i];
-                if let Some(current) = pieces.get(&(p.slot, p.id.as_str()))
+                if let Some(current) = self
+                    .inventory
+                    .as_deref()
+                    .and_then(|inv| index.piece(inv, p))
                     && current.owner != p.owner
                 {
                     let owner = current.owner.clone();
@@ -1989,11 +834,9 @@ impl Fitting {
 
     /// 统计在筛选前进行，搜索与排序不影响整批汇总。
     fn batch_rows(&self) -> (Summary, Vec<BatchRow>) {
-        let mut pieces = std::collections::HashMap::new();
-        if !self.batch.results.is_empty()
-            && let Some(inv) = &self.inventory
-        {
-            pieces.extend(inv.items.iter().map(|p| ((p.slot, p.id.as_str()), p)));
+        let mut index = self.equipment_index.borrow_mut();
+        if let Some(inv) = &self.inventory {
+            index.refresh(inv);
         }
         let query = self.batch.search.trim().to_lowercase();
         let mut summary = Summary::default();
@@ -2002,7 +845,7 @@ impl Fitting {
             .order
             .iter()
             .enumerate()
-            .filter_map(|(i, id)| self.batch_row(i + 1, id, &pieces))
+            .filter_map(|(i, id)| self.batch_row(i + 1, id, &index))
             .filter(|row| {
                 summary.unmet += usize::from(row.unmet);
                 if let Some((changed, borrowed)) = row.changes {
@@ -2040,6 +883,23 @@ impl Fitting {
     }
 
     pub(super) fn batch_visible_entries(&self) -> Vec<(usize, String)> {
+        if self.batch.filter == FilterMode::All
+            && self.batch.sort.is_none()
+            && self.batch.search.trim().is_empty()
+        {
+            return self
+                .batch
+                .order
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| {
+                    self.catalog
+                        .as_ref()
+                        .is_some_and(|c| c.heroes.contains_key(*id))
+                })
+                .map(|(i, id)| (i + 1, id.clone()))
+                .collect();
+        }
         self.batch_rows()
             .1
             .into_iter()
@@ -2093,9 +953,10 @@ impl Fitting {
         let inst = hero.instance.as_deref()?;
         let mut records = Worn::instances(&inv.worn, hero);
         let first = records.next()?;
-        records.next()?;
-        std::iter::once(first)
-            .chain(Worn::instances(&inv.worn, hero).skip(1))
+        let second = records.next()?;
+        [first, second]
+            .into_iter()
+            .chain(records)
             .position(|r| r.instance.as_deref() == Some(inst))
             .map(|idx| format!("{}号机", idx + 1))
     }
@@ -2384,6 +1245,13 @@ impl ShopBotApp {
                             "关闭共同纯净"
                         }
                     }
+                    TriField::FullSets => {
+                        if enabled {
+                            "开启共同套装"
+                        } else {
+                            "关闭共同套装"
+                        }
+                    }
                 };
                 self.fitting.batch.push_undo(label, snap);
                 let next = if enabled { TriState::On } else { TriState::Off };
@@ -2399,6 +1267,10 @@ impl ShopBotApp {
                     TriField::Strict => {
                         self.fitting.batch.shared.strict = next;
                         self.fitting.batch.clear_override(OverrideField::Strict);
+                    }
+                    TriField::FullSets => {
+                        self.fitting.batch.shared.full_sets = next;
+                        self.fitting.batch.clear_override(OverrideField::FullSets);
                     }
                 }
                 self.fitting.revision += 1;
@@ -2461,13 +1333,13 @@ impl ShopBotApp {
                 batch.editing_prio = None;
                 batch.push_undo("移除共同条件", self.fitting.prefs.snapshot());
                 match key {
-                    SharedChipKey::StatMin(i) => {
-                        batch.shared.stat_min[i] = None;
-                        batch.clear_override(OverrideField::Min(i));
-                    }
-                    SharedChipKey::StatMax(i) => {
-                        batch.shared.stat_max[i] = None;
-                        batch.clear_override(OverrideField::Max(i));
+                    SharedChipKey::StatRange(i) => {
+                        if batch.shared.stat_min[i].take().is_some() {
+                            batch.clear_override(OverrideField::Min(i));
+                        }
+                        if batch.shared.stat_max[i].take().is_some() {
+                            batch.clear_override(OverrideField::Max(i));
+                        }
                     }
                     SharedChipKey::ReqSet(i) => {
                         batch.shared.req_sets.retain(|&v| v != i);
@@ -2748,7 +1620,7 @@ impl ShopBotApp {
         self.fitting.running = true;
         self.fitting.status = format!("正在为 {count} 位英雄生成批量配装…");
         let revision = self.fitting.revision;
-        background(move || {
+        background(Job::Solve(revision), move || {
             let report = request.run(&catalog, &inventory);
             Event::RosterReady(revision, report.map(Arc::new))
         })
@@ -2802,7 +1674,7 @@ impl ShopBotApp {
         self.fitting.running = true;
         let revision = self.fitting.revision;
         self.fitting.batch.pending_single_undo = Some((revision, undo));
-        background(move || {
+        background(Job::Solve(revision), move || {
             let result = gear::roster::solve_single_in_batch(
                 &inventory,
                 &hero,
@@ -2897,24 +1769,27 @@ impl ShopBotApp {
                 .order
                 .iter()
                 .all(|id| batch.results.contains_key(id) || batch.skipped.contains_key(id));
-        let accessories_match = state.inventory.as_deref().is_some_and(|inv| {
-            batch.results.iter().all(|(id, plan)| {
-                let Some(hero) = state.batch_hero(id) else {
-                    return true;
-                };
-                let same_acc = gear::Accessories::default()
-                    .resolve(&hero, Some(inv))
-                    .is_ok_and(|acc| {
-                        acc.artifact == plan.accessories.artifact
-                            && acc.level == plan.accessories.level
-                            && acc.exclusive_value == plan.accessories.exclusive_value
-                    });
-                let same_imprint =
-                    inv.imprint(&hero).map(|i| i.choice) == plan.imprint.map(|i| i.choice);
-                same_acc && same_imprint
-            })
-        });
-        let worn = ready && library && all_solved && summary.changed == 0 && accessories_match;
+        let worn = ready
+            && library
+            && all_solved
+            && summary.changed == 0
+            && state.inventory.as_deref().is_some_and(|inv| {
+                batch.results.iter().all(|(id, plan)| {
+                    let Some(hero) = state.batch_hero(id) else {
+                        return true;
+                    };
+                    let same_acc = gear::Accessories::default()
+                        .resolve(&hero, Some(inv))
+                        .is_ok_and(|acc| {
+                            acc.artifact == plan.accessories.artifact
+                                && acc.level == plan.accessories.level
+                                && acc.exclusive_value == plan.accessories.exclusive_value
+                        });
+                    let same_imprint =
+                        inv.imprint(&hero).map(|i| i.choice) == plan.imprint.map(|i| i.choice);
+                    same_acc && same_imprint
+                })
+            });
         let actionable = ready && !worn;
         let (icon, label, command, help) = if library {
             (
@@ -3230,24 +2105,15 @@ impl ShopBotApp {
 
         let mut bar = row![
             text("共同条件").size(12).color(epic::SUBTLE),
+            switch(TriField::Borrow, "借装", borrow_on, TIP_BORROW),
+            switch(TriField::Reforge, "重铸", reforge_on, TIP_REFORGE),
             switch(
-                TriField::Borrow,
-                "借装",
-                borrow_on,
-                "整批统一开启或关闭「借装」（含其他英雄未锁定装备）"
+                TriField::FullSets,
+                "套装",
+                shared.full_sets == TriState::On,
+                TIP_FULL_SETS
             ),
-            switch(
-                TriField::Reforge,
-                "重铸",
-                reforge_on,
-                "整批统一开启或关闭「重铸预览」"
-            ),
-            switch(
-                TriField::Strict,
-                "纯净",
-                strict_on,
-                "整批统一开启或关闭「纯净有效词条」"
-            ),
+            switch(TriField::Strict, "纯净", strict_on, TIP_STRICT),
         ]
         .spacing(12)
         .align_y(Center);
@@ -3267,34 +2133,19 @@ impl ShopBotApp {
             };
 
         for i in STAT_ORDER {
-            if let Some(min) = shared.stat_min[i] {
+            if let Some(label) = shared.stat_label(i) {
                 bar = bar.push(chip(
                     Some(stat_icon(i, 14).into()),
-                    format!("{} ≥ {}", short_stat_name(i), stat_amount(i, min)),
-                    SharedChipKey::StatMin(i),
-                ));
-            }
-            if let Some(max) = shared.stat_max[i] {
-                bar = bar.push(chip(
-                    Some(stat_icon(i, 14).into()),
-                    format!("{} ≤ {}", short_stat_name(i), stat_amount(i, max)),
-                    SharedChipKey::StatMax(i),
+                    label,
+                    SharedChipKey::StatRange(i),
                 ));
             }
         }
-        for &idx in &shared.req_sets {
-            bar = bar.push(chip(
-                Some(icon(20 + idx, 15).into()),
-                format!("指定 {}", SETS[idx].1),
-                SharedChipKey::ReqSet(idx),
-            ));
+        if !shared.req_sets.is_empty() {
+            bar = bar.push(set_group("指定", &shared.req_sets, SharedChipKey::ReqSet));
         }
-        for &idx in &shared.excl_sets {
-            bar = bar.push(chip(
-                Some(icon(20 + idx, 15).into()),
-                format!("排除 {}", SETS[idx].1),
-                SharedChipKey::ExclSet(idx),
-            ));
+        if !shared.excl_sets.is_empty() {
+            bar = bar.push(set_group("排除", &shared.excl_sets, SharedChipKey::ExclSet));
         }
         for (slot, main) in shared.mains.iter().enumerate() {
             if let Some(idx) = *main {
@@ -3896,1443 +2747,8 @@ impl ShopBotApp {
     }
 }
 
+mod widgets;
+use widgets::{ConditionPopover, DragCardList, HoldUndoButton};
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ui::main_window::tests::test_renderer;
-    use iced::advanced::renderer::Headless;
-    use serde_json::json;
-
-    fn sample_inventory() -> Arc<Inventory> {
-        let slots = ["Weapon", "Helmet", "Armor", "Necklace", "Ring", "Boots"];
-        let mains = [
-            ("Attack", 500.),
-            ("Health", 2700.),
-            ("Defense", 300.),
-            ("CriticalHitDamagePercent", 65.),
-            ("AttackPercent", 60.),
-            ("Speed", 40.),
-        ];
-        let mut items = Vec::new();
-        for batch_idx in 0..3usize {
-            let set_name = match batch_idx {
-                0 => "SpeedSet",
-                1 => "CounterSet",
-                _ => "LifestealSet",
-            };
-            let owner = match batch_idx {
-                0 => "c1192",
-                1 => "c5089",
-                _ => "",
-            };
-            for (slot_idx, slot) in slots.iter().enumerate() {
-                let (main_type, main_val) = mains[slot_idx];
-                let subs = match slot_idx {
-                    3 => json!([
-                        { "type": "Speed", "value": 10. + batch_idx as f64 * 2. },
-                        { "type": "CriticalHitChancePercent", "value": 15. },
-                        { "type": "AttackPercent", "value": 16. },
-                        { "type": "HealthPercent", "value": 12. }
-                    ]),
-                    4 => json!([
-                        { "type": "Speed", "value": 10. + batch_idx as f64 * 2. },
-                        { "type": "CriticalHitChancePercent", "value": 15. },
-                        { "type": "CriticalHitDamagePercent", "value": 18. },
-                        { "type": "HealthPercent", "value": 14. }
-                    ]),
-                    5 => json!([
-                        { "type": "CriticalHitChancePercent", "value": 15. },
-                        { "type": "CriticalHitDamagePercent", "value": 18. },
-                        { "type": "AttackPercent", "value": 16. },
-                        { "type": "DefensePercent", "value": 14. }
-                    ]),
-                    _ => json!([
-                        { "type": "Speed", "value": 10. + batch_idx as f64 * 2. },
-                        { "type": "CriticalHitChancePercent", "value": 15. },
-                        { "type": "CriticalHitDamagePercent", "value": 18. },
-                        { "type": "AttackPercent", "value": 16. }
-                    ]),
-                };
-                items.push(json!({
-                    "id": format!("item-{batch_idx}-{slot_idx}"),
-                    "ingameId": format!("ig-{batch_idx}-{slot_idx}"),
-                    "gear": slot,
-                    "set": set_name,
-                    "rank": "Epic",
-                    "level": 85,
-                    "enhance": 15,
-                    "equippedBy": owner,
-                    "main": { "type": main_type, "value": main_val + batch_idx as f64 * 2. },
-                    "substats": subs
-                }));
-            }
-        }
-        let doc = json!({
-            "heroes": [
-                { "id": "u1", "code": "c1192" },
-                { "id": "u2", "code": "c5089" },
-                { "id": "u3", "code": "c1161" }
-            ],
-            "items": items
-        });
-        Arc::new(
-            Inventory::from_export(
-                std::path::Path::new("batch-fixture.json"),
-                &serde_json::to_vec(&doc).unwrap(),
-                &doc,
-            )
-            .unwrap()
-            .unwrap(),
-        )
-    }
-
-    fn setup_batch_app() -> ShopBotApp {
-        let mut app = ShopBotApp::default();
-        app.fitting.catalog = Some(Arc::new(Catalog::embedded().unwrap()));
-        app.fitting.inventory = Some(sample_inventory());
-        app.fitting.hero = "c1192".into();
-        app.fitting.sync_instance(None);
-        app.fitting.load_pref_for_current();
-        app
-    }
-
-    #[test]
-    fn batch_preview_counts_live_owners_and_distinguishes_crit_gaps() {
-        let mut app = setup_batch_app();
-        let state = &mut app.fitting;
-        let hero = state.batch_hero("c1192").unwrap();
-        let mut goal = Goal::default();
-        let mut plan = gear::solve(state.inventory.as_ref().unwrap(), &hero, &goal)
-            .unwrap()
-            .remove(0);
-        plan.stats[4] = 100.;
-        plan.overflow.crit_rate = 5.;
-        plan.stats[5] = 310.;
-        plan.overflow.crit_damage = 0.;
-        let gaps = state.batch_hero_gaps(&hero, &goal, Some(&plan));
-        assert_eq!(gaps[4].unwrap().kind, GapKind::Overflow);
-        assert_eq!(gaps[4].unwrap().diff, 5.);
-        assert!(gaps[5].is_none());
-        plan.stats[5] = 350.;
-        assert!(state.batch_hero_gaps(&hero, &goal, Some(&plan))[5].is_none());
-        plan.overflow.crit_damage = 3.;
-        let excess = state.batch_hero_gaps(&hero, &goal, Some(&plan))[5].unwrap();
-        assert_eq!(excess.kind, GapKind::Overflow);
-        assert_eq!(excess.diff, 3.);
-        plan.stats[5] = 310.;
-        plan.overflow.crit_damage = 0.;
-        goal.minimum[5] = 300.;
-        assert!(state.batch_hero_gaps(&hero, &goal, Some(&plan))[5].is_none());
-        goal.minimum[5] = 320.;
-        let gap = state.batch_hero_gaps(&hero, &goal, Some(&plan))[5].unwrap();
-        assert_eq!(gap.kind, GapKind::Personal);
-        assert_eq!(gap.diff, -10.);
-
-        let inventory = Arc::make_mut(state.inventory.as_mut().unwrap());
-        for (i, piece) in plan.pieces.iter().enumerate() {
-            let live = inventory
-                .items
-                .iter_mut()
-                .find(|p| p.id == piece.id && p.slot == piece.slot)
-                .unwrap();
-            live.owner = match i {
-                0 => String::new(),
-                1 => "c5089".to_owned(),
-                _ => hero.id.clone(),
-            };
-        }
-        state.batch.order.push(hero.id.clone());
-        state.batch.results.insert(hero.id, Arc::new(plan));
-        let (summary, rows) = state.batch_rows();
-        assert_eq!(rows[0].changes, Some((2, 1)));
-        assert_eq!((summary.changed, summary.borrowed), (2, 1));
-        state.batch.search = "不匹配任何英雄".into();
-        let (summary, rows) = state.batch_rows();
-        assert!(rows.is_empty());
-        assert_eq!((summary.changed, summary.borrowed), (2, 1));
-    }
-
-    #[test]
-    fn locked_single_is_blocked_and_individual_refresh_keeps_other_edits_pending() {
-        let mut app = setup_batch_app();
-        let id = "c1192".to_owned();
-        app.fitting.batch.active = true;
-        app.fitting.batch.order = vec![id.clone(), "c5089".into()];
-        app.fitting.batch.locked.insert(id.clone());
-        let revision = app.fitting.revision;
-        let _ = app.run_batch_solve_for(id.clone());
-        assert_eq!(revision, app.fitting.revision);
-        assert!(!app.fitting.running);
-        assert!(app.fitting.batch.undo_stack.is_empty());
-        app.fitting.batch.locked.clear();
-        app.fitting
-            .batch
-            .pending_heroes
-            .extend(app.fitting.batch.order.clone());
-        let hero = app.fitting.batch_hero(&id).unwrap();
-        let plan = gear::solve(
-            app.fitting.inventory.as_ref().unwrap(),
-            &hero,
-            &Goal::default(),
-        )
-        .unwrap()
-        .remove(0);
-        app.fitting.running = true;
-        let _ = app.gear_event(Event::BatchSingleReady(revision, id.clone(), Ok(plan)));
-        assert!(!app.fitting.batch.pending_heroes.contains(&id));
-        assert!(app.fitting.batch.needs_solve());
-        let _ = app.gear_event(Event::Batch(Command::ToggleLock(id.clone())));
-        assert!(app.fitting.batch.locked.contains(&id));
-        let _ = app.gear_event(Event::Batch(Command::Undo));
-        assert!(!app.fitting.batch.locked.contains(&id));
-        assert!(app.fitting.batch.needs_solve());
-    }
-
-    #[test]
-    fn batch_condition_draft_is_atomic_and_respects_individual_overrides() {
-        let mut app = setup_batch_app();
-        app.fitting.batch.active = true;
-        let id = "c1192";
-        app.fitting.batch.order = vec![id.to_owned()];
-        app.fitting.batch.mark_override(id, OverrideField::Min(0));
-        let before = app.fitting.revision;
-        for cmd in [
-            Command::SetAddCondition(true),
-            Command::DraftValue(3, false, "220".into()),
-            Command::DraftValue(3, true, "200".into()),
-            Command::DraftKind(ConditionKind::Main),
-            Command::ToggleDraft(OverrideField::MainStat(0), 5),
-            Command::ToggleDraft(OverrideField::MainStat(1), 8),
-            Command::ToggleDraft(OverrideField::MainStat(2), 3),
-            Command::ToggleDraft(OverrideField::ReqSet, 3),
-            Command::ToggleDraft(OverrideField::ReqSet, 13),
-            Command::ToggleDraft(OverrideField::ReqSet, 4),
-            Command::ToggleDraft(OverrideField::ExclSet, 3),
-            Command::ToggleDraft(OverrideField::ExclSet, 8),
-            Command::ToggleDraft(OverrideField::ArtifactLevel, 27),
-            Command::ToggleDraft(OverrideField::ImprintGrade, 6),
-            Command::ApplyDraftCondition,
-        ] {
-            let _ = app.gear_event(Event::Batch(cmd));
-        }
-        assert_eq!(app.fitting.revision, before);
-        assert!(!app.fitting.batch.shared.has_any());
-        let _ = app.gear_event(Event::Batch(Command::DraftValue(3, true, "250".into())));
-        let _ = app.gear_event(Event::Batch(Command::ApplyDraftCondition));
-        assert_eq!(app.fitting.revision, before + 1);
-        assert!(app.fitting.batch.has_override(id, OverrideField::Min(0)));
-        let goal = app.fitting.batch_effective_goal(id);
-        assert_eq!((goal.minimum[3], goal.maximum[3]), (220., Some(250.)));
-        assert_eq!(
-            goal.main_stats,
-            [5, 8, 3].map(|i| Some(gear::ATTRS[i].to_owned()))
-        );
-        assert_eq!(goal.sets, [SETS[3].0, SETS[13].0]);
-        assert!(goal.excluded_sets.iter().any(|s| s == SETS[8].0));
-        assert_eq!(goal.accessories.level, Some(27));
-        assert_eq!(goal.imprint.unwrap().grade, 6);
-        let _ = app.gear_event(Event::Batch(Command::Undo));
-        assert!(!app.fitting.batch.shared.has_any());
-    }
-
-    #[test]
-    fn invalid_batch_condition_keeps_history_and_revision() {
-        let mut app = setup_batch_app();
-        let before = app.fitting.revision;
-        let history = app.fitting.batch.undo_stack.len();
-        for key in [
-            OverrideField::MainStat(2),
-            OverrideField::ReqSet,
-            OverrideField::ExclSet,
-        ] {
-            let _ = app.gear_event(Event::Batch(Command::ToggleDraft(key, usize::MAX)));
-        }
-        assert_eq!(app.fitting.revision, before);
-        assert_eq!(app.fitting.batch.undo_stack.len(), history);
-    }
-
-    struct DragScrollHarness {
-        root: Element<'static, Message>,
-        tree: iced::advanced::widget::Tree,
-        node: iced::advanced::layout::Node,
-        renderer: iced::Renderer,
-        size: Size,
-        top_y: f32,
-        view_h: f32,
-        max_scroll: f32,
-        now: Instant,
-    }
-
-    struct ApplyDelta(f32);
-    impl iced::advanced::widget::operation::Operation for ApplyDelta {
-        fn traverse(
-            &mut self,
-            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::operation::Operation),
-        ) {
-            operate(self);
-        }
-        fn scrollable(
-            &mut self,
-            id: Option<&iced::advanced::widget::Id>,
-            bounds: iced::Rectangle,
-            content: iced::Rectangle,
-            _: Vector,
-            state: &mut dyn iced::advanced::widget::operation::scrollable::Scrollable,
-        ) {
-            if id == Some(&iced::advanced::widget::Id::new(BATCH_LIST_ID)) {
-                state.scroll_by(
-                    iced::advanced::widget::operation::scrollable::AbsoluteOffset {
-                        x: 0.0,
-                        y: self.0,
-                    },
-                    bounds,
-                    content,
-                );
-            }
-        }
-    }
-
-    impl DragScrollHarness {
-        fn new(top_y: f32, view_h: f32) -> Self {
-            let count = 20;
-            let card_h = 100.0_f32;
-            let spacing = CARD_GAP;
-            let size = Size::new(520., (top_y + view_h + 60.0).max(480.));
-            let list = Element::new(DragCardList::new(
-                (0..count)
-                    .map(|i| {
-                        container(text(format!("hero-{i}")).size(12))
-                            .height(card_h)
-                            .width(Length::Fill)
-                            .into()
-                    })
-                    .collect(),
-                (0..count).map(|i| format!("id-{i}")).collect(),
-                true,
-                false,
-            ));
-            let mut root: Element<'static, Message> = iced::widget::column![
-                iced::widget::space().height(Length::Fixed(top_y)),
-                scrollable(list)
-                    .id(BATCH_LIST_ID)
-                    .direction(scrollable::Direction::Vertical(slim_scrollbar()))
-                    .height(Length::Fixed(view_h)),
-            ]
-            .width(Length::Fixed(size.width))
-            .height(Length::Fixed(size.height))
-            .into();
-            let mut tree = iced::advanced::widget::Tree::new(&root);
-            let renderer = test_renderer();
-            let limits = iced::advanced::layout::Limits::new(Size::ZERO, size);
-            let node = root.as_widget_mut().layout(&mut tree, &renderer, &limits);
-            Self {
-                root,
-                tree,
-                node,
-                renderer,
-                size,
-                top_y,
-                view_h,
-                max_scroll: count as f32 * (card_h + spacing) - view_h,
-                now: Instant::now(),
-            }
-        }
-
-        fn relayout(&mut self) {
-            let limits = iced::advanced::layout::Limits::new(Size::ZERO, self.size);
-            self.node = self
-                .root
-                .as_widget_mut()
-                .layout(&mut self.tree, &self.renderer, &limits);
-        }
-
-        fn event(&mut self, ev: &iced::Event, screen_cursor: Point) -> Vec<Message> {
-            let mut out = Vec::new();
-            {
-                let mut shell = iced::advanced::Shell::new(&mut out);
-                self.root.as_widget_mut().update(
-                    &mut self.tree,
-                    ev,
-                    iced::advanced::Layout::new(&self.node),
-                    mouse::Cursor::Available(screen_cursor),
-                    &self.renderer,
-                    &mut iced::advanced::clipboard::Null,
-                    &mut shell,
-                    &iced::Rectangle::with_size(self.size),
-                );
-            }
-            let mut delta = 0.0_f32;
-            out.retain(|m| match m {
-                Message::Gear(Event::Batch(Command::AutoScroll(v))) => {
-                    delta += v;
-                    false
-                }
-                _ => true,
-            });
-            if delta.abs() > 0.0 {
-                self.root.as_widget_mut().operate(
-                    &mut self.tree,
-                    iced::advanced::Layout::new(&self.node),
-                    &self.renderer,
-                    &mut ApplyDelta(delta),
-                );
-            }
-            out
-        }
-
-        fn frame(&mut self, screen_cursor: Point) -> Vec<Message> {
-            self.now += Duration::from_millis(16);
-            let mut msgs = self.event(
-                &iced::Event::Mouse(mouse::Event::CursorMoved {
-                    position: screen_cursor,
-                }),
-                screen_cursor,
-            );
-            msgs.extend(self.event(
-                &iced::Event::Window(window::Event::RedrawRequested(self.now)),
-                screen_cursor,
-            ));
-            msgs
-        }
-
-        fn press(&mut self, screen_cursor: Point) {
-            self.event(
-                &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                screen_cursor,
-            );
-        }
-
-        fn release(&mut self, screen_cursor: Point) -> Vec<Message> {
-            let msgs = self.event(
-                &iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-                screen_cursor,
-            );
-            self.relayout();
-            msgs
-        }
-    }
-
-    fn reorders(msgs: Vec<Message>) -> Vec<(String, usize)> {
-        msgs.into_iter()
-            .filter_map(|m| match m {
-                Message::Gear(Event::Batch(Command::ReorderHero(id, target))) => Some((id, target)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn drag_autoscroll_reaches_bottom_and_top_past_viewport_edges() {
-        // 场景 A：列表上方有 260px 顶栏，按住第 1 张卡向下拖出列表下边界，自动滚动必须到底并把首卡移到最后。
-        let mut h = DragScrollHarness::new(260.0, 340.0);
-        h.press(Point::new(120., 290.));
-        for i in 1..=10 {
-            h.frame(Point::new(120., 290. + i as f32 * 14.));
-        }
-        let outside_bottom = 260.0 + 340.0 + 30.0;
-        for _ in 0..300 {
-            h.frame(Point::new(120., outside_bottom));
-        }
-        let bottom = reorders(h.release(Point::new(120., outside_bottom)));
-        assert_eq!(
-            bottom,
-            vec![("id-0".to_owned(), 19)],
-            "向下越界拖拽必须滚到底并把第 1 张移到第 20 位"
-        );
-
-        // 场景 B：列表已经在底部，按住末张卡向上拖出列表上边界，自动滚动必须回到顶部并把末卡移到首位。
-        // 重新建一个滚到底部的环境，按下最后一卡（内容 y=2014..2114，屏幕 y = 2014 - max_scroll + 260）。
-        let mut h2 = DragScrollHarness::new(260.0, 340.0);
-        // 先滚到底部
-        h2.root.as_widget_mut().operate(
-            &mut h2.tree,
-            iced::advanced::Layout::new(&h2.node),
-            &h2.renderer,
-            &mut ApplyDelta(h2.max_scroll),
-        );
-        h2.relayout();
-        let last_screen_y = 19.0 * 106.0 - h2.max_scroll + h2.top_y + 50.0;
-        assert!(last_screen_y > h2.top_y && last_screen_y < h2.top_y + h2.view_h);
-        h2.press(Point::new(120., last_screen_y));
-        for i in 1..=10 {
-            h2.frame(Point::new(120., last_screen_y - i as f32 * 14.));
-        }
-        let outside_top = 260.0 - 30.0;
-        for _ in 0..300 {
-            h2.frame(Point::new(120., outside_top));
-        }
-        let top = reorders(h2.release(Point::new(120., outside_top)));
-        assert_eq!(
-            top,
-            vec![("id-19".to_owned(), 0)],
-            "向上越界拖拽必须回到顶部并把末卡移到第 1 位"
-        );
-
-        // 场景 C：列表紧贴窗口顶部（top_y = 0）时向下拖动同样能到底。
-        let mut h3 = DragScrollHarness::new(0.0, 300.0);
-        h3.press(Point::new(120., 30.));
-        for i in 1..=10 {
-            h3.frame(Point::new(120., 30. + i as f32 * 14.));
-        }
-        for _ in 0..300 {
-            h3.frame(Point::new(120., 300.0 - 8.0)); // 仍在框内，仅贴近边缘
-        }
-        let bottom_inset = reorders(h3.release(Point::new(120., 292.0)));
-        assert_eq!(
-            bottom_inset,
-            vec![("id-0".to_owned(), 19)],
-            "光标停在底边边缘区内也应自动滚到底"
-        );
-    }
-
-    #[test]
-    fn batch_changes_invalidate_pending_results_and_restore_dirty_state() {
-        let mut app = setup_batch_app();
-        app.fitting.batch.active = true;
-        app.fitting.batch.order = vec!["c1192".into(), "c5089".into()];
-        app.fitting.batch.dirty = true;
-        let revision = app.fitting.revision;
-        let _ = app.batch_event(Command::SetTri(TriField::Borrow, true));
-        assert_ne!(app.fitting.revision, revision);
-        let _ = app.batch_event(Command::Undo);
-        assert!(app.fitting.batch.dirty);
-        app.fitting.applied = Some(Goal::default());
-        app.fitting.batch.selected_hero = Some("c5089".into());
-        let _ = app.batch_event(Command::Exit);
-        assert_eq!(app.fitting.hero, "c5089");
-        assert!(app.fitting.applied.is_none());
-    }
-
-    #[test]
-    fn pref_write_failure_reverts_the_visible_goal_without_overwriting_disk() {
-        let mut app = setup_batch_app();
-        let path = std::env::temp_dir().join(format!(
-            "e7-pref-write-failure-{}-{}.json",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(&path, b"{").unwrap();
-        app.fitting.prefs = gear::prefs::HeroPrefStore::load_from(path.clone());
-        let _ = app.gear_event(Event::Minimum(3, "247".into()));
-        assert!(app.fitting.inputs[3].is_empty());
-        assert_eq!(app.fitting.hero_pref("c1192", None).minimum[3], 0.);
-        assert_eq!(std::fs::read(&path).unwrap(), b"{");
-        assert!(
-            app.fitting
-                .notices
-                .iter()
-                .any(|n| n.kind == Notice::Failure)
-        );
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn single_and_batch_share_prefs_silent_undo_and_hold_reset_all() {
-        let mut app = setup_batch_app();
-
-        let _ = app.gear_event(Event::Minimum(3, "215".into()));
-        assert_eq!(app.fitting.hero_pref("c1192", None).minimum[3], 215.);
-
-        let _ = app.gear_event(Event::Hero("c5089".into()));
-        assert!(app.fitting.inputs[3].is_empty());
-        let _ = app.gear_event(Event::Hero("c1192".into()));
-        assert_eq!(app.fitting.inputs[3], "215");
-
-        app.fitting.batch.active = true;
-        app.fitting.batch.order = vec!["c1192".into(), "c5089".into()];
-        let _ = app.gear_event(Event::Batch(Command::SetTri(TriField::Borrow, true)));
-        assert_eq!(app.fitting.batch.shared.borrow, TriState::On);
-
-        let _ = app.gear_event(Event::Batch(Command::SetAddCondition(true)));
-        let _ = app.gear_event(Event::Batch(Command::DraftValue(3, false, "200".into())));
-        let _ = app.gear_event(Event::Batch(Command::ApplyDraftCondition));
-        assert_eq!(app.fitting.batch_effective_goal("c1192").minimum[3], 200.);
-        assert_eq!(app.fitting.batch_effective_goal("c5089").minimum[3], 200.);
-
-        let _ = app.gear_event(Event::Batch(Command::OpenRefine("c5089".into(), Some(3))));
-        assert_eq!(app.panel, Some(Panel::BatchRefine));
-        let _ = app.gear_event(Event::Minimum(3, "265".into()));
-        assert_eq!(app.fitting.batch_effective_goal("c5089").minimum[3], 265.);
-        assert_eq!(app.fitting.hero_pref("c5089", None).minimum[3], 265.);
-
-        // 单步静默撤销，不弹提示
-        let notices_before = app.fitting.notices.len();
-        let _ = app.gear_event(Event::Batch(Command::Undo));
-        assert_eq!(app.fitting.hero_pref("c5089", None).minimum[3], 0.);
-        assert_eq!(app.fitting.notices.len(), notices_before);
-
-        // 长按一键重置全部历史步骤
-        assert!(!app.fitting.batch.undo_stack.is_empty());
-        let _ = app.gear_event(Event::Batch(Command::ResetAllUndo));
-        assert!(app.fitting.batch.undo_stack.is_empty());
-        assert_eq!(app.fitting.batch.shared.borrow, TriState::Each);
-        assert_eq!(app.fitting.batch.shared.stat_min[3], None);
-    }
-
-    #[test]
-    fn later_single_edit_cannot_be_rolled_back_by_last_batch() {
-        let mut app = setup_batch_app();
-        app.fitting.batch.active = true;
-        let _ = app.gear_event(Event::Batch(Command::SetTri(TriField::Borrow, true)));
-        assert!(!app.fitting.batch.undo_stack.is_empty());
-        let _ = app.gear_event(Event::Batch(Command::Exit));
-        let _ = app.gear_event(Event::Minimum(3, "247".into()));
-        let _ = app.gear_event(Event::Batch(Command::ResetAllUndo));
-        assert_eq!(app.fitting.hero_pref("c1192", None).minimum[3], 247.);
-    }
-
-    #[test]
-    fn sort_filter_and_drag_reorder_preserve_consistency() {
-        let mut app = setup_batch_app();
-        app.fitting.batch.active = true;
-        app.fitting.batch.order = vec!["c1192".into(), "c5089".into(), "c1161".into()];
-
-        let make_plan = |spd: f64| Build {
-            stats: [3500., 14000., 1100., spd, 100., 260., 20., 10., 3.],
-            overflow: Default::default(),
-            accessories: Default::default(),
-            imprint: None,
-            score: 88.,
-            score_detail: String::new(),
-            sets: vec!["速度".into()],
-            pieces: vec![],
-            approximate: false,
-        };
-        app.fitting
-            .batch
-            .results
-            .insert("c1192".into(), Arc::new(make_plan(212.)));
-        app.fitting
-            .batch
-            .results
-            .insert("c5089".into(), Arc::new(make_plan(267.)));
-        app.fitting
-            .batch
-            .results
-            .insert("c1161".into(), Arc::new(make_plan(185.)));
-
-        let _ = app.gear_event(Event::Hero("c5089".into()));
-        let _ = app.gear_event(Event::Minimum(3, "270".into()));
-        let _ = app.gear_event(Event::Hero("c1161".into()));
-        let _ = app.gear_event(Event::Minimum(3, "190".into()));
-
-        let _ = app.gear_event(Event::Batch(Command::Sort(3)));
-        let visible = app.fitting.batch_visible_entries();
-        assert_eq!(
-            visible,
-            vec![
-                (2, "c5089".to_owned()),
-                (1, "c1192".to_owned()),
-                (3, "c1161".to_owned()),
-            ]
-        );
-        assert_eq!(app.fitting.batch.order, vec!["c1192", "c5089", "c1161"]);
-
-        let _ = app.gear_event(Event::Batch(Command::Filter(FilterMode::Unmet)));
-        let _ = app.gear_event(Event::Batch(Command::OpenRefine("c5089".into(), Some(3))));
-        assert_eq!(app.fitting.batch.refine_nav, vec!["c5089", "c1161"]);
-        let _ = app.gear_event(Event::Batch(Command::StepRefine(1)));
-        assert_eq!(app.fitting.batch.refine_hero.as_deref(), Some("c1161"));
-
-        let _ = app.gear_event(Event::Batch(Command::Filter(FilterMode::All)));
-        let _ = app.gear_event(Event::Batch(Command::ResetSort));
-        let _ = app.gear_event(Event::Batch(Command::ReorderHero("c1161".into(), 0)));
-        assert_eq!(app.fitting.batch.order, vec!["c1161", "c1192", "c5089"]);
-
-        // 点击序号直接输入调序 + 输入相同序号不产生无效撤回记录
-        let undo_before = app.fitting.batch.undo_stack.len();
-        let _ = app.gear_event(Event::Batch(Command::StartPrioEdit("c5089".into(), 3)));
-        let _ = app.gear_event(Event::Batch(Command::PrioEditInput("3".into())));
-        let _ = app.gear_event(Event::Batch(Command::CommitPrioEdit));
-        assert_eq!(app.fitting.batch.order, vec!["c1161", "c1192", "c5089"]);
-        assert_eq!(app.fitting.batch.undo_stack.len(), undo_before);
-
-        let _ = app.gear_event(Event::Batch(Command::StartPrioEdit("c5089".into(), 3)));
-        let _ = app.gear_event(Event::Batch(Command::PrioEditInput("1".into())));
-        let _ = app.gear_event(Event::Batch(Command::CommitPrioEdit));
-        assert_eq!(app.fitting.batch.order, vec!["c5089", "c1161", "c1192"]);
-        assert_eq!(app.fitting.batch.undo_stack.len(), undo_before + 1);
-
-        // 从批量页点击「名单」时默认仅展示已选英雄且严格按优先级排序
-        let _ = app.gear_event(Event::Batch(Command::OpenPicker));
-        assert!(app.fitting.picker.batch);
-        assert!(app.fitting.picker.only_selected);
-        let picked_ids: Vec<String> = app
-            .compute_picker_results()
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        assert_eq!(picked_ids, vec!["c5089", "c1161", "c1192"]);
-    }
-
-    #[test]
-    fn locked_plan_is_preserved_and_single_solve_respects_reserved_gear() {
-        let catalog = Catalog::embedded().unwrap();
-        let inventory = sample_inventory();
-        let mut req = gear::roster::Request {
-            scope: gear::roster::Scope::Listed,
-            priority: vec!["c1192".into(), "c5089".into()],
-            pool_selected: true,
-            respect_goal_flags: true,
-            ..Default::default()
-        };
-        let first = req.run(&catalog, &inventory).unwrap();
-        assert_eq!(first.assigned.len(), 2);
-        let locked_plan = first.assigned[0].plan.clone();
-        let locked_ids: HashSet<String> = locked_plan.pieces.iter().map(|p| p.id.clone()).collect();
-
-        req.locked_plans.insert("c1192".into(), locked_plan);
-        let second = req.run(&catalog, &inventory).unwrap();
-        let a = second.assigned.iter().find(|e| e.hero == "c1192").unwrap();
-        let b = second.assigned.iter().find(|e| e.hero == "c5089").unwrap();
-        let a_ids: HashSet<String> = a.plan.pieces.iter().map(|p| p.id.clone()).collect();
-        let b_ids: HashSet<String> = b.plan.pieces.iter().map(|p| p.id.clone()).collect();
-        assert_eq!(a_ids, locked_ids);
-        req.locked_plans.insert("c5089".into(), a.plan.clone());
-        assert!(req.run(&catalog, &inventory).unwrap_err().contains("重复"));
-        req.locked_plans.get_mut("c5089").unwrap().pieces[0].id = "missing".into();
-        assert!(req.run(&catalog, &inventory).unwrap_err().contains("失效"));
-        assert!(a_ids.is_disjoint(&b_ids));
-
-        let batch_heroes = vec![
-            catalog.heroes["c1192"].clone(),
-            catalog.heroes["c5089"].clone(),
-        ];
-        let single = gear::roster::solve_single_in_batch(
-            &inventory,
-            &catalog.heroes["c5089"],
-            &Goal::default(),
-            &batch_heroes,
-            &a_ids,
-            true,
-        )
-        .unwrap();
-        let single_ids: HashSet<String> = single.pieces.iter().map(|p| p.id.clone()).collect();
-        assert_eq!(single_ids.len(), 6);
-        assert!(single_ids.is_disjoint(&a_ids));
-    }
-
-    #[test]
-    fn batch_page_renders_centered_stats_popover_and_toggles() {
-        use iced::advanced::{Layout, Renderer as _, layout, widget::Tree};
-        platform::install_cjk_font();
-        let mut renderer = test_renderer();
-        let mut app = setup_batch_app();
-        let catalog = app.fitting.catalog.clone().unwrap();
-        let inventory = app.fitting.inventory.clone().unwrap();
-
-        let req = gear::roster::Request {
-            scope: gear::roster::Scope::Listed,
-            priority: vec!["c1192".into(), "c5089".into(), "c1161".into()],
-            pool_selected: true,
-            respect_goal_flags: true,
-            ..Default::default()
-        };
-        let report = req.run(&catalog, &inventory).unwrap();
-        app.fitting.batch.active = true;
-        app.fitting.batch.order = vec!["c1192".into(), "c5089".into(), "c1161".into()];
-        app.fitting.batch.locked.insert("c1192".into());
-        app.fitting
-            .batch
-            .push_undo("示例撤回", app.fitting.prefs.snapshot());
-        app.fitting.source = Some(Source::library());
-        for entry in report.assigned {
-            app.fitting
-                .batch
-                .results
-                .insert(entry.hero, Arc::new(entry.plan));
-        }
-        let cur_spd = app.fitting.batch.results["c5089"].stats[3];
-        let _ = app.gear_event(Event::Hero("c5089".into()));
-        let _ = app.gear_event(Event::Minimum(
-            3,
-            format!("{}", (cur_spd + 5.).round() as u32),
-        ));
-
-        let mut draw_view =
-            |mut element: Element<'_, Message>, size: Size, hover_at: Option<Point>, name: &str| {
-                let mut tree = Tree::new(element.as_widget());
-                let node = element.as_widget_mut().layout(
-                    &mut tree,
-                    &renderer,
-                    &layout::Limits::new(Size::ZERO, size),
-                );
-                let bounds = node.bounds();
-                assert!(
-                    bounds.width <= size.width + 0.5 && bounds.height <= size.height + 0.5,
-                    "{name}: overflowed {bounds:?} > {size:?}"
-                );
-                let viewport = iced::Rectangle::with_size(size);
-                let mut messages = Vec::new();
-                let cursor = hover_at.map_or(
-                    iced::mouse::Cursor::Unavailable,
-                    iced::mouse::Cursor::Available,
-                );
-                if let Some(pos) = hover_at {
-                    element.as_widget_mut().update(
-                        &mut tree,
-                        &iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: pos }),
-                        Layout::new(&node),
-                        cursor,
-                        &renderer,
-                        &mut iced::advanced::clipboard::Null,
-                        &mut iced::advanced::Shell::new(&mut messages),
-                        &viewport,
-                    );
-                }
-                element.as_widget_mut().update(
-                    &mut tree,
-                    &iced::Event::Window(iced::window::Event::RedrawRequested(
-                        std::time::Instant::now(),
-                    )),
-                    Layout::new(&node),
-                    cursor,
-                    &renderer,
-                    &mut iced::advanced::clipboard::Null,
-                    &mut iced::advanced::Shell::new(&mut messages),
-                    &viewport,
-                );
-                renderer.reset(viewport);
-                element.as_widget().draw(
-                    &tree,
-                    &mut renderer,
-                    &epic::app_theme(),
-                    &Default::default(),
-                    Layout::new(&node),
-                    cursor,
-                    &viewport,
-                );
-                if let Some(mut ov) = element.as_widget_mut().overlay(
-                    &mut tree,
-                    Layout::new(&node),
-                    &renderer,
-                    &viewport,
-                    Vector::ZERO,
-                ) {
-                    let ov_node = ov.as_overlay_mut().layout(&renderer, size);
-                    ov.as_overlay().draw(
-                        &mut renderer,
-                        &epic::app_theme(),
-                        &Default::default(),
-                        Layout::new(&ov_node),
-                        cursor,
-                    );
-                }
-                let pixels = renderer.screenshot(
-                    Size::new(size.width as u32, size.height as u32),
-                    1.,
-                    epic::BG,
-                );
-                if let Some(dir) = std::env::var_os("E7_BATCH_RENDER_DIR") {
-                    let path = std::path::PathBuf::from(dir).join(format!("{name}.png"));
-                    let _ = std::fs::create_dir_all(path.parent().unwrap());
-                    ::image::RgbaImage::from_raw(size.width as u32, size.height as u32, pixels)
-                        .unwrap()
-                        .save(&path)
-                        .unwrap();
-                }
-            };
-
-        let check_alignment = |element: &mut Element<'_, Message>,
-                               renderer: &iced::Renderer,
-                               size: Size,
-                               tag: &str| {
-            let mut tree = Tree::new(element.as_widget());
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                renderer,
-                &layout::Limits::new(Size::ZERO, size),
-            );
-            // batch_page -> column![top_bar, shared_bar, header, list]
-            let header_row = &node.children()[2].children()[0];
-            let list_node = &node.children()[3];
-            let first_card_wrap = &list_node.children()[0].children()[0];
-            // card 可能是 stack![container(main_row), bar] 或直接 container(main_row)
-            let card_row = if first_card_wrap.children().len() == 2 {
-                &first_card_wrap.children()[0].children()[0]
-            } else {
-                &first_card_wrap.children()[0]
-            };
-            let h_stats = header_row.children()[2].children();
-            let c_stats = card_row.children()[2].children();
-            assert_eq!(h_stats.len(), 9, "{tag}: header stats count");
-            assert_eq!(c_stats.len(), 9, "{tag}: card stats count");
-            for (i, (h, c)) in h_stats.iter().zip(c_stats.iter()).enumerate() {
-                let hc = h.bounds().center_x();
-                let cc = c.bounds().center_x();
-                assert!(
-                    (hc - cc).abs() < 0.5,
-                    "{tag}: col {i} center mismatch header={hc:.2} card={cc:.2}"
-                );
-            }
-            let h_name_x = header_row.children()[0].children()[1].children()[0]
-                .bounds()
-                .x;
-            let c_name_x = card_row.children()[0].children()[1].children()[0].children()[1]
-                .bounds()
-                .x;
-            assert!(
-                (h_name_x - c_name_x).abs() < 0.5,
-                "{tag}: hero header x={h_name_x:.2} != hero name x={c_name_x:.2}"
-            );
-        };
-
-        let page_size = Size::new(1176., 690.);
-        {
-            let align_renderer = test_renderer();
-            let mut page = app.batch_page(page_size);
-            check_alignment(&mut page, &align_renderer, page_size, "3rows");
-        }
-        draw_view(
-            app.gear_layout(page_size),
-            page_size,
-            Some(Point::new(32., 246.)),
-            "batch-v6-main",
-        );
-
-        draw_view(
-            app.gear_layout(page_size),
-            page_size,
-            Some(Point::new(309., 185.)),
-            "batch-equipment-hover",
-        );
-        draw_view(
-            app.gear_layout(page_size),
-            page_size,
-            Some(Point::new(654., 185.)),
-            "batch-gap-hover",
-        );
-        draw_view(
-            app.gear_layout(Size::new(960., 600.)),
-            Size::new(960., 600.),
-            None,
-            "batch-compact",
-        );
-        // 16 人列表（触发悬浮滚动条 + 验证所有 9 列仍严格对齐居中 + 验证单行属性着色与蓝色锁定竖条）
-        let extra: Vec<String> = catalog
-            .heroes
-            .keys()
-            .filter(|id| !app.fitting.batch.order.contains(id))
-            .take(13)
-            .cloned()
-            .collect();
-        app.fitting.batch.order.extend(extra);
-        let plan_template = app.fitting.batch.results["c1192"].clone();
-        for id in app.fitting.batch.order.clone() {
-            app.fitting
-                .batch
-                .results
-                .entry(id)
-                .or_insert_with(|| plan_template.clone());
-        }
-        {
-            let align_renderer = test_renderer();
-            let mut page = app.batch_page(page_size);
-            check_alignment(&mut page, &align_renderer, page_size, "16rows-scroll");
-        }
-        draw_view(
-            app.gear_layout(page_size),
-            page_size,
-            Some(Point::new(32., 246.)),
-            "batch-v7-scroll16",
-        );
-
-        // 验证点击序号后仅当前行变为微型输入框，其余行保持纯净数字
-        let _ = app.gear_event(Event::Batch(Command::StartPrioEdit("c5089".into(), 2)));
-        draw_view(
-            app.gear_layout(page_size),
-            page_size,
-            None,
-            "batch-v7-prio-edit",
-        );
-        let _ = app.gear_event(Event::Batch(Command::CancelPrioEdit));
-
-        // 顺带离屏核验伤害计算页「还原状态」默认框与「机制」主题绿边框
-        app.fitting.batch.active = false;
-        app.fitting.hero = "c1189".into();
-        let _ = app.gear_event(Event::Range(range::Edit::Show(true)));
-        draw_view(
-            app.gear_conditions(false),
-            Size::new(460., 540.),
-            None,
-            "range-reset-idle",
-        );
-        let _ = app.gear_event(Event::Range(range::Edit::Stunned));
-        assert!(app.fitting.range.has_custom_fight());
-        draw_view(
-            app.gear_conditions(false),
-            Size::new(460., 540.),
-            None,
-            "range-reset-ready",
-        );
-        let _ = app.gear_event(Event::Range(range::Edit::ResetFight));
-        assert!(!app.fitting.range.has_custom_fight());
-        app.fitting.batch.active = true;
-
-        // 打开「优先顺序」下拉并模拟鼠标悬停在弹层内部空白上，验证：
-        // 1. 选中文字清晰可见；2. overlay.mouse_interaction 返回 Idle/Pointer，阻止 Tooltip 穿透。
-        {
-            let mut page = app.batch_page(page_size);
-            let mut tree = Tree::new(page.as_widget());
-            let node = page.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, page_size),
-            );
-            let sort_bounds = Layout::new(&node)
-                .children()
-                .nth(1)
-                .unwrap()
-                .children()
-                .next()
-                .unwrap()
-                .children()
-                .last()
-                .unwrap()
-                .children()
-                .last()
-                .unwrap()
-                .bounds();
-            let click_pos = sort_bounds.center();
-            let viewport = iced::Rectangle::with_size(page_size);
-            let mut messages = Vec::new();
-            page.as_widget_mut().update(
-                &mut tree,
-                &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-                Layout::new(&node),
-                iced::mouse::Cursor::Available(click_pos),
-                &renderer,
-                &mut iced::advanced::clipboard::Null,
-                &mut iced::advanced::Shell::new(&mut messages),
-                &viewport,
-            );
-            renderer.reset(viewport);
-            page.as_widget().draw(
-                &tree,
-                &mut renderer,
-                &epic::app_theme(),
-                &Default::default(),
-                Layout::new(&node),
-                iced::mouse::Cursor::Unavailable,
-                &viewport,
-            );
-            let mut ov = page
-                .as_widget_mut()
-                .overlay(
-                    &mut tree,
-                    Layout::new(&node),
-                    &renderer,
-                    &viewport,
-                    Vector::ZERO,
-                )
-                .expect("sort popup should open");
-            let ov_node = ov.as_overlay_mut().layout(&renderer, page_size);
-            // overlay::Nested/Group 可能包裹真实 Menu 节点，取最内层非全屏的菜单矩形
-            let mut menu_node = &ov_node;
-            while menu_node.bounds().width >= page_size.width - 1.0
-                && !menu_node.children().is_empty()
-            {
-                menu_node = &menu_node.children()[0];
-            }
-            let menu_bounds = menu_node.bounds();
-            // 鼠标位于弹层内部（即使在非按钮边缘空白）也必须返回非 None，屏蔽背后 Tooltip/悬停
-            let interaction = ov.as_overlay().mouse_interaction(
-                Layout::new(&ov_node),
-                iced::mouse::Cursor::Available(Point::new(
-                    menu_bounds.x + 2.0,
-                    menu_bounds.y + 2.0,
-                )),
-                &renderer,
-            );
-            assert_ne!(
-                interaction,
-                iced::mouse::Interaction::None,
-                "popup overlay must swallow cursor over empty space inside menu ({menu_bounds:?})"
-            );
-            // 推进两帧 RedrawRequested 让 motion::menu 完成展开，再截图核验菜单文字与底色
-            let t0 = std::time::Instant::now();
-            ov.as_overlay_mut().update(
-                &iced::Event::Window(iced::window::Event::RedrawRequested(t0)),
-                Layout::new(&ov_node),
-                iced::mouse::Cursor::Available(menu_bounds.center()),
-                &renderer,
-                &mut iced::advanced::clipboard::Null,
-                &mut iced::advanced::Shell::new(&mut messages),
-            );
-            ov.as_overlay_mut().update(
-                &iced::Event::Window(iced::window::Event::RedrawRequested(
-                    t0 + std::time::Duration::from_millis(250),
-                )),
-                Layout::new(&ov_node),
-                iced::mouse::Cursor::Available(menu_bounds.center()),
-                &renderer,
-                &mut iced::advanced::clipboard::Null,
-                &mut iced::advanced::Shell::new(&mut messages),
-            );
-            ov.as_overlay().draw(
-                &mut renderer,
-                &epic::app_theme(),
-                &Default::default(),
-                Layout::new(&ov_node),
-                iced::mouse::Cursor::Available(menu_bounds.center()),
-            );
-            if let Some(dir) = std::env::var_os("E7_BATCH_RENDER_DIR") {
-                let pixels = renderer.screenshot(
-                    Size::new(page_size.width as u32, page_size.height as u32),
-                    1.,
-                    epic::BG,
-                );
-                let path = std::path::PathBuf::from(dir).join("batch-v6-sort-menu.png");
-                let _ = std::fs::create_dir_all(path.parent().unwrap());
-                ::image::RgbaImage::from_raw(
-                    page_size.width as u32,
-                    page_size.height as u32,
-                    pixels,
-                )
-                .unwrap()
-                .save(&path)
-                .unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn refine_invalid_input_skips_undo_and_roster_edit_prunes_stale_state() {
-        let mut app = setup_batch_app();
-        app.fitting.batch.active = true;
-        app.fitting.batch.order = vec!["c1192".into(), "c5089".into()];
-        let _ = app.gear_event(Event::Batch(Command::OpenRefine("c1192".into(), None)));
-        let before = app.fitting.batch.undo_stack.len();
-
-        // 非数字输入被拒绝时，不得向撤销栈写入空步骤
-        let _ = app.gear_event(Event::Minimum(3, "240abc".into()));
-        assert_eq!(app.fitting.batch.undo_stack.len(), before);
-
-        // 合法输入才会记录一步撤销
-        let _ = app.gear_event(Event::Minimum(3, "240".into()));
-        assert_eq!(app.fitting.batch.undo_stack.len(), before + 1);
-        assert!(app.fitting.batch.pending_heroes.contains("c1192"));
-        assert!(app.fitting.batch.personal_overrides.contains_key("c1192"));
-
-        // 调整名单移除 c1192 后，应清理其残留覆写、待重算与序号编辑态
-        app.fitting.batch.editing_prio = Some(("c1192".into(), "1".into()));
-        app.fitting.running = true; // 阻止后台求解抢清状态，专门核验 enter_batch_with_ids 清理逻辑
-        let _ = app.enter_batch_with_ids(vec!["c5089".into()]);
-        assert!(!app.fitting.batch.personal_overrides.contains_key("c1192"));
-        assert!(!app.fitting.batch.pending_heroes.contains("c1192"));
-        assert!(app.fitting.batch.editing_prio.is_none());
-        assert!(app.fitting.batch.refine_hero.is_none());
-        assert!(app.panel.is_none());
-    }
-
-    #[test]
-    fn batch_condition_tabs_keep_identical_geometry() {
-        use iced::advanced::Renderer as _;
-        platform::install_cjk_font();
-        let mut renderer = test_renderer();
-        let mut app = setup_batch_app();
-        let draft = &mut app.fitting.batch.draft;
-        draft.stat_min[0] = Some(3500.);
-        draft.stat_max[0] = Some(4200.);
-        draft.stat_min[3] = Some(220.);
-        draft.mains = [Some(5), Some(8), Some(3)];
-        draft.req_sets = vec![3, 13];
-        draft.excl_sets = vec![8, 15];
-        draft.artifact_level = Some(30);
-        draft.imprint_grade = Some(6);
-        let mut baseline = None;
-        for kind in [
-            ConditionKind::Range,
-            ConditionKind::ReqSet,
-            ConditionKind::ExclSet,
-            ConditionKind::Main,
-            ConditionKind::Growth,
-        ] {
-            app.fitting.batch.draft_kind = kind;
-            let mut menu = app.batch_condition_popover();
-            let mut tree = Tree::new(menu.as_widget());
-            // 靠近右下角，保证尺寸变化也会反映在浮层定位上。
-            let mut overlay = ConditionOverlay {
-                menu: &mut menu,
-                tree: &mut tree,
-                trigger: Rectangle {
-                    x: 1020.,
-                    y: 600.,
-                    width: 68.,
-                    height: 24.,
-                },
-                width: conditions::WIDTH,
-            };
-            let node = overlay.layout(&renderer, Size::new(1176., 690.));
-            assert_eq!(node.bounds().width, conditions::WIDTH);
-            let mut frame = &node;
-            while frame.children().len() == 1 {
-                frame = &frame.children()[0];
-            }
-            assert_eq!(frame.children().len(), 4);
-            let geometry = (
-                node.bounds(),
-                frame.children()[1].bounds(),
-                frame.children()[3].bounds(),
-            );
-            assert_eq!(*baseline.get_or_insert(geometry), geometry, "{kind:?}");
-            if let Some(dir) = std::env::var_os("E7_BATCH_RENDER_DIR") {
-                let size = Size::new(conditions::WIDTH, node.size().height.ceil());
-                let node = node.move_to(Point::ORIGIN);
-                let viewport = Rectangle::with_size(size);
-                menu.as_widget_mut().update(
-                    &mut tree,
-                    &iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
-                    Layout::new(&node),
-                    mouse::Cursor::Unavailable,
-                    &renderer,
-                    &mut iced::advanced::clipboard::Null,
-                    &mut Shell::new(&mut Vec::new()),
-                    &viewport,
-                );
-                renderer.reset(viewport);
-                menu.as_widget().draw(
-                    &tree,
-                    &mut renderer,
-                    &epic::app_theme(),
-                    &Default::default(),
-                    Layout::new(&node),
-                    mouse::Cursor::Unavailable,
-                    &viewport,
-                );
-                let pixels = renderer.screenshot(
-                    Size::new(size.width as u32, size.height as u32),
-                    1.,
-                    epic::BG,
-                );
-                let path = std::path::PathBuf::from(dir);
-                std::fs::create_dir_all(&path).unwrap();
-                ::image::RgbaImage::from_raw(size.width as u32, size.height as u32, pixels)
-                    .unwrap()
-                    .save(path.join(format!("{kind:?}.png")))
-                    .unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn condition_overlay_swallows_padding_click_and_prio_edit_commits_outside() {
-        use iced::advanced::{Layout, layout, widget::Tree};
-        let renderer = test_renderer();
-
-        // 1. +条件浮层内部空白处点击必须截获事件，防止穿透到底层英雄卡
-        let mut app = setup_batch_app();
-        app.fitting.batch.active = true;
-        app.fitting.batch.order = vec!["c1192".into(), "c5089".into()];
-        app.fitting.batch.adding_condition = true;
-        let size = Size::new(1176., 690.);
-        let viewport = iced::Rectangle::with_size(size);
-        let mut page = app.batch_page(size);
-        let mut tree = Tree::new(page.as_widget());
-        let node = page.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, size),
-        );
-        let mut ov = page
-            .as_widget_mut()
-            .overlay(
-                &mut tree,
-                Layout::new(&node),
-                &renderer,
-                &viewport,
-                Vector::ZERO,
-            )
-            .expect("condition overlay should be open");
-        let ov_node = ov.as_overlay_mut().layout(&renderer, size);
-        let mut pop_node = &ov_node;
-        while pop_node.bounds().width >= size.width - 1.0 && !pop_node.children().is_empty() {
-            pop_node = &pop_node.children()[0];
-        }
-        let pad_pos = Point::new(pop_node.bounds().x + 3.0, pop_node.bounds().y + 3.0);
-        let mut msgs = Vec::new();
-        {
-            let mut shell = iced::advanced::Shell::new(&mut msgs);
-            ov.as_overlay_mut().update(
-                &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-                Layout::new(&ov_node),
-                iced::mouse::Cursor::Available(pad_pos),
-                &renderer,
-                &mut iced::advanced::clipboard::Null,
-                &mut shell,
-            );
-            assert!(
-                shell.is_event_captured(),
-                "clicking padding inside condition popover must be captured"
-            );
-        }
-
-        // 2. 编辑序号时点击列表空白区域或列表外工具栏都能提交收起
-        let mut list: Element<'static, Message> = Element::new(DragCardList::new(
-            vec![
-                container(text("row-0").size(12))
-                    .height(50.)
-                    .width(Length::Fill)
-                    .into(),
-            ],
-            vec!["c1192".into()],
-            true,
-            true,
-        ));
-        let mut ltree = Tree::new(list.as_widget());
-        let lsize = Size::new(400., 300.);
-        let lnode = list.as_widget_mut().layout(
-            &mut ltree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, lsize),
-        );
-        let lvp = iced::Rectangle::new(Point::new(0., 0.), lsize);
-        let mut out_inside = Vec::new();
-        {
-            let mut shell = iced::advanced::Shell::new(&mut out_inside);
-            list.as_widget_mut().update(
-                &mut ltree,
-                &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-                Layout::new(&lnode),
-                iced::mouse::Cursor::Available(Point::new(100., 220.)),
-                &renderer,
-                &mut iced::advanced::clipboard::Null,
-                &mut shell,
-                &lvp,
-            );
-            assert!(shell.is_event_captured());
-        }
-        assert!(matches!(
-            out_inside.as_slice(),
-            [Message::Gear(Event::Batch(Command::CommitPrioEdit))]
-        ));
-
-        let mut out_outside = Vec::new();
-        {
-            let mut shell = iced::advanced::Shell::new(&mut out_outside);
-            list.as_widget_mut().update(
-                &mut ltree,
-                &iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-                Layout::new(&lnode),
-                iced::mouse::Cursor::Available(Point::new(100., 350.)),
-                &renderer,
-                &mut iced::advanced::clipboard::Null,
-                &mut shell,
-                &lvp,
-            );
-            assert!(
-                !shell.is_event_captured(),
-                "outside-viewport click should commit edit without blocking toolbar buttons"
-            );
-        }
-        assert!(matches!(
-            out_outside.as_slice(),
-            [Message::Gear(Event::Batch(Command::CommitPrioEdit))]
-        ));
-    }
-
-    #[test]
-    fn single_solve_respects_skipped_hero_equipped_gear() {
-        let catalog = Catalog::embedded().unwrap();
-        let inventory = sample_inventory();
-        // c5089 在本批中未分配方案（skipped），未纳入 batch_heroes；
-        // c1192 在不借装下单独重算，只能使用自身装备或未佩戴装备，不能抢走 c5089 的现穿件。
-        let goal = Goal {
-            include_equipped: false,
-            ..Default::default()
-        };
-        let batch_heroes = vec![catalog.heroes["c1192"].clone()];
-        let plan = gear::roster::solve_single_in_batch(
-            &inventory,
-            &catalog.heroes["c1192"],
-            &goal,
-            &batch_heroes,
-            &HashSet::new(),
-            true,
-        )
-        .unwrap();
-        assert!(
-            plan.pieces.iter().all(|p| p.owner != "c5089"),
-            "single solve must not steal equipped pieces from skipped batch heroes"
-        );
-    }
-
-    #[test]
-    fn batch_regression_guards_single_err_imprint_team_session_reset_and_remove_override() {
-        let mut app = setup_batch_app();
-        let id = "c1192".to_owned();
-
-        // 1. 单独配装失败时同样清掉 pending_heroes，避免一键穿戴永久被禁用。
-        app.fitting.batch.active = true;
-        app.fitting.batch.order = vec![id.clone(), "c5089".into()];
-        app.fitting.batch.pending_heroes.insert(id.clone());
-        let rev = app.fitting.revision;
-        app.fitting.running = true;
-        let _ = app.gear_event(Event::BatchSingleReady(
-            rev,
-            id.clone(),
-            Err("无可用方案".into()),
-        ));
-        assert!(!app.fitting.batch.pending_heroes.contains(&id));
-        assert!(!app.fitting.batch.needs_solve());
-        assert_eq!(
-            app.fitting.batch.skipped.get(&id).map(String::as_str),
-            Some("无可用方案")
-        );
-
-        // 2. 共同刻印等级保留导入的群阵类型，不强制翻成自身刻印。
-        let doc = json!({
-            "heroes": [
-                {"code": &id, "imprint": {"type": "team", "grade": "S"}},
-                {"code": "c5089"}
-            ],
-            "items": []
-        });
-        let team_inv = Inventory::from_export(
-            std::path::Path::new("team-imprint.json"),
-            &serde_json::to_vec(&doc).unwrap(),
-            &doc,
-        )
-        .unwrap()
-        .unwrap();
-        let inv = Arc::make_mut(app.fitting.inventory.as_mut().unwrap());
-        inv.worn = team_inv.worn;
-        app.fitting.batch.shared.imprint_grade = Some(7);
-        let eff = app.fitting.batch_effective_goal(&id);
-        assert_eq!(
-            eff.imprint,
-            Some(ImprintChoice {
-                team: true,
-                grade: 7
-            })
-        );
-
-        // 3. RemoveCondition 同步清理对应个人覆写，ClearFilters 同时清筛选与搜索。
-        app.fitting.batch.shared.req_sets = vec![3, 4];
-        app.fitting.batch.mark_override(&id, OverrideField::ReqSet);
-        let _ = app.batch_event(Command::RemoveCondition(SharedChipKey::ReqSet(4)));
-        assert!(!app.fitting.batch.has_override(&id, OverrideField::ReqSet));
-        app.fitting.batch.filter = FilterMode::Unmet;
-        app.fitting.batch.search = "关键词".into();
-        let _ = app.batch_event(Command::ClearFilters);
-        assert_eq!(app.fitting.batch.filter, FilterMode::All);
-        assert!(app.fitting.batch.search.is_empty());
-
-        // 4. 退出批量后用新名单重新进入时，清空上一轮会话残留的撤销栈、共同条件与筛选。
-        app.fitting.batch.shared.stat_min[3] = Some(250.);
-        app.fitting.batch.filter = FilterMode::Locked;
-        app.fitting.batch.search = "残留".into();
-        assert!(!app.fitting.batch.undo_stack.is_empty());
-        let _ = app.batch_event(Command::Exit);
-        assert!(!app.fitting.batch.active);
-        let _ = app.enter_batch_with_ids(vec!["c5089".into()]);
-        assert!(app.fitting.batch.active);
-        assert!(app.fitting.batch.undo_stack.is_empty());
-        assert_eq!(app.fitting.batch.shared, SharedConditions::default());
-        assert_eq!(app.fitting.batch.filter, FilterMode::All);
-        assert!(app.fitting.batch.search.is_empty());
-    }
-}
+mod tests;

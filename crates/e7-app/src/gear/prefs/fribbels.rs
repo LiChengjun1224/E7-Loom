@@ -793,7 +793,12 @@ impl Row {
             if g.len() == 1
                 && let Some(i) = set_index(&g[0])
             {
-                sets.push(i);
+                if gear::single_effect_set(i) && sets.contains(&i) {
+                    self.notes
+                        .push(format!("{}套不可叠加，已忽略重复项", SETS[i].1));
+                } else {
+                    sets.push(i);
+                }
             } else {
                 self.notes.push("跳过多选或未知套装组".into());
             }

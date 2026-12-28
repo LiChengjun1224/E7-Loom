@@ -76,10 +76,22 @@ pub enum SetPicker {
     Excluded,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum Job {
+    Load,
+    Catalog,
+    CheckApp,
+    Download,
+    Source(u64),
+    Capture,
+    Cloud,
+    Solve(u64),
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     Library(library::Command),
-    Failed,
+    Failed(Job),
     Load,
     Loaded(Result<Arc<Catalog>, String>),
     Check(bool),
@@ -98,7 +110,12 @@ pub enum Event {
     DefaultSource,
     File(Option<PathBuf>),
     Picked(u64, Option<PathBuf>),
-    Imported(u64, Source, Result<Option<Update>, String>),
+    Imported(
+        u64,
+        gear::sync::FailedExports,
+        Source,
+        Result<Option<Update>, String>,
+    ),
     SniffToggle,
     HotspotToggle,
     HotspotOpen,
@@ -147,6 +164,7 @@ pub enum Event {
     AssumeReforge(bool),
     ToggleReforgePreview(String),
     Strict(bool),
+    FullSets(bool),
     Useful(usize),
     Weight(usize, u8),
     Exclude(usize),
@@ -213,9 +231,11 @@ pub(super) struct Fitting {
     source: Option<Source>,
     stamp: Option<Stamp>,
     polling: bool,
+    failed_exports: gear::sync::FailedExports,
     request: u64,
     source_error: String,
     inventory: Option<Arc<Inventory>>,
+    equipment_index: std::cell::RefCell<gear::EquipmentIndex>,
     external_heroes: std::cell::OnceCell<Vec<String>>,
     inputs: [String; LABELS.len()],
     limits: [String; LABELS.len()],
@@ -235,6 +255,7 @@ pub(super) struct Fitting {
     assume_reforge: DefaultTrue,
     reforge_overrides: std::collections::HashSet<String>,
     strict: bool,
+    full_sets: bool,
     useful: Option<[bool; LABELS.len()]>,
     imprint: Option<ImprintChoice>,
     weights: [u8; LABELS.len()],
@@ -267,6 +288,7 @@ pub(super) struct Fitting {
     cloud_email: String,
     cloud_code: String,
     cloud_stage: cloud::Stage,
+    cloud_code_until: Option<Instant>,
     pub(super) cloud_confirm: bool,
     cloud_note: String,
     pub(super) reset_confirm: bool,
@@ -426,6 +448,7 @@ impl Fitting {
             include_equipped: self.include_equipped,
             only_current: !self.include_equipped,
             strict: self.strict,
+            full_sets: self.full_sets,
             assume_reforge: self.assume_reforge.0,
             useful: self.useful,
             weights: self.weights,
@@ -457,9 +480,14 @@ impl Fitting {
         self.polling = true;
         self.opening = manual || self.inventory.is_none() && self.source_error.is_empty();
         let previous = if manual { None } else { self.stamp.clone() };
-        background(move || {
-            let result = source.poll(previous.as_ref());
-            Event::Imported(request, source, result)
+        let mut failed = if manual {
+            Default::default()
+        } else {
+            std::mem::take(&mut self.failed_exports)
+        };
+        background(Job::Source(request), move || {
+            let result = source.poll_cached(previous.as_ref(), &mut failed);
+            Event::Imported(request, failed, source, result)
         })
     }
 
@@ -590,7 +618,7 @@ impl Fitting {
         let goal = self.goal();
         let analysis = self.analysis;
         let revision = self.revision;
-        background(move || {
+        background(Job::Solve(revision), move || {
             Event::Solved(
                 revision,
                 match analysis {
@@ -619,6 +647,7 @@ impl Fitting {
         self.accessories = Accessories::default();
         self.include_equipped = false;
         self.strict = false;
+        self.full_sets = false;
         self.assume_reforge = DefaultTrue(true);
         self.reforge_overrides.clear();
         self.useful = None;
@@ -695,7 +724,7 @@ impl Fitting {
         }
         let catalog = Arc::clone(catalog);
         self.checking = true;
-        background(move || {
+        background(Job::Catalog, move || {
             Event::Updated(
                 catalog
                     .update(path.as_deref())
@@ -725,10 +754,10 @@ fn ordered_sets(sets: &[Option<usize>; 3]) -> Vec<usize> {
     out
 }
 
-fn background(job: impl FnOnce() -> Event + Send + 'static) -> Task<Message> {
+fn background(kind: Job, job: impl FnOnce() -> Event + Send + 'static) -> Task<Message> {
     Task::perform(
         async move { tokio::task::spawn_blocking(job).await },
-        |result| Message::Gear(result.unwrap_or(Event::Failed)),
+        move |result| Message::Gear(result.unwrap_or(Event::Failed(kind))),
     )
 }
 
@@ -741,7 +770,7 @@ impl ShopBotApp {
         };
         let update_poll = if self.fitting.update_progress.is_some() {
             iced::time::every(Duration::from_millis(200)).map(|_| action(Event::UpdateTick))
-        } else if self.fitting.sniff.is_some() {
+        } else if self.page == Page::Gear && self.fitting.sniff.is_some() {
             iced::time::every(Duration::from_millis(400)).map(|_| action(Event::UpdateTick))
         } else {
             Subscription::none()
@@ -793,12 +822,18 @@ impl ShopBotApp {
         } else {
             Subscription::none()
         };
-        // 动画由控件按需刷新。仅在通知过期或补位结束时释放关联数据。
+        // 与通知共用单次唤醒，面板隐藏期间只保留截止时间。
+        let code_tick = if self.panel == Some(Panel::CloudSync) && self.fitting.cloud.is_none() {
+            self.fitting.next_code_tick(Instant::now())
+        } else {
+            None
+        };
         let deadline = self
             .fitting
             .notice_deadline()
             .into_iter()
             .chain(self.fitting.library.motion_deadline())
+            .chain(code_tick)
             .min();
         let cleanup = if let Some(deadline) = deadline {
             Subscription::run_with(deadline, |deadline| {
@@ -937,6 +972,7 @@ impl Fitting {
         self.include_equipped = goal.include_equipped;
         self.assume_reforge = DefaultTrue(goal.assume_reforge);
         self.strict = goal.strict;
+        self.full_sets = goal.full_sets;
         self.useful = goal.useful;
         if (gear::PLAN_LIMIT_MIN..=gear::PLAN_LIMIT_MAX).contains(&goal.plan_limit) {
             self.plan_limit = goal.plan_limit;

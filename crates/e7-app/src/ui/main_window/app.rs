@@ -544,6 +544,7 @@ impl ShopBotApp {
             "stats": if self.forge_mode {serde_json::json!(self.metrics)} else {serde_json::json!(self.stats)},
             "window_size": self.window_size,
             "last_error": self.last_error,
+            "cloud_requests": crate::gear::cloud::recent_requests(),
         })
         .to_string();
         Task::perform(
@@ -683,6 +684,17 @@ impl ShopBotApp {
     // 运行控制
     // -----------------------------------------------------------------
 
+    // 每轮持有独立共享对象，静默期内结束的旧急停线程只能看到旧状态。
+    pub(super) fn begin_run(&mut self, mode: &str) {
+        self.shared = Arc::new(Mutex::new(RunnerShared {
+            running: true,
+            mode: mode.into(),
+            logs: vec![LogLine::now(format!("开始运行（{mode}）。"))],
+            revision: self.synced_revision.wrapping_add(1),
+            ..Default::default()
+        }));
+    }
+
     pub(super) fn start(&mut self) {
         if self.is_running {
             return;
@@ -730,16 +742,7 @@ impl ShopBotApp {
         } else {
             "真实模式"
         };
-        {
-            let mut shared = self.shared.lock().expect("runner shared lock");
-            *shared = RunnerShared {
-                running: true,
-                mode: mode.into(),
-                logs: vec![LogLine::now(format!("开始运行（{mode}）。"))],
-                revision: shared.revision.wrapping_add(1),
-                ..Default::default()
-            };
-        }
+        self.begin_run(mode);
         self.is_running = true;
         self.mode = mode.into();
         self.status = "运行中".into();
@@ -847,9 +850,7 @@ impl ShopBotApp {
         }
         self.last_state = snapshot.last_state;
         self.logs.extend(snapshot.logs);
-        if self.logs.len() > MAX_LOG_LINES {
-            self.logs.drain(..self.logs.len() - MAX_LOG_LINES);
-        }
+        trim_logs(&mut self.logs);
         if !snapshot.mode.is_empty() {
             self.mode = snapshot.mode;
         }
@@ -893,10 +894,7 @@ impl ShopBotApp {
 
     pub(super) fn push_log(&mut self, message: String) {
         self.logs.push(LogLine::now(message));
-        if self.logs.len() > MAX_LOG_LINES {
-            let overflow = self.logs.len() - MAX_LOG_LINES;
-            self.logs.drain(0..overflow);
-        }
+        trim_logs(&mut self.logs);
     }
 
     pub(super) fn bind_window(&mut self, handle: Option<u64>) {
