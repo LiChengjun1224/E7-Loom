@@ -500,9 +500,10 @@ impl ShopBotApp {
             let min_widget = bound_input(false);
             let max_widget = bound_input(true);
             let focused_target = in_refine && state.batch.refine_focus_stat == Some(index);
-            // 被配装目标或个人有效属性排除时保留原权重，上下限仍是独立的硬约束。
+            // 仅在开启纯净时随有效属性隐藏权重滑块；被配装目标或机制禁用时始终显示已排除。
+            // 原权重保留不变，上下限仍是独立的硬约束。
             let weight: Element<'_, Message> =
-                if !allowed || (state.useful.is_some() && !useful[index]) {
+                if !allowed || (strict && hero.is_some() && !useful[index]) {
                     container(text("已排除").size(12).color(epic::SUBTLE))
                         .width(Length::FillPortion(3))
                         .height(21)

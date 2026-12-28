@@ -303,52 +303,79 @@ pub(super) fn table(
         .map(|p| objective(p.as_ref()))
         .unwrap_or_default();
     let active_limit = state.effective_plan_limit();
-    let title = if let Some(a) = analysis {
-        let scope = if state.plans.first().is_some_and(|p| p.approximate) {
-            "近似"
-        } else {
-            "完整枚举"
-        };
-        format!(
-            "{}前沿 · {scope} · {} / {}",
-            LABELS[a.axis],
-            state.selected + 1,
-            state.plans.len()
-        )
-    } else if state.plans.is_empty() {
-        format!("方案对比  ·  0 / {active_limit}")
-    } else {
-        format!(
-            "方案对比  ·  {} / {}",
-            state.selected + 1,
-            state.plans.len()
-        )
-    };
     let limit_invalid = !state.plan_limit_input.is_empty()
         && !state
             .plan_limit_input
             .parse::<usize>()
             .is_ok_and(|n| (gear::PLAN_LIMIT_MIN..=gear::PLAN_LIMIT_MAX).contains(&n));
-    let limit_row = row![
-        text("保留数").size(12).color(if limit_invalid {
-            epic::RED
-        } else {
-            epic::MUTED
-        }),
-        motion::input(
-            text_input(&active_limit.to_string(), state.plan_limit_display())
-                .on_input(|v| action(Event::PlanLimit(v)))
-                .size(12)
-                .padding([3, 5])
-                .width(42)
-                .style(epic::input_style)
-        ),
-    ]
-    .spacing(4)
-    .align_y(Center);
-    let limit_input: Element<'static, Message> = if limit_invalid {
+    let step_msg = |delta: i32| {
+        let next = (active_limit as isize + delta as isize)
+            .clamp(gear::PLAN_LIMIT_MIN as isize, gear::PLAN_LIMIT_MAX as isize)
+            as usize;
+        (next != active_limit).then(|| action(Event::PlanLimitStep(delta)))
+    };
+    let current_index = if state.plans.is_empty() {
+        0
+    } else {
+        state.selected + 1
+    };
+    let denom_input = motion::input(
+        text_input(&active_limit.to_string(), state.plan_limit_display())
+            .font(title_font())
+            .on_input(|v| action(Event::PlanLimit(v)))
+            .on_submit(action(Event::PlanLimitCommit))
+            .size(13)
+            .width(30)
+            .align_x(iced::alignment::Horizontal::Left)
+            .padding([3, 0])
+            .style(move |theme, status| {
+                let mut style = epic::input_style(theme, status);
+                let ink = if limit_invalid { epic::RED } else { epic::GOLD };
+                style.background = iced::Color::TRANSPARENT.into();
+                style.border = iced::Border::default()
+                    .width(0)
+                    .color(iced::Color::TRANSPARENT);
+                style.value = ink;
+                style.placeholder = ink;
+                style
+            }),
+    );
+    // 分子与分母输入框合并在同一个固定宽度的圆角框内，粗体 Y/X，分母绿色且可编辑并由 − / + 步进。
+    let fraction_box: Element<'static, Message> = container(
+        row![
+            text(format!("{current_index}/"))
+                .font(title_font())
+                .size(13)
+                .color(epic::TEXT)
+                .width(34)
+                .align_x(iced::alignment::Horizontal::Right),
+            denom_input,
+        ]
+        .spacing(1)
+        .align_y(Center),
+    )
+    .width(80)
+    .height(26)
+    .align_x(Center)
+    .align_y(Center)
+    .style(move |_| container::Style {
+        background: Some(iced::Color::from_rgb8(0x10, 0x17, 0x19).into()),
+        border: iced::Border::default()
+            .rounded(5)
+            .width(1)
+            .color(if limit_invalid {
+                epic::RED
+            } else {
+                iced::Color::from_rgb8(0x40, 0x54, 0x5a)
+            }),
+        ..Default::default()
+    })
+    .into();
+    let stepper =
+        range::controls::stepper_wrap("方案保留数", fraction_box, 26., step_msg(-5), step_msg(5));
+    let limit_control: Element<'static, Message> = if limit_invalid {
         tooltip(
-            limit_row,
+            stepper,
             text(format!(
                 "范围 {}–{}，当前沿用 {active_limit}",
                 gear::PLAN_LIMIT_MIN,
@@ -364,7 +391,21 @@ pub(super) fn table(
         .style(epic::well_style)
         .into()
     } else {
-        limit_row.into()
+        let hint = if state.plans.is_empty() {
+            format!(
+                "保留方案上限（{}–{}），点击分母输入或长按 −/+ 每次 ±5",
+                gear::PLAN_LIMIT_MIN,
+                gear::PLAN_LIMIT_MAX
+            )
+        } else {
+            format!(
+                "当前共 {} 个方案 · 保留上限 {active_limit}（{}–{}），点击分母输入或长按 −/+ 每次 ±5",
+                state.plans.len(),
+                gear::PLAN_LIMIT_MIN,
+                gear::PLAN_LIMIT_MAX
+            )
+        };
+        tip(stepper, hint, tooltip::Position::Top)
     };
     let can_undo = inventory.is_some_and(Inventory::can_undo);
     let bar_action = |label: &'static str, hint: Option<&'static str>, message: Option<Message>| {
@@ -384,8 +425,35 @@ pub(super) fn table(
             control.into()
         }
     };
-    let title_widget = text(title).font(title_font()).size(14).color(epic::TEXT);
-    let controls = row![title_widget, limit_input]
+    let title_widget: Element<'static, Message> = if let Some(a) = analysis {
+        let scope = if state.plans.first().is_some_and(|p| p.approximate) {
+            "近似"
+        } else {
+            "完整枚举"
+        };
+        text(format!(
+            "{}前沿 · {scope} · {} / {}",
+            LABELS[a.axis],
+            state.selected + 1,
+            state.plans.len()
+        ))
+        .font(title_font())
+        .size(14)
+        .color(epic::TEXT)
+        .into()
+    } else {
+        row![
+            text("方案对比")
+                .font(title_font())
+                .size(14)
+                .color(epic::TEXT),
+            limit_control,
+        ]
+        .spacing(10)
+        .align_y(Center)
+        .into()
+    };
+    let controls = row![title_widget]
         .extend((state.plans.len() > 1).then(|| {
             let keys = state
                 .sort

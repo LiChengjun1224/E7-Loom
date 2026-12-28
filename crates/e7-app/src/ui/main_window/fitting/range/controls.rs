@@ -199,20 +199,17 @@ pub(super) fn condition(
     .into()
 }
 
-pub(super) fn number_input<'a>(
+pub(in super::super) fn stepper_wrap(
     label: &'static str,
-    value: &'a str,
-    edit: fn(String) -> Edit,
-    default: u32,
-    step: u32,
-    max: u32,
-) -> Element<'a, Message> {
-    let current = value.parse::<u32>().unwrap_or(default).min(max);
-    let adjust = |symbol: &'static str, next: u32| {
-        let action = (current != next).then(|| event(edit(next.to_string())));
+    center: Element<'static, Message>,
+    height: f32,
+    minus: Option<Message>,
+    plus: Option<Message>,
+) -> Element<'static, Message> {
+    let adjust = |symbol: &'static str, action: Option<Message>| {
         let control = button(container(text(symbol).size(16)).center(Length::Fill))
-            .width(25)
-            .height(27)
+            .width(height - 2.)
+            .height(height)
             .padding(0)
             .style(|theme, status| {
                 let mut style = effects::tile(false, false)(theme, status);
@@ -224,34 +221,78 @@ pub(super) fn number_input<'a>(
             .on_press_maybe(action.clone());
         repeat::wrap((label, symbol), control.into(), action)
     };
-    let input = motion::input(
-        text_input(&default.to_string(), value)
-            .size(12)
-            .width(54)
-            .align_x(Center)
-            .padding([5, 2])
-            .style(|theme, status| {
-                let mut style = epic::input_style(theme, status);
-                style.background = iced::Color::from_rgb8(0x10, 0x17, 0x19).into();
-                style.border = iced::Border::default().rounded(5).width(1).color(
-                    if matches!(status, iced::widget::text_input::Status::Active) {
-                        iced::Color::from_rgb8(0x40, 0x54, 0x5a)
-                    } else {
-                        iced::Color::from_rgb8(0x87, 0xde, 0xce)
-                    },
-                );
-                style.value = iced::Color::WHITE;
-                style.placeholder = iced::Color::WHITE;
-                style
-            })
-            .on_input(move |v| event(edit(v))),
-    );
-    row![
-        adjust("−", current.saturating_sub(step)),
-        input,
-        adjust("+", (current + step).min(max))
-    ]
-    .spacing(4)
-    .align_y(Center)
-    .into()
+    row![adjust("−", minus), center, adjust("+", plus)]
+        .spacing(4)
+        .align_y(Center)
+        .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stepper_box(
+    label: &'static str,
+    placeholder: String,
+    value: &str,
+    width: f32,
+    height: f32,
+    invalid: bool,
+    on_input: impl Fn(String) -> Message + 'static,
+    on_submit: Option<Message>,
+    minus: Option<Message>,
+    plus: Option<Message>,
+) -> Element<'static, Message> {
+    let mut input = text_input(&placeholder, value)
+        .size(12)
+        .width(width)
+        .align_x(Center)
+        .padding([(height - 17.).max(2.) / 2., 2.])
+        .style(move |theme, status| {
+            let mut style = epic::input_style(theme, status);
+            style.background = iced::Color::from_rgb8(0x10, 0x17, 0x19).into();
+            style.border = iced::Border::default()
+                .rounded(5)
+                .width(1)
+                .color(if invalid {
+                    epic::RED
+                } else if matches!(
+                    status,
+                    iced::widget::text_input::Status::Hovered
+                        | iced::widget::text_input::Status::Focused { .. }
+                ) {
+                    iced::Color::from_rgb8(0x87, 0xde, 0xce)
+                } else {
+                    iced::Color::from_rgb8(0x40, 0x54, 0x5a)
+                });
+            style.value = iced::Color::WHITE;
+            style.placeholder = iced::Color::WHITE;
+            style
+        })
+        .on_input(on_input);
+    if let Some(submit) = on_submit {
+        input = input.on_submit(submit);
+    }
+    stepper_wrap(label, motion::input(input), height, minus, plus)
+}
+
+pub(super) fn number_input<'a>(
+    label: &'static str,
+    value: &'a str,
+    edit: fn(String) -> Edit,
+    default: u32,
+    step: u32,
+    max: u32,
+) -> Element<'a, Message> {
+    let current = value.parse::<u32>().unwrap_or(default).min(max);
+    let step_msg = |next: u32| (current != next).then(|| event(edit(next.to_string())));
+    stepper_box(
+        label,
+        default.to_string(),
+        value,
+        54.,
+        27.,
+        false,
+        move |v| event(edit(v)),
+        None,
+        step_msg(current.saturating_sub(step)),
+        step_msg((current + step).min(max)),
+    )
 }

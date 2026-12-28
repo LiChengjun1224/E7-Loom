@@ -4022,3 +4022,346 @@ fn unique_sets_toggle_off_without_adding_duplicate_or_consuming_revision() {
         assert_eq!(pref.sets.len(), 3);
     }
 }
+
+#[test]
+fn weight_sliders_sync_with_strict_toggle_and_useful_edits() {
+    use iced::advanced::{layout, widget::Tree};
+
+    let renderer = test_renderer();
+    let weight_has_slider = |app: &ShopBotApp, refine: bool, stat: usize| {
+        let mut root = if refine {
+            app.gear_conditions_for_refine()
+        } else {
+            app.gear_conditions(false)
+        };
+        let size = Size::new(480., 510.);
+        let mut tree = Tree::new(root.as_widget());
+        let node = root.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        // column![settings, required, restrictions, middle, controls]
+        let fields = if refine {
+            &node.children()[3]
+        } else {
+            // range_controls returns column![tabs, fields]
+            &node.children()[3].children()[1]
+        };
+        let pos = STAT_ORDER.iter().position(|&i| i == stat).unwrap();
+        let row = if refine {
+            &fields.children()[1 + pos].children()[0]
+        } else {
+            &fields.children()[1 + pos]
+        };
+        // row![label, min_widget, max_widget, weight]: slider row has 2 children, "已排除" has 1.
+        row.children()[3].children().len() == 2
+    };
+
+    let mut app = ShopBotApp::default();
+    app.fitting.catalog = Some(Arc::new(Catalog::embedded().unwrap()));
+    app.fitting.hero = "c1002".into();
+    app.fitting.style = Some(Style::Control);
+    let hero = app.fitting.current().unwrap().clone();
+    let excluded = [0usize, 4, 5, 7];
+    let default_useful = app.fitting.goal().effective_attributes(&hero);
+    for &i in &excluded {
+        assert!(!default_useful[i], "expected stat {i} excluded by default");
+    }
+
+    // 1. 默认（纯净关闭，useful = None）：所有允许属性都显示权重滑块。
+    for i in 0..9 {
+        assert!(weight_has_slider(&app, false, i), "default {i}");
+    }
+
+    // 2. 打开纯净（useful = None）：被排除属性立即切换为「已排除」，无需先点击属性名。
+    let _ = app.gear_event(Event::Strict(true));
+    for (i, &expected) in default_useful.iter().enumerate() {
+        assert_eq!(
+            weight_has_slider(&app, false, i),
+            expected,
+            "strict on (auto) {i}"
+        );
+    }
+
+    // 3. 点击单个属性名纳入（useful = Some）：仅该属性出现滑块，其余保持同步。
+    let _ = app.gear_event(Event::Useful(0));
+    assert!(weight_has_slider(&app, false, 0));
+    for &i in &[4usize, 5, 7] {
+        assert!(!weight_has_slider(&app, false, i), "after toggle {i}");
+    }
+    // 再次点击排除攻击后，滑块立即收起。
+    let _ = app.gear_event(Event::Useful(0));
+    assert!(!weight_has_slider(&app, false, 0));
+
+    // 4. 关闭纯净（useful 仍为 Some）：所有允许属性的滑块立即复原。
+    let _ = app.gear_event(Event::Strict(false));
+    for i in 0..9 {
+        assert!(weight_has_slider(&app, false, i), "strict off restore {i}");
+    }
+    // 关闭纯净后拖动已复原的滑块（权重 > 0），有效属性同步纳入该项，避免求解器忽略权重。
+    let _ = app.gear_event(Event::Weight(4, 5));
+    assert!(app.fitting.goal().effective_attributes(&hero)[4]);
+
+    // 5. 批量微调视图遵循 effective_goal.strict（即使个人 state.strict 为 false）。
+    app.fitting.batch.active = true;
+    app.fitting.batch.order = vec![app.fitting.hero.clone()];
+    app.fitting.batch.shared.strict = batch::TriState::On;
+    assert!(!weight_has_slider(&app, true, 5));
+    app.fitting.batch.shared.strict = batch::TriState::Off;
+    assert!(weight_has_slider(&app, true, 5));
+}
+
+#[test]
+fn plan_limit_uses_stepper_box_and_repeating_steppers() {
+    use iced::advanced::{Layout, clipboard, layout, widget::Tree};
+    use iced::mouse::{Button, Cursor, Event as Mouse};
+    use iced::{Event as IcedEvent, Point};
+
+    let previous = Source::load_plan_limit();
+    let renderer = test_renderer();
+    let mut app = ShopBotApp::default();
+    app.fitting.catalog = Some(Arc::new(Catalog::embedded().unwrap()));
+    app.fitting.hero = "c1002".into();
+    let hero = app.fitting.current().unwrap().clone();
+    app.fitting.plan_limit = 30;
+    app.fitting.plan_limit_input = "30".into();
+
+    let click_stepper = |state: &Fitting, stepper_index: usize| {
+        let mut root = comparison::table(state, &hero, None);
+        let size = Size::new(900., 360.);
+        let mut tree = Tree::new(root.as_widget());
+        let node = root.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        // table -> column![controls, ...] -> controls -> row![label, stepper] -> stepper -> row![−, fraction_box, +]
+        let title_row = &node.children()[0].children()[0];
+        let stepper = &title_row.children()[1];
+        let target = &stepper.children()[stepper_index];
+        let center = Point::new(
+            node.children()[0].bounds().x
+                + title_row.bounds().x
+                + stepper.bounds().x
+                + target.bounds().x
+                + target.bounds().width / 2.,
+            node.children()[0].bounds().y
+                + title_row.bounds().y
+                + stepper.bounds().y
+                + target.bounds().y
+                + target.bounds().height / 2.,
+        );
+        let mut messages = Vec::new();
+        for ev in [
+            IcedEvent::Mouse(Mouse::ButtonPressed(Button::Left)),
+            IcedEvent::Mouse(Mouse::ButtonReleased(Button::Left)),
+        ] {
+            root.as_widget_mut().update(
+                &mut tree,
+                &ev,
+                Layout::new(&node),
+                Cursor::Available(center),
+                &renderer,
+                &mut clipboard::Null,
+                &mut iced::advanced::Shell::new(&mut messages),
+                &iced::Rectangle::with_size(size),
+            );
+        }
+        messages
+    };
+
+    // 1. 输入越界/空草稿不覆写生效上限；后台 tick 不清空草稿；回车回退无效草稿
+    let _ = app.gear_event(Event::PlanLimit("5".into()));
+    assert_eq!(app.fitting.effective_plan_limit(), 30);
+    let _ = app.gear_event(Event::PlanLimit("".into()));
+    assert_eq!(app.fitting.effective_plan_limit(), 30);
+    let _ = app.gear_event(Event::UpdateTick);
+    assert_eq!(app.fitting.plan_limit_input, "");
+    let _ = app.gear_event(Event::PlanLimitCommit);
+    assert_eq!(app.fitting.plan_limit_input, "30");
+
+    let _ = app.gear_event(Event::PlanLimit("45".into()));
+    assert_eq!(app.fitting.effective_plan_limit(), 45);
+    let _ = app.gear_event(Event::PlanLimitCommit);
+    assert_eq!(app.fitting.plan_limit_input, "45");
+
+    // 2. − / + 按钮每次 ±5，并受 10..=100 边界约束
+    for (idx, expected) in [(0usize, 40usize), (2usize, 45usize)] {
+        let msgs = click_stepper(&app.fitting, idx);
+        assert_eq!(msgs.len(), 1);
+        let Message::Gear(ev) = msgs.into_iter().next().unwrap() else {
+            panic!("expected gear event");
+        };
+        let _ = app.gear_event(ev);
+        assert_eq!(app.fitting.effective_plan_limit(), expected);
+    }
+
+    // 3. 边界值禁用对应按钮
+    app.fitting.plan_limit = gear::PLAN_LIMIT_MIN;
+    app.fitting.plan_limit_input = gear::PLAN_LIMIT_MIN.to_string();
+    assert!(click_stepper(&app.fitting, 0).is_empty());
+    let _ = app.gear_event(Event::PlanLimitStep(-5));
+    assert_eq!(app.fitting.effective_plan_limit(), gear::PLAN_LIMIT_MIN);
+
+    app.fitting.plan_limit = gear::PLAN_LIMIT_MAX;
+    app.fitting.plan_limit_input = gear::PLAN_LIMIT_MAX.to_string();
+    assert!(click_stepper(&app.fitting, 2).is_empty());
+    let _ = app.gear_event(Event::PlanLimitStep(5));
+    assert_eq!(app.fitting.effective_plan_limit(), gear::PLAN_LIMIT_MAX);
+
+    // 4. 其他用户操作回退无效草稿
+    let _ = app.gear_event(Event::PlanLimit("9".into()));
+    let _ = app.gear_event(Event::MultiSort);
+    assert_eq!(
+        app.fitting.plan_limit_input,
+        gear::PLAN_LIMIT_MAX.to_string()
+    );
+
+    // 5. 验证不同数量（0/0、1/12、100/100）下步进框 X 坐标与宽度完全一致，无布局跳动
+    let stepper_rect = |state: &Fitting| {
+        let mut root = comparison::table(state, &hero, None);
+        let size = Size::new(780., 200.);
+        let mut tree = Tree::new(root.as_widget());
+        let node = root.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        let title_row = &node.children()[0].children()[0];
+        let b = title_row.children()[1].bounds();
+        (title_row.bounds().x + b.x, b.width)
+    };
+    let make_plans = |n: usize| {
+        Arc::new(
+            (0..n)
+                .map(|_| Build {
+                    stats: [0.; LABELS.len()],
+                    overflow: Default::default(),
+                    accessories: Accessories::default(),
+                    imprint: None,
+                    score: 0.,
+                    score_detail: String::new(),
+                    sets: vec![],
+                    pieces: vec![],
+                    approximate: false,
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    app.fitting.plan_limit = 30;
+    app.fitting.plan_limit_input = "30".into();
+    app.fitting.plans = make_plans(0);
+    let r0 = stepper_rect(&app.fitting);
+    app.fitting.plans = make_plans(12);
+    let r12 = stepper_rect(&app.fitting);
+    app.fitting.plan_limit = 100;
+    app.fitting.plan_limit_input = "100".into();
+    app.fitting.plans = make_plans(100);
+    app.fitting.selected = 99;
+    let r100 = stepper_rect(&app.fitting);
+    assert_eq!(r0, r12, "stepper shifted between 0/0 and 1/12");
+    assert_eq!(r0, r100, "stepper shifted between 0/0 and 100/100");
+    app.fitting.selected = 0;
+
+    if let Some(dir) = std::env::var_os("E7_UI_RENDER_DIR") {
+        use iced::advanced::Renderer as _;
+        let out = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&out).unwrap();
+        let mut renderer = renderer;
+        let render_row = |renderer: &mut iced::Renderer, state: &Fitting, label: &str| {
+            let mut root: Element<'_, Message> = container(
+                iced::widget::column![
+                    text(label).size(11).color(epic::SUBTLE),
+                    comparison::table(state, &hero, None),
+                ]
+                .spacing(6),
+            )
+            .padding([12, 16])
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(epic::BG.into()),
+                ..Default::default()
+            })
+            .into();
+            let size = Size::new(780., 78.);
+            let viewport = iced::Rectangle::with_size(size);
+            let mut tree = Tree::new(root.as_widget());
+            let node = root.as_widget_mut().layout(
+                &mut tree,
+                renderer,
+                &layout::Limits::new(Size::ZERO, size),
+            );
+            let mut messages = Vec::new();
+            root.as_widget_mut().update(
+                &mut tree,
+                &IcedEvent::Window(iced::window::Event::RedrawRequested(
+                    std::time::Instant::now(),
+                )),
+                Layout::new(&node),
+                Cursor::Unavailable,
+                renderer,
+                &mut clipboard::Null,
+                &mut iced::advanced::Shell::new(&mut messages),
+                &viewport,
+            );
+            renderer.reset(viewport);
+            root.as_widget().draw(
+                &tree,
+                renderer,
+                &epic::app_theme(),
+                &Default::default(),
+                Layout::new(&node),
+                Cursor::Unavailable,
+                &viewport,
+            );
+            let scale = 2.0_f32;
+            let w = (size.width * scale) as u32;
+            let h = (size.height * scale) as u32;
+            let px = renderer.screenshot(Size::new(w, h), scale, epic::BG);
+            ::image::RgbaImage::from_raw(w, h, px).unwrap()
+        };
+
+        let plans_0 = make_plans(0);
+        let plans_12 = make_plans(12);
+        let plans_100 = make_plans(100);
+        let cases = [
+            ("1. 默认空方案（0 / 30）", 30usize, "30", 0usize, &plans_0),
+            ("2. 越界输入红框态（沿用 30）", 30, "5", 0, &plans_0),
+            ("3. 下界 10（− 号禁用）", 10, "10", 0, &plans_0),
+            ("4. 上界 100（+ 号禁用）", 100, "100", 0, &plans_0),
+            (
+                "5. 已有 12 个方案（选中第 1 个，上限 30）",
+                30,
+                "30",
+                0,
+                &plans_12,
+            ),
+            (
+                "6. 满额 100 / 100（位置完全对齐）",
+                100,
+                "100",
+                99,
+                &plans_100,
+            ),
+        ];
+
+        let mut images = Vec::new();
+        for (label, limit, input, selected, plans) in cases {
+            app.fitting.plan_limit = limit;
+            app.fitting.plan_limit_input = input.into();
+            app.fitting.selected = selected;
+            app.fitting.plans = Arc::clone(plans);
+            images.push(render_row(&mut renderer, &app.fitting, label));
+        }
+        let width = images[0].width();
+        let row_h = images[0].height();
+        let mut sheet = ::image::RgbaImage::new(width, row_h * images.len() as u32);
+        for (i, img) in images.iter().enumerate() {
+            ::image::imageops::overlay(&mut sheet, img, 0, (i as u32 * row_h) as i64);
+        }
+        sheet.save(out.join("plan-limit-states.png")).unwrap();
+    }
+
+    let _ = Source::save_plan_limit(previous);
+}

@@ -185,6 +185,8 @@ pub enum Event {
     ResetSort,
     MultiSort,
     PlanLimit(String),
+    PlanLimitCommit,
+    PlanLimitStep(i32),
     Undo,
     Share(bool),
     Recommendation,

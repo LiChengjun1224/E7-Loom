@@ -417,7 +417,7 @@ fn choice(label: &str, active: bool, edit: Edit) -> motion::Action<'static> {
     .padding([3, 5])
     .style(popup_item_style(active))
 }
-mod controls;
+pub(super) mod controls;
 mod effects;
 use controls::*;
 

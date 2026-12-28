@@ -121,6 +121,15 @@ impl ShopBotApp {
                 | Event::ToggleReforgePreview(_)
         ) {
             state.reset_confirm = false;
+            if !matches!(
+                event,
+                Event::PlanLimit(_) | Event::PlanLimitCommit | Event::PlanLimitStep(_)
+            ) {
+                let active = state.effective_plan_limit().to_string();
+                if state.plan_limit_input != active {
+                    state.plan_limit_input = active;
+                }
+            }
         }
         match event {
             Event::Library(command) => {
@@ -510,7 +519,14 @@ impl ShopBotApp {
                     state.useful = Some(useful);
                 }
             }
-            Event::Weight(index, weight) => state.weights[index] = weight,
+            Event::Weight(index, weight) => {
+                state.weights[index] = weight;
+                if weight > 0
+                    && let Some(useful) = &mut state.useful
+                {
+                    useful[index] = true;
+                }
+            }
             Event::ChooseAxis(axis) => {
                 state.choosing_axis = axis;
                 return Task::none();
@@ -685,16 +701,35 @@ impl ShopBotApp {
             Event::PlanLimit(value) => {
                 if value.len() <= 3 && value.bytes().all(|b| b.is_ascii_digit()) {
                     state.plan_limit_input = value.clone();
-                    if value.is_empty() {
-                        state.plan_limit = gear::PLAN_LIMIT;
-                        let _ = Source::save_plan_limit(gear::PLAN_LIMIT);
-                    } else if let Ok(n) = value.parse::<usize>()
+                    if let Ok(n) = value.parse::<usize>()
                         && (gear::PLAN_LIMIT_MIN..=gear::PLAN_LIMIT_MAX).contains(&n)
                     {
                         state.plan_limit = n;
                         let _ = Source::save_plan_limit(n);
                     }
                 }
+                return Task::none();
+            }
+            Event::PlanLimitCommit => {
+                let active = state.effective_plan_limit();
+                if let Ok(n) = state.plan_limit_input.parse::<usize>()
+                    && (gear::PLAN_LIMIT_MIN..=gear::PLAN_LIMIT_MAX).contains(&n)
+                {
+                    state.plan_limit = n;
+                    state.plan_limit_input = n.to_string();
+                    let _ = Source::save_plan_limit(n);
+                } else {
+                    state.plan_limit_input = active.to_string();
+                }
+                return Task::none();
+            }
+            Event::PlanLimitStep(delta) => {
+                let next = (state.effective_plan_limit() as isize + delta as isize)
+                    .clamp(gear::PLAN_LIMIT_MIN as isize, gear::PLAN_LIMIT_MAX as isize)
+                    as usize;
+                state.plan_limit = next;
+                state.plan_limit_input = next.to_string();
+                let _ = Source::save_plan_limit(next);
                 return Task::none();
             }
             Event::Sort(metric) if state.multi_sort => {
