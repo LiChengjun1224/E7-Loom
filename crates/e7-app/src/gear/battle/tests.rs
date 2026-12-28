@@ -773,10 +773,10 @@ fn offline_damage_uses_buff_sets_and_target() {
     f.b.hit = 4;
     assert_eq!(dmg(f), (plain * 0.75).round());
     f.b.pen_resist = 30;
-    assert_eq!(f.b.armor_factor(0., false), 1.);
-    assert!((f.b.armor_factor(0.5, true) - 0.65 * 0.895).abs() < 1e-9);
+    assert_eq!(f.b.armor_factor(0., false, true), 1.);
+    assert!((f.b.armor_factor(0.5, true, true) - 0.65 * 0.895).abs() < 1e-9);
     f.b.pen_resist = 100;
-    assert_eq!(f.b.armor_factor(1., true), 1.);
+    assert_eq!(f.b.armor_factor(1., true, true), 1.);
     f.b.pen_resist = 0;
     f.b.hit = 1;
     let crit = dmg(f);
@@ -1437,4 +1437,317 @@ fn extended_stacking_and_state_mechanics_match_formulas() {
             .iter()
             .any(|m| matches!(m, Mechanic::FullResource { .. }))
     );
+}
+
+#[test]
+fn stat_difference_direction_base_and_cap_match_damage() {
+    let db = Catalog::embedded().unwrap();
+    let stats = [5100., 12000., 900., 250., 100., 250., 0., 0., 0.];
+    for (id, stat, own_higher, base, rate, cap) in [
+        ("c1128", 0, true, 0., 0.000213, 1.),
+        ("c2080", 0, true, 0., 0.000117, 0.70),
+        ("c1161", 0, true, 0., 0.000175, 0.70),
+        ("c1108", 1, false, 0., 0.0001, 0.70),
+        ("c1158", 1, false, 0., 0.00005, 0.70),
+        ("c5089", 1, false, 0., 0.0000625, 1.),
+        ("c2082", 3, true, 0.50, 0.0025, 1.),
+        ("c3133", 3, true, 0.30, 0.003, 0.70),
+        ("c5046", 3, true, 0.50, 0.00296, 1.),
+    ] {
+        let mut goal = Goal::default();
+        goal.battle.template = true;
+        let hero = &db.heroes[id];
+        let m = mechanics(id, 3, goal.battle)
+            .into_iter()
+            .find(|m| matches!(m, Mechanic::StatDiff { .. }))
+            .unwrap();
+        let mut s = stats;
+        s[stat] = 20000.;
+        let original = goal.template_formula(hero, 3).unwrap().hit.unwrap();
+        for delta in [None, Some(-100), Some(0), Some(100), Some(20000)] {
+            let target = delta.map(|d| (20000_i32 - if own_higher { d } else { -d }) as u32);
+            let effect = m.stat_effect(s, target).unwrap();
+            let expected = (base + rate * f64::from(delta.unwrap_or(0).max(0))).min(cap);
+            assert!((effect.value - expected).abs() < 1e-9, "{id} {delta:?}");
+            assert_eq!(effect.remaining == 0., expected == cap);
+            let mut hit = original;
+            goal.battle.target_stat = target;
+            apply_mechanics(id, 3, goal.battle, s, &mut hit);
+            let actual = if matches!(id, "c1161" | "c1108" | "c1158") {
+                hit.increase.0[4] - original.increase.0[4]
+            } else {
+                hit.pen
+            };
+            assert!((actual - expected).abs() < 1e-9, "{id} {delta:?}");
+        }
+    }
+}
+
+#[test]
+fn conditional_hits_use_the_selected_target_and_focus() {
+    let db = Catalog::embedded().unwrap();
+    let mut goal = Goal::default();
+    goal.battle.template = true;
+    let hit = |id: &str, slot, b| {
+        let mut h = goal
+            .template_formula(&db.heroes[id], slot)
+            .unwrap()
+            .hit
+            .unwrap();
+        apply_mechanics(id, slot, b, [0.; 9], &mut h);
+        h
+    };
+    for id in ["c1009", "c1034", "c1104"] {
+        assert!(hit(id, 3, goal.battle).pen > 0.);
+        assert_eq!(
+            hit(
+                id,
+                3,
+                Battle {
+                    secondary_target: true,
+                    ..goal.battle
+                }
+            )
+            .pen,
+            0.
+        );
+    }
+    for id in ["c3143", "c4143"] {
+        let boss = hit(
+            id,
+            3,
+            Battle {
+                target_state: true,
+                ..goal.battle
+            },
+        );
+        assert!((boss.increase.0[4] - hit(id, 3, goal.battle).increase.0[4] - 0.1).abs() < 1e-9);
+    }
+    for (id, slot) in [("c1006", 2), ("c1069", 3)] {
+        assert_eq!(hit(id, slot, goal.battle).pen, 0.3);
+        assert_eq!(
+            hit(
+                id,
+                slot,
+                Battle {
+                    self_state: true,
+                    ..goal.battle
+                }
+            )
+            .pen,
+            0.6
+        );
+    }
+    for (count, expected) in [(None, 0.5), (Some(0), 0.3), (Some(4), 0.7), (Some(10), 1.)] {
+        let h = hit(
+            "c1072",
+            3,
+            Battle {
+                flags: (1 << 8) | (1 << 10),
+                target_debuffs: count,
+                ..goal.battle
+            },
+        );
+        assert!((h.pen - expected).abs() < 1e-9);
+    }
+    let full = Battle {
+        full_spirit: true,
+        ..goal.battle
+    };
+    assert_eq!(hit("c1101", 2, full).bonus.0[1], 0.15);
+    assert_eq!(hit("c1020", 3, full).rate, 1.25);
+    for (lost, rate, hp) in [(25, 0.6, 0.05), (26, 1., 0.08)] {
+        let h = hit(
+            "c1013",
+            3,
+            Battle {
+                self_lost_hp: Some(lost),
+                ..goal.battle
+            },
+        );
+        assert_eq!((h.rate, h.bonus.0[1]), (rate, hp));
+    }
+    let other = Battle {
+        alternate_attack: true,
+        ..goal.battle
+    };
+    for id in ["c1008", "c1161", "c5016", "c5110", "c6008"] {
+        assert_eq!(hit(id, 1, other).single, id != "c1008", "{id}");
+        assert_eq!(hit(id, 1, goal.battle).single, id == "c1008", "{id}");
+    }
+    assert_eq!(hit("c1135", 1, other).pen, 0.);
+    assert_eq!(hit("c1141", 1, other).rate, 1.);
+    assert_eq!(hit("c1183", 1, other).bonus.0[1], 0.16);
+    for focus in 0..=5 {
+        let h = hit(
+            "c1004",
+            1,
+            Battle {
+                focus: Some(focus),
+                ..goal.battle
+            },
+        );
+        assert_eq!(
+            (h.rate, h.pen),
+            if focus >= 2 { (1.2, 0.2) } else { (0.9, 0.) }
+        );
+    }
+}
+
+#[test]
+fn shared_effects_modify_expected_damage_without_changing_forced_hits() {
+    let db = Catalog::embedded().unwrap();
+    let goal = Goal::default();
+    let mut f = goal.template_formula(&db.heroes["c1001"], 1).unwrap();
+    let stats = [3000., 14000., 1100., 200., 50., 250., 0., 0., 3.];
+    let dmg = |b: Battle| Formula { b, ..f }.score(stats, false, 0, false);
+    let base = Battle {
+        template: true,
+        ..Battle::default()
+    };
+    let crit = Battle { hit: 1, ..base };
+    let missed = Battle { hit: 4, ..base };
+    assert_eq!(
+        dmg(Battle {
+            crit_up: true,
+            ..base
+        }),
+        dmg(crit)
+    );
+    assert!(
+        dmg(Battle {
+            crit_resist_up: true,
+            ..base
+        }) < dmg(base)
+    );
+    assert_eq!(
+        dmg(Battle {
+            crit_resist_up: true,
+            sleeping: true,
+            evasion_up: true,
+            ..base
+        }),
+        dmg(crit)
+    );
+    // 睡眠降低目标 100% 暴击抗性；叠加 50% 暴抗增益后净降 50% 暴抗，15% 暴击率变为 65%。
+    let low_crit = [3000., 14000., 1100., 200., 15., 250., 0., 0., 3.];
+    let low_dmg = |b: Battle| Formula { b, ..f }.score(low_crit, false, 0, false);
+    assert!(
+        low_dmg(Battle {
+            sleeping: true,
+            ..base
+        }) == low_dmg(crit)
+    );
+    assert!(
+        low_dmg(Battle {
+            crit_resist_up: true,
+            sleeping: true,
+            ..base
+        }) > low_dmg(base)
+            && low_dmg(Battle {
+                crit_resist_up: true,
+                sleeping: true,
+                ..base
+            }) < low_dmg(crit)
+    );
+    // 显式指定目标弱化数 > 0 时触发愤怒套，指定为 0 时不触发。
+    let rage_dmg = |b: Battle| Formula { b, ..f }.score(stats, false, 0, true);
+    assert!(
+        rage_dmg(Battle {
+            target_debuffs: Some(1),
+            ..base
+        }) > rage_dmg(base)
+    );
+    assert_eq!(
+        rage_dmg(Battle {
+            stunned: true,
+            target_debuffs: Some(0),
+            ..base
+        }),
+        rage_dmg(base)
+    );
+    assert_eq!(
+        dmg(Battle {
+            blind: true,
+            evasion_up: true,
+            ..base
+        }),
+        dmg(missed)
+    );
+    assert_eq!(
+        dmg(Battle {
+            blind: true,
+            hit_up: true,
+            ..base
+        }),
+        dmg(base)
+    );
+    assert!(
+        dmg(Battle {
+            evasion_up: true,
+            ..base
+        }) < dmg(base)
+    );
+    assert_eq!(
+        dmg(Battle {
+            crit_resist_up: true,
+            evasion_up: true,
+            ..crit
+        }),
+        dmg(crit)
+    );
+    let pen = Battle {
+        penetration_up: true,
+        ..base
+    };
+    assert_eq!(pen.armor_factor(0., false, true), 0.50);
+    assert_eq!(pen.armor_factor(0., false, false), 0.75);
+    assert_eq!(
+        Battle {
+            penetration_resist_up: true,
+            ..pen
+        }
+        .armor_factor(0., false, true),
+        0.75
+    );
+    assert_eq!(
+        Battle {
+            penetration_resist_up: true,
+            pen_resist: 50,
+            ..pen
+        }
+        .armor_factor(0.7, true, true),
+        1.
+    );
+    assert_eq!(
+        dmg(Battle {
+            stealth: true,
+            ..base
+        }),
+        dmg(base)
+    );
+    f.hit.as_mut().unwrap().single = false;
+    let area = |b: Battle| Formula { b, ..f }.score(stats, false, 0, false);
+    assert_eq!(
+        area(Battle {
+            stealth: true,
+            reduction: 20,
+            ..base
+        }),
+        area(Battle {
+            reduction: 50,
+            ..base
+        })
+    );
+    let mut states = base;
+    for n in [19, 23, 24, 25] {
+        states.toggle(n);
+    }
+    assert!(states.target_shield && states.taunted && states.stunned && states.sleeping);
+    assert_eq!(default_debuff_count(states), 3);
+    assert!(states.has_target_buff());
+    let saved: Battle = serde_json::from_str(&serde_json::to_string(&states).unwrap()).unwrap();
+    assert_eq!(saved, states);
+    states.clear_effects(&TARGET_EFFECTS);
+    assert_eq!(states, base);
 }

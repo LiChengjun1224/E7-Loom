@@ -25,7 +25,11 @@ def run(exe, args, work=ROOT):
     with subprocess.Popen(
         [exe, *args],
         cwd=work,
-        env=dict(os.environ, E7_SHOP_BOT_PROFILE=str(work / 'profile.json')),
+        env=dict(
+            os.environ,
+            E7_LOOM_PROFILE=str(work / 'profile.json'),
+            E7_SHOP_BOT_PROFILE=str(work / 'profile.json'),
+        ),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

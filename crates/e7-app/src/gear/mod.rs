@@ -12,6 +12,7 @@ mod imprint;
 mod loadout;
 pub mod mcp;
 mod mechanics;
+pub mod prefs;
 pub mod roster;
 pub mod skills;
 mod solver;
@@ -25,13 +26,14 @@ pub mod vault;
 pub use accessories::artifacts;
 pub use accessories::{Accessories, Accessory, Worn};
 pub use catalog::{Catalog, Hero};
-pub use imprint::{Imprint, ImprintChoice};
+pub use imprint::{GRADES as IMPRINT_GRADES, Imprint, ImprintChoice};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 pub(crate) use solver::set_shortage;
 pub use solver::{
-    Analysis, Build, ConversionHint, ConversionKind, Goal, Objective, Overflow, PLAN_LIMIT,
-    PLAN_LIMIT_MAX, PLAN_LIMIT_MIN, Style, analyze, effective_hp, solve,
+    Analysis, Build, ConversionHint, ConversionKind, ConversionLoss, ConversionTarget, Goal,
+    Objective, Overflow, PLAN_LIMIT, PLAN_LIMIT_MAX, PLAN_LIMIT_MIN, Style, analyze, effective_hp,
+    solve,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -59,6 +61,13 @@ where
     T: Deserialize<'de> + Default,
 {
     stat_array(Vec::deserialize(input)?, T::default()).map_err(serde::de::Error::custom)
+}
+
+fn read_useful<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<[bool; 9]>, D::Error> {
+    Option::<Vec<bool>>::deserialize(input)?
+        .map(|mask| stat_array(mask, true))
+        .transpose()
+        .map_err(serde::de::Error::custom)
 }
 
 fn hero_alias(name: &str) -> &str {
@@ -106,17 +115,11 @@ pub const MAIN_OPTIONS: [&[usize]; 3] = [
 ];
 
 #[cfg(windows)]
-pub fn browse(exports_only: bool) -> Option<PathBuf> {
+fn browse_with_filter(filter_spec: &str) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     let mut buffer = [0u16; 32768];
-    let filter: Vec<_> = if exports_only {
-        "百里 / Fribbels 装备导出\0*.txt;*.json\0抓包文件\0*.pcap;*.pcapng\0\0"
-    } else {
-        "百里 / Fribbels 装备导出\0*.txt;*.json\0抓包文件\0*.pcap;*.pcapng\0百里离线英雄库\0*.apk\0\0"
-    }
-        .encode_utf16()
-        .collect();
+    let filter: Vec<_> = filter_spec.encode_utf16().collect();
     let mut request = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         lpstrFilter: filter.as_ptr(),
@@ -133,8 +136,28 @@ pub fn browse(exports_only: bool) -> Option<PathBuf> {
     )
 }
 
+#[cfg(windows)]
+pub fn browse(exports_only: bool) -> Option<PathBuf> {
+    let filter = if exports_only {
+        "百里 / Fribbels 装备导出\0*.txt;*.json\0抓包文件\0*.pcap;*.pcapng\0\0"
+    } else {
+        "百里 / Fribbels 装备导出\0*.txt;*.json\0抓包文件\0*.pcap;*.pcapng\0百里离线英雄库\0*.apk\0\0"
+    };
+    browse_with_filter(filter)
+}
+
+#[cfg(windows)]
+pub fn browse_json() -> Option<PathBuf> {
+    browse_with_filter("Fribbels 完整存档\0*.json\0\0")
+}
+
 #[cfg(not(windows))]
 pub fn browse(_exports_only: bool) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn browse_json() -> Option<PathBuf> {
     None
 }
 const SLOT_KEYS: [&str; 6] = ["Weapon", "Helmet", "Armor", "Necklace", "Ring", "Boots"];
@@ -247,6 +270,9 @@ pub struct Piece {
     pub reforge: Option<Vec<f64>>,
     #[serde(skip)]
     pub mods: u8,
+    /// 各副属性的强化次数（0 = 初始未强化，1 = 强化 1 次……）；缺失时为 `None`。
+    #[serde(skip)]
+    pub sub_enhances: [Option<u8>; 4],
     #[serde(skip)]
     pub stored: bool,
     #[serde(skip)]
@@ -353,30 +379,86 @@ impl Piece {
                 && value[field] != 0
                 && value[field] != "false"
         });
+        let mods = substats.iter().enumerate().fold(0u8, |m, (i, stat)| {
+            if stat["modified"] == true || stat["modified"] == 1 {
+                m | (1 << i)
+            } else {
+                m
+            }
+        });
+        let grade = Self::grade(value);
+        let enhance: u8 = value["enhance"].as_u64()?.try_into().ok()?;
+        let mut sub_enhances = Self::substat_enhances(value, &main, &subs, grade, enhance);
+        let (reforge, explicit_reforge) =
+            Self::reforge_values(value, &main, &subs, &sub_enhances, grade);
+        if explicit_reforge && let Some(reforged) = reforge.as_deref() {
+            for (i, stat) in subs.iter().enumerate().take(4) {
+                if sub_enhances[i].is_none()
+                    && mods & (1 << i) == 0
+                    && let Some(&next) = reforged.get(i + 1)
+                {
+                    sub_enhances[i] = Self::enhances_from_reforge(stat, next);
+                }
+            }
+        }
         Some(Self {
             id,
-            reforge: Self::reforge_values(value, &main, &subs),
-            mods: substats.iter().enumerate().fold(0u8, |m, (i, stat)| {
-                if stat["modified"] == true || stat["modified"] == 1 {
-                    m | (1 << i)
-                } else {
-                    m
-                }
-            }),
+            reforge,
+            mods,
+            sub_enhances,
             stable: identifier(&value["ingameId"]).is_some(),
             stored: value["storage"] == true || value["storage"] == 1,
             model: equipment::resolve(value, slot),
             slot,
             set,
             level: value["level"].as_u64()?.try_into().ok()?,
-            grade: Self::grade(value),
-            enhance: value["enhance"].as_u64()?.try_into().ok()?,
+            grade,
+            enhance,
             main,
             subs,
             values,
             owner,
             locked,
         })
+    }
+
+    fn substat_enhances(
+        value: &Value,
+        main: &GearStat,
+        subs: &[GearStat],
+        grade: u8,
+        enhance: u8,
+    ) -> [Option<u8>; 4] {
+        let mut out = [None; 4];
+        let substats = value["substats"].as_array();
+        for (i, entry) in substats.into_iter().flatten().enumerate().take(4) {
+            if let Some(count) = entry["enhances"].as_u64().filter(|n| *n <= 5) {
+                out[i] = Some(count as u8);
+            } else if let Some(rolls) = entry["rolls"].as_u64().filter(|n| (1..=6).contains(n)) {
+                out[i] = Some((rolls - 1) as u8);
+            }
+        }
+        if out.iter().take(subs.len()).any(Option::is_none)
+            && let Some(op) = value.get("op")
+        {
+            let rolls = capture::op_substat_rolls(op, ATTRS[main.key()], grade, enhance);
+            for (i, stat) in subs.iter().enumerate().take(4) {
+                if out[i].is_none()
+                    && let Some(&count) = rolls.get(ATTRS[stat.key()])
+                {
+                    out[i] = Some(count.saturating_sub(1));
+                }
+            }
+        }
+        out
+    }
+
+    fn enhances_from_reforge(stat: &GearStat, reforged: f64) -> Option<u8> {
+        let delta = (reforged - stat.amount).round();
+        // 速度 +4 对应 5 或 6 次，沿用最低可解释次数。
+        (1..=6)
+            .find(|&rolls| capture::reforge_substat_bonus(ATTRS[stat.key()], rolls) == Some(delta))
+            .map(|rolls| rolls - 1)
     }
 }
 

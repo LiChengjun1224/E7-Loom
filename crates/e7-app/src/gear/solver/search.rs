@@ -164,12 +164,12 @@ struct SlotRanges {
 }
 
 impl SlotRanges {
-    fn new(inventory: &Inventory, slots: &[Vec<usize>; 6]) -> Self {
+    fn new(items: &[&Piece], slots: &[Vec<usize>; 6]) -> Self {
         let mut ranges = Self::default();
         for (slot, indices) in slots.iter().enumerate() {
             ranges.low[slot].fill(f64::INFINITY);
             for &index in indices {
-                let piece = &inventory.items[index];
+                let piece = items[index];
                 ranges.slots[piece.set] |= 1 << slot;
                 for (attr, value) in piece.values.into_iter().enumerate() {
                     ranges.low[slot][attr] = ranges.low[slot][attr].min(value);
@@ -275,8 +275,60 @@ impl StatLimit {
     }
 }
 
+/// 仅保存能重铸的装备，整批共享。索引始终对应原库存，返回方案仍持有原件。
+pub(crate) struct ReforgePreview(Vec<(usize, Piece)>);
+
+impl ReforgePreview {
+    pub(crate) fn new(inventory: &Inventory) -> Self {
+        Self(
+            inventory
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, piece)| piece.reforged_preview().map(|preview| (i, preview)))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn items<'a>(&'a self, inventory: &'a Inventory) -> Vec<&'a Piece> {
+        let mut items: Vec<_> = inventory.items.iter().collect();
+        for (index, piece) in &self.0 {
+            items[*index] = piece;
+        }
+        items
+    }
+}
+
 fn search(
     inventory: &Inventory,
+    hero: &Hero,
+    goal: &Goal,
+    reserved: &[bool],
+    analysis: Option<Analysis>,
+) -> Result<Vec<Build>, String> {
+    let preview;
+    let items = if goal.assume_reforge {
+        preview = ReforgePreview::new(inventory);
+        preview.items(inventory)
+    } else {
+        inventory.items.iter().collect()
+    };
+    search_items(inventory, &items, hero, goal, reserved, analysis)
+}
+
+pub(crate) fn solve_with_items(
+    inventory: &Inventory,
+    items: &[&Piece],
+    hero: &Hero,
+    goal: &Goal,
+    reserved: &[bool],
+) -> Result<Vec<Build>, String> {
+    search_items(inventory, items, hero, goal, reserved, None)
+}
+
+fn search_items(
+    inventory: &Inventory,
+    items: &[&Piece],
     hero: &Hero,
     goal: &Goal,
     reserved: &[bool],
@@ -381,7 +433,7 @@ fn search(
     }
     let mut slots: [Vec<usize>; 6] = Default::default();
     let rejection = goal.piece_filter(hero, record);
-    for (index, piece) in inventory.items.iter().enumerate() {
+    for (index, piece) in items.iter().enumerate() {
         if !reserved.get(index).copied().unwrap_or(false) && rejection(piece).is_none() {
             slots[piece.slot].push(index);
         }
@@ -406,13 +458,13 @@ fn search(
     // 在任何单件截断前，先把每件装备与其余五个部位的可达范围组合。
     // 例如单件未超速，但加上必穿的速度鞋就超速，不能占用候选名额。
     if (!required_sets.is_empty() || constrained) && !full_search(slots.each_ref().map(Vec::len)) {
-        let ranges = SlotRanges::new(inventory, &slots);
+        let ranges = SlotRanges::new(items, &slots);
         for (slot, indices) in slots.iter_mut().enumerate() {
             let mask = ALL_SLOTS ^ (1 << slot);
             let rest = ranges.remaining(mask);
             indices.retain(|&index| {
                 let mut state = initial;
-                state.equip(&inventory.items[index]);
+                state.equip(items[index]);
                 set_shortage(&required_sets, &ranges.slots, &state.counts, mask).is_none()
                     && (!constrained || violates_bounds(&state, &rest).is_none())
             });
@@ -426,7 +478,7 @@ fn search(
     }
 
     // 只要安全剪枝后的组合数可控，就完整枚举，保留所有符合硬条件的低分单件。
-    let full = fits_exact_search(inventory, &slots, &required_sets);
+    let full = fits_exact_search(items, &slots, &required_sets);
     let partial_score = |state: &Partial, raw: Stats, stats: Stats| {
         let evaluate = || score(raw, &state.counts, false).total;
         match analysis {
@@ -446,7 +498,7 @@ fn search(
         for indices in &mut slots {
             let mut groups: [Vec<usize>; SETS.len()] = Default::default();
             for &index in indices.iter() {
-                groups[inventory.items[index].set].push(index);
+                groups[items[index].set].push(index);
             }
             indices.clear();
             for group in groups {
@@ -458,7 +510,7 @@ fn search(
                     .into_iter()
                     .map(|index| {
                         let mut single = initial;
-                        single.equip(&inventory.items[index]);
+                        single.equip(items[index]);
                         let raw = single.uncapped(hero);
                         let stats = effective(raw);
                         let mut rank = partial_score(&single, raw, stats);
@@ -497,12 +549,12 @@ fn search(
             }
         }
     }
-    let ranges = SlotRanges::new(inventory, &slots);
+    let ranges = SlotRanges::new(items, &slots);
     let slot_pieces: [Vec<(usize, usize, [f64; 11])>; 6] = std::array::from_fn(|slot| {
         slots[slot]
             .iter()
             .map(|&index| {
-                let piece = &inventory.items[index];
+                let piece = items[index];
                 (index, piece.set, piece.values)
             })
             .collect()
@@ -717,7 +769,7 @@ pub fn full_search(counts: [usize; 6]) -> bool {
 // 按三种指定套装的已满足件数合并计数。相同计数下，后续部位的可选装备完全相同。
 // 例：每个部位都有几百件散件时，指定 4+2 后仍可能只剩几十种搭配。
 pub(super) fn fits_exact_search(
-    inventory: &Inventory,
+    items: &[&Piece],
     slots: &[Vec<usize>; 6],
     required: &[(usize, u8)],
 ) -> bool {
@@ -737,7 +789,7 @@ pub(super) fn fits_exact_search(
     for indices in slots {
         let mut counts = [0usize; 4];
         for &index in indices {
-            counts[group[inventory.items[index].set]] += 1;
+            counts[group[items[index].set]] += 1;
         }
         let mut next = std::collections::BTreeMap::new();
         for (progress, n) in ways {

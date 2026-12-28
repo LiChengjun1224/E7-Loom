@@ -81,7 +81,8 @@ STYLE_CN = {
     'bulky_attack': '攻血坦打',
 }
 
-# 推荐套装按定位方向给出（键名与 gear/mod.rs 的 SETS 一致）。
+# 推荐套装按定位方向给出基础兜底（键名与 gear/mod.rs 的 SETS 一致）。
+# 不在此无脑塞入吸血/愤怒/夹攻等高噪声套装；这些套装仅在技能、全球服穿戴或社区榜单有依据时纳入。
 SETS_BY_STYLE = {
     'opener': ['SpeedSet', 'HitSet', 'ImmunitySet'],
     'resist': ['SpeedSet', 'ResistSet', 'HealthSet', 'DefenseSet'],
@@ -90,21 +91,57 @@ SETS_BY_STYLE = {
     'drain': ['LifestealSet', 'ResistSet', 'DefenseSet', 'CriticalSet'],
     'bulky_attack': ['AttackSet', 'SpeedSet', 'HealthSet', 'ImmunitySet', 'ResistSet'],
     'tank': ['SpeedSet', 'HealthSet', 'ImmunitySet', 'DefenseSet', 'ResistSet'],
-    'support': ['SpeedSet', 'ImmunitySet', 'HealthSet', 'ResistSet', 'UnitySet'],
+    'support': ['SpeedSet', 'ImmunitySet', 'HealthSet', 'ResistSet'],
     'control': ['SpeedSet', 'HitSet', 'ImmunitySet', 'ResistSet'],
     'attack': ['AttackSet', 'SpeedSet', 'PenetrationSet', 'HealthSet'],
-    'defense': ['LifestealSet', 'CriticalSet', 'DefenseSet', 'ImmunitySet', 'PenetrationSet'],
-    'bruiser': ['LifestealSet', 'CriticalSet', 'HealthSet', 'ImmunitySet', 'DestructionSet'],
-    'fast': ['SpeedSet', 'CriticalSet', 'TorrentSet', 'PenetrationSet', 'LifestealSet'],
+    'defense': [
+        'SpeedSet',
+        'DestructionSet',
+        'LifestealSet',
+        'DefenseSet',
+        'ImmunitySet',
+        'CriticalSet',
+    ],
+    'bruiser': ['SpeedSet', 'DestructionSet', 'HealthSet', 'ImmunitySet', 'CriticalSet'],
+    'fast': ['SpeedSet', 'CriticalSet', 'TorrentSet', 'PenetrationSet'],
     'damage': [
         'DestructionSet',
-        'TorrentSet',
+        'SpeedSet',
         'CriticalSet',
         'PenetrationSet',
-        'SpeedSet',
-        'RageSet',
+        'TorrentSet',
     ],
 }
+# 易被旧兜底表污染的套装：除 drain/counter 等本职定位外，必须有真实穿戴/榜单支撑才保留。
+EVIDENCE_ONLY_SETS = {'LifestealSet', 'RageSet', 'UnitySet'}
+# 强特征 4 件套：STOVE 全球服 >= 10% 或真实榜单高频出现时可直接采信纳入（仍受 avoid 与暴击规则约束）。
+SIGNATURE_FOUR_SETS = {
+    'CounterSet',
+    'InjurySet',
+    'ReversalSet',
+    'RevengeSet',
+    'ProtectionSet',
+    'RiposteSet',
+    'LifestealSet',
+    'RageSet',
+    'DestructionSet',
+    'SpeedSet',
+    'AttackSet',
+}
+# 仅在承伤/辅助/斗士等耐久向定位下才从 STOVE 采信生命/防御 2 件套，避免把新手装混进纯输出。
+BULK_STYLES = {
+    'tank',
+    'support',
+    'resist',
+    'disruptor',
+    'bruiser',
+    'defense',
+    'counter',
+    'drain',
+    'bulky_attack',
+}
+# 全球服高占比高抗玩法的非辅助角色（补充社区抗性需求信号）。
+RESIST_CARRY_CODES = {'c4035'}
 SET_CN = {
     'HealthSet': '生命',
     'DefenseSet': '防御',
@@ -478,6 +515,18 @@ def cross_check(s, initial, shares, mean):
         return 'attack', False
     if code == 'c1148' and resist >= 150 and shares.get('set_res', 0) >= 20:
         return 'resist', False
+    # 宝剑君主伊赛丽亚（c6024）：反击翻倍 + 攻击护盾/额外伤害，实际为攻血坦打而非纯承伤。
+    if code == 'c6024' and atk >= 3500 and hp >= 17000 and shares.get('set_counter', 0) >= 20:
+        return 'bulky_attack', False
+    # 扭曲亡灵凯隆（c2023）：低速吸血高抗反击，并非高速输出。
+    if (
+        code == 'c2023'
+        and speed < 170
+        and resist >= 80
+        and shares.get('set_vampire', 0) >= 20
+        and shares.get('set_res', 0) >= 15
+    ):
+        return 'drain', True
     # A crit set alone is not evidence for a crit build. Require both high means,
     # an eligible damage skill and common offensive sets, or HP-scaling knights.
     if not crit and s['crit_yes'] and chance >= 85 and damage >= 230:
@@ -573,7 +622,12 @@ def skill_fit(skills, style, code):
         notes.append('夹攻触发团队拉条')
     if re.search(r'造成[^。]{0,14}(?:出血|烧伤|炸弹)', text):
         growth[0] += 0.25
-        growth[6] += 0.2
+        # 无条件「无视效果抗性」的异常不加命中权重（如该隐 c1152）。
+        if any(
+            re.search(r'造成[^。]{0,14}(?:出血|烧伤|炸弹)', sent) and '无视效果抗性' not in sent
+            for sent in re.split(r'[。\n]', text)
+        ):
+            growth[6] += 0.2
         notes.append('异常伤害重视攻击，不计双暴乘区')
     if code == 'c1133':
         growth[0] = 0.18
@@ -599,10 +653,67 @@ def main():
     sources = json.loads((ROOT / 'assets/hero-sources.json').read_text(encoding='utf-8'))
     official = sources['heroes']
     community = sources['community']
+    rankings = sources.get('rankings') or {}
     set_keys = {name: key for key, name in SET_CN.items()}
+    set_sizes = {
+        set_keys[item['name'].removesuffix('套装').removesuffix('值')]: item['set_number']
+        for item in db['itemSets'].values()
+        if item['name'].removesuffix('套装').removesuffix('值') in set_keys
+    }
 
     def set_key(key):
         return set_keys[db['itemSets'][key]['name'].removesuffix('套装').removesuffix('值')]
+
+    def real_ranking_counts(code):
+        counts = collections.Counter()
+        for build in rankings.get(code, []):
+            if build.get('source') == '社区均值':
+                continue
+            for part in build.get('sets', '').split('＋'):
+                name = part.split('×')[0]
+                if name in set_keys:
+                    counts[set_keys[name]] += 1
+        return counts
+
+    def compatible_from_source(
+        key, style, crit_need, damage_only, avoid, code, source_share, from_sample, atk_heavy=False
+    ):
+        if key in avoid:
+            return False
+        if not crit_need and key in {'CriticalSet', 'DestructionSet'}:
+            return False
+        if damage_only and code != 'c2129' and key == 'CriticalSet':
+            return False
+        if key in {'HealthSet', 'DefenseSet'}:
+            return from_sample or style in BULK_STYLES
+        if key == 'AttackSet':
+            return from_sample or atk_heavy or style in {'damage', 'fast', 'attack', 'bulky_attack'}
+        if key == 'ResistSet':
+            return from_sample or style in BULK_STYLES or source_share >= 10
+        if key == 'PenetrationSet':
+            return key not in avoid
+        if key == 'HitSet':
+            return (
+                from_sample
+                or style in {'control', 'opener', 'disruptor', 'attack', 'bulky_attack'}
+                or source_share >= 10
+            )
+        if key == 'CriticalSet':
+            return crit_need and not (damage_only and code != 'c2129')
+        if key == 'DestructionSet':
+            return crit_need
+        if key == 'TorrentSet':
+            return from_sample or crit_need or style in {'damage', 'fast', 'attack'}
+        if key in SIGNATURE_FOUR_SETS or key in {
+            'WarfareSet',
+            'PursuitSet',
+            'WeakeningSet',
+            'FervorSet',
+            'ImmunitySet',
+            'UnitySet',
+        }:
+            return True
+        return from_sample
 
     table = {}
     rows = []
@@ -627,36 +738,33 @@ def main():
         damage_only = crit_need and code in CRIT_DAMAGE_ONLY
         changed += initial != (style, crit_need) or damage_only
         sample = samples['heroes'].get(code)
+        rank_counts = real_ranking_counts(code)
+        official_by_key = {
+            set_key(key): share for key, share in shares.items() if key in db['itemSets']
+        }
+        sample_rates = {}
         evidence = ['技能']
         if shares:
             evidence.append('STOVE 穿戴')
         if mean:
             evidence.append('社区面板')
-        popular = []
         if sample and sample['count'] >= 30:
             evidence.append('社区套装')
             for key, count in sample['sets'].items():
-                if count >= sample['count'] * 0.2:
-                    popular.append(set_key(key))
+                ratio = count / sample['count']
+                if ratio >= 0.2:
+                    sample_rates[set_key(key)] = ratio
         if damage_only:
             evidence.append('主力技能命中必暴，优先暴伤')
         if max_crit:
             evidence.append('强化形态自带满暴击率和满暴伤，无需双暴')
         elif style == 'defense' and not crit_need:
             evidence.append('按防御追加伤害，无需双暴')
-        # Rank compatible sets first. High usage alone cannot give an unrelated set a bonus.
-        candidates = SETS_BY_STYLE[style]
+        candidates = list(SETS_BY_STYLE[style])
         if style == 'defense' and not crit_need:
             candidates = ['DefenseSet', 'SpeedSet', 'ImmunitySet', 'ResistSet', 'HealthSet']
         if damage_only and 'DestructionSet' not in candidates:
-            candidates = candidates + ['DestructionSet']
-        if style == 'bruiser' and s['single'] and shares.get('set_penetrate', 0) >= 15:
-            candidates = candidates + ['PenetrationSet']
-        popular.extend(
-            set_key(key)
-            for key, share in shares.items()
-            if share >= 10 and set_key(key) in candidates
-        )
+            candidates.append('DestructionSet')
         avoid = []
         if code == 'c2128':
             avoid.extend(['ImmunitySet', 'ResistSet', 'ProtectionSet'])
@@ -683,14 +791,108 @@ def main():
         if code == 'c1179':
             avoid.append('LifestealSet')
             evidence.append('无法恢复生命，排除吸血套')
-        sets = [
-            key
-            for key in dict.fromkeys(popular + candidates + bonus_sets)
-            if key not in avoid
-            and not (damage_only and key == 'CriticalSet')
-            and (crit_need or key not in {'CriticalSet', 'DestructionSet'})
-        ]
+
         growth, detail = skill_fit(guide['heroes'][code], style, code)
+        atk_heavy = growth[0] >= 0.25
+        if mean and (
+            code in RESIST_CARRY_CODES
+            or (
+                style not in {'support', 'tank', 'resist', 'drain'}
+                and mean['stats'][7] >= 80
+                and official_by_key.get('ResistSet', 0) >= 10
+            )
+        ):
+            growth[7] = max(growth[7], 0.15)
+            detail = '、'.join(filter(None, [detail, '高抗配置重视效果抗性']))
+
+        # 汇总候选套装：定位基础 + 样本 (>=20%) + STOVE (>=10% 且兼容) + 真实榜单 (特征 4 件套或高频) + 机制特化。
+        pool = []
+        for key in sample_rates:
+            if compatible_from_source(
+                key, style, crit_need, damage_only, avoid, code, 0, True, atk_heavy
+            ):
+                pool.append(key)
+        for key, share in official_by_key.items():
+            threshold = 15 if key == 'AttackSet' and style != 'attack' else 10
+            if share >= threshold and compatible_from_source(
+                key, style, crit_need, damage_only, avoid, code, share, False, atk_heavy
+            ):
+                pool.append(key)
+        for key, cnt in rank_counts.items():
+            if (
+                cnt >= 2 or (key in SIGNATURE_FOUR_SETS and official_by_key.get(key, 0) >= 5)
+            ) and compatible_from_source(
+                key,
+                style,
+                crit_need,
+                damage_only,
+                avoid,
+                code,
+                official_by_key.get(key, 0),
+                False,
+                atk_heavy,
+            ):
+                pool.append(key)
+        pool.extend(candidates)
+        pool.extend(bonus_sets)
+
+        def keep_set(key):
+            if key in avoid:
+                return False
+            if damage_only and code != 'c2129' and key == 'CriticalSet':
+                return False
+            if not crit_need and key in {'CriticalSet', 'DestructionSet'}:
+                return False
+            if key in bonus_sets:
+                return True
+            if key in EVIDENCE_ONLY_SETS:
+                # 本职定位（如 drain 吸血续航）保留；其余必须有 STOVE >=5%、样本 >=20% 或真实榜单支撑。
+                if key == 'LifestealSet' and style == 'drain':
+                    return True
+                if key == 'UnitySet' and code == 'c3032':
+                    return True
+                return (
+                    official_by_key.get(key, 0) >= 5
+                    or key in sample_rates
+                    or rank_counts.get(key, 0) > 0
+                )
+            return True
+
+        valid_pool = [key for key in dict.fromkeys(pool) if keep_set(key)]
+
+        def set_score(key):
+            score = 0.0
+            if key in sample_rates:
+                score += sample_rates[key] * 200.0
+            score += official_by_key.get(key, 0.0) * 1.2
+            score += min(rank_counts.get(key, 0), 3) * 12.0
+            if key in candidates:
+                idx = candidates.index(key)
+                score += max(2.0, 12.0 - idx * 2.0)
+            if key in bonus_sets:
+                score += 8.0
+            return score
+
+        ranked = sorted(
+            valid_pool, key=lambda key: (-set_score(key), set_sizes.get(key, 2) != 4, key)
+        )
+        # 主/副分层排序：第 1 位为最强 4 件套，第 2 位为强支撑 2 件套（或次强 4 件套），
+        # 既符合 4+2 阅读直觉，也让求解器 rank < 2 的 1.5 分精准落在核心主副套装上。
+        ordered = []
+        first_four = next((k for k in ranked if set_sizes.get(k) == 4), None)
+        if first_four:
+            ordered.append(first_four)
+        rest = [k for k in ranked if k != first_four]
+        first_two = next((k for k in rest if set_sizes.get(k) == 2 and set_score(k) >= 10.0), None)
+        if first_two:
+            ordered.append(first_two)
+            rest = [k for k in rest if k != first_two]
+        ordered.extend(rest)
+        # 保持列表精炼：主流最多 6 套，机制特化套（弱化/追击/开战）始终保留不被裁掉。
+        head = ordered[:6]
+        tail_bonus = [k for k in ordered[6:] if k in bonus_sets]
+        sets = head + tail_bonus
+
         if detail:
             evidence.append(detail)
         table[code] = {

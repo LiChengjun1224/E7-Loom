@@ -53,7 +53,7 @@ impl ShopBotApp {
                         "退出登录"
                     },
                     Event::CloudLogout,
-                    ButtonKind::Ghost,
+                    ButtonKind::Danger,
                 ))
                 .push(cloud_btn(
                     match state.cloud_stage {
@@ -67,14 +67,16 @@ impl ShopBotApp {
         } else {
             header = header.push(Space::new().width(Fill));
         }
-        let mut panel = column![header.push(action_button(
+        let mut panel = column![header.push(action_button_sized(
             if state.cloud.is_some() {
                 "完成"
             } else {
                 "关闭"
             },
             Message::Dismiss,
-            ButtonKind::Secondary
+            ButtonKind::Secondary,
+            13.,
+            [6, 12],
         ))]
         .spacing(10);
         if !state.cloud_note.is_empty() {
@@ -170,7 +172,7 @@ impl ShopBotApp {
                                 .then_some(action(Event::CloudSendCode)),
                         )
                         .padding([6, 12])
-                        .style(|_, s| epic::button_style(ButtonKind::Secondary, s)),
+                        .style(|_, s| epic::button_style(ButtonKind::Info, s)),
                     ]
                     .spacing(8)
                     .align_y(Center),
@@ -330,12 +332,17 @@ fn metrics(data: &Summary) -> Element<'static, Message> {
             container(text(format!("未来可期  {}", data.future)).size(12))
                 .padding([4, 9])
                 .style(|_| epic::pill_style(AMBER)),
-            container(text("副属性装等 ≥75 的高潜力装备额外加分").size(12)).max_width(240),
+            container(
+                text("副属性装等 ≥75 的高潜力装备额外加分")
+                    .size(12)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .max_width(240),
             tooltip::Position::Bottom,
         )
         .gap(6)
         .padding(7)
-        .delay(HINT_DELAY)
+        .delay(epic::TIP_DETAIL)
         .snap_within_viewport(true)
         .style(epic::well_style),
     ]

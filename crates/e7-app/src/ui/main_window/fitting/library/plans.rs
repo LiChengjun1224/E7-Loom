@@ -145,6 +145,8 @@ impl ShopBotApp {
             return Task::none();
         }
         if state.library.preview.is_some() {
+            self.panel = None;
+            self.page = Page::Library;
             state.notify(Notice::Warning, "请先点击右上角「确认入库」保存当前文件");
             return Task::none();
         }

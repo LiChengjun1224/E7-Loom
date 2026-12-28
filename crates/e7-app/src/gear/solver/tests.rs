@@ -2148,6 +2148,9 @@ fn conversion_hints_handle_overflow_and_threshold_repair() {
     let dps_ctx = |cr_cap: f64| ConversionContext {
         useful: [true, true, true, true, true, true, false, false, true],
         core: [true, false, false, false, true, true, false, false, false],
+        style: Style::Damage,
+        scaling: 0,
+        slow: false,
         hero_base: [1200., 5500., 600., 110., 15., 150., 0., 0., 3.],
         cr_cap,
         cd_limit: Some(350.),
@@ -2469,6 +2472,447 @@ fn conversion_hints_handle_overflow_and_threshold_repair() {
         cr_105.conversion_hints(&ctx_normal),
         cr_105.conversion_hints(&ctx_adv)
     );
+}
+
+#[test]
+fn conversion_hints_enforce_enhance_and_value_caps_slot_rules_and_targets() {
+    let make =
+        |slot: usize, level: u16, set: &str, main: &str, subs: &[(&str, f64, Option<u8>)]| {
+            let mut piece = Piece::parse(
+                &json!({
+                    "gear": SLOT_KEYS[slot],
+                    "set": set,
+                    "level": level,
+                    "enhance": 15,
+                    "main": {"type": main, "value": 50},
+                    "substats": subs
+                        .iter()
+                        .map(|(ty, value, enh)| {
+                            let mut obj = json!({"type": ty, "value": value});
+                            if let Some(e) = enh {
+                                obj["enhances"] = json!(e);
+                            }
+                            obj
+                        })
+                        .collect::<Vec<_>>()
+                }),
+                slot,
+            )
+            .unwrap();
+            piece.mods = 0;
+            piece
+        };
+    let make_build = |stats: Stats, pieces: Vec<Piece>| Build {
+        accessories: Default::default(),
+        imprint: None,
+        stats,
+        overflow: Default::default(),
+        score: 0.,
+        score_detail: String::new(),
+        sets: vec![],
+        pieces,
+        approximate: false,
+    };
+    let resist_ctx = ConversionContext {
+        useful: [false, true, true, true, false, false, false, true, true],
+        core: [false, true, true, false, false, false, false, true, false],
+        style: Style::Resist,
+        scaling: 1,
+        slow: false,
+        hero_base: [900., 6000., 700., 105., 15., 150., 0., 12., 3.],
+        cr_cap: 0.,
+        cd_limit: None,
+        cd_base: 350.,
+        twins: false,
+        needs_crit: false,
+        minimum: [0.; 9],
+        maximum: [None; 9],
+        abyssal_yufine: false,
+    };
+    let base_tank_pieces = || {
+        vec![
+            make(
+                0,
+                88,
+                "SpeedSet",
+                "Attack",
+                &[
+                    ("HealthPercent", 22., Some(2)),
+                    ("Speed", 5., Some(0)),
+                    ("EffectResistancePercent", 17., Some(1)),
+                    ("EffectivenessPercent", 15., Some(2)),
+                ],
+            ),
+            make(
+                1,
+                90,
+                "SpeedSet",
+                "Health",
+                &[
+                    ("HealthPercent", 26., Some(2)),
+                    ("DefensePercent", 18., Some(1)),
+                    ("Speed", 10., Some(2)),
+                    ("EffectivenessPercent", 8., Some(0)),
+                ],
+            ),
+            make(
+                2,
+                90,
+                "SpeedSet",
+                "Defense",
+                &[
+                    ("EffectivenessPercent", 15., None),
+                    ("EffectResistancePercent", 17., Some(1)),
+                    ("DefensePercent", 13., Some(1)),
+                    ("HealthPercent", 18., Some(1)),
+                ],
+            ),
+            make(
+                3,
+                88,
+                "SpeedSet",
+                "HealthPercent",
+                &[
+                    ("DefensePercent", 9., Some(0)),
+                    ("Speed", 5., Some(0)),
+                    ("EffectResistancePercent", 26., Some(2)),
+                    ("EffectivenessPercent", 14., Some(1)),
+                ],
+            ),
+            make(
+                4,
+                85,
+                "HealthSet",
+                "HealthPercent",
+                &[
+                    ("DefensePercent", 17., Some(1)),
+                    ("EffectResistancePercent", 21., Some(2)),
+                    ("Speed", 15., Some(3)),
+                    ("EffectivenessPercent", 7., Some(0)),
+                ],
+            ),
+            make(
+                5,
+                88,
+                "HealthSet",
+                "Speed",
+                &[
+                    ("HealthPercent", 28., Some(3)),
+                    ("DefensePercent", 21., Some(2)),
+                    ("EffectResistancePercent", 6., Some(0)),
+                    ("EffectivenessPercent", 6., Some(0)),
+                ],
+            ),
+        ]
+    };
+
+    // 1. 6 件均满足「强化次数 <= 1 或数值 <= 阈值」：全套提示转换，且遵守部位/重复/核心优先规则。
+    let ok = make_build(
+        [1500., 22000., 1600., 200., 15., 150., 65., 150., 3.],
+        base_tank_pieces(),
+    );
+    let hints = ok.conversion_hints(&resist_ctx);
+    assert!(hints.iter().all(Option::is_some));
+    // 武器（slot 0）绝不推荐防御% (10) 或固定防御 (2)；且已有生命%/速度/抗性，合法有效属性只有固定生命(1)。
+    let w_targets = &hints[0].as_ref().unwrap().targets;
+    assert!(w_targets.iter().all(|t| t.key != 2 && t.key != 10));
+    assert_eq!(w_targets[0].key, 1);
+    assert!(w_targets[0].core);
+    // 戒指（slot 4）主属性生命%、副属性防御%/抗性/速度，百分比已占满，推荐核心固定生命(1)与固定防御(2)（百分比与数值共存）。
+    let r_targets = &hints[4].as_ref().unwrap().targets;
+    assert_eq!(r_targets[0].key, 1);
+    assert_eq!(r_targets[1].key, 2);
+    assert_eq!(r_targets[0].range, (158, 203)); // Lv85 unreforged 0次强化上级变换石区间
+
+    // 2. 任一件无效副属性强化次数 > 1 且数值超标（武器命中 21%）：全套 6 件均不提示！
+    let mut over_eff = base_tank_pieces();
+    over_eff[0].subs[3].amount = 21.;
+    over_eff[0].sub_enhances[3] = Some(2);
+    let blocked = make_build(
+        [1500., 22000., 1600., 200., 15., 150., 71., 150., 3.],
+        over_eff,
+    );
+    assert!(
+        blocked
+            .conversion_hints(&resist_ctx)
+            .iter()
+            .all(Option::is_none)
+    );
+
+    // 3. 高跳 1 次强化（如 Lv90 命中 19%，enhances == 1）：因强化次数 <= 1 仍生效，且标出亏损等级。
+    let mut high_single = base_tank_pieces();
+    high_single[1].subs[3].amount = 19.;
+    high_single[1].sub_enhances[3] = Some(1);
+    let allowed_one_roll = make_build(
+        [1500., 22000., 1600., 200., 15., 150., 76., 150., 3.],
+        high_single,
+    );
+    let h_one = allowed_one_roll.conversion_hints(&resist_ctx);
+    assert!(h_one[1].is_some());
+    assert_eq!(h_one[1].as_ref().unwrap().enhances, Some(1));
+    assert_eq!(h_one[1].as_ref().unwrap().loss, ConversionLoss::High);
+
+    // 4. 暴击 12% / 爆伤 14% / 速度 9 在 >=2 次强化时阻断整套；11% / 13% / 8 边界值放行。
+    for (stat, pass_val, fail_val) in [
+        ("CriticalHitChancePercent", 11., 12.),
+        ("CriticalHitDamagePercent", 13., 14.),
+        ("Speed", 8., 9.),
+    ] {
+        let mut p_ok: Vec<Piece> = (0..6)
+            .map(|slot| {
+                let main = match slot {
+                    0 => "Attack",
+                    1 => "Health",
+                    2 => "Defense",
+                    _ => "HealthPercent",
+                };
+                let subs = if slot < 3 {
+                    vec![
+                        ("HealthPercent", 15., Some(1)),
+                        ("EffectResistancePercent", 15., Some(1)),
+                    ]
+                } else {
+                    vec![
+                        ("DefensePercent", 15., Some(1)),
+                        ("EffectResistancePercent", 15., Some(1)),
+                        ("Health", 200., Some(0)),
+                    ]
+                };
+                make(slot, 88, "HealthSet", main, &subs)
+            })
+            .collect();
+        let mut ctx = resist_ctx.clone();
+        ctx.useful = [
+            false,
+            true,
+            true,
+            stat != "Speed",
+            false,
+            false,
+            false,
+            true,
+            true,
+        ];
+        p_ok[5] = make(
+            5,
+            88,
+            "HealthSet",
+            "HealthPercent",
+            &[
+                ("DefensePercent", 15., Some(1)),
+                ("EffectResistancePercent", 15., Some(1)),
+                ("Health", 200., Some(0)),
+                (stat, pass_val, Some(2)),
+            ],
+        );
+        assert!(
+            make_build(
+                [1500., 22000., 1600., 150., 15., 150., 0., 150., 3.],
+                p_ok.clone()
+            )
+            .conversion_hints(&ctx)[5]
+                .is_some(),
+            "boundary {stat}={pass_val} should pass"
+        );
+        p_ok[5].subs[3].amount = fail_val;
+        assert!(
+            make_build([1500., 22000., 1600., 150., 15., 150., 0., 150., 3.], p_ok)
+                .conversion_hints(&ctx)
+                .iter()
+                .all(Option::is_none),
+            "exceeding {stat}={fail_val} must block entire 6-piece set"
+        );
+    }
+
+    // 5. 护甲（slot 2）绝不推荐攻击% (8) 或固定攻击 (0)。
+    let dps_ctx = ConversionContext {
+        useful: [true, false, false, false, false, false, false, false, false],
+        core: [true, false, false, false, false, false, false, false, false],
+        style: Style::Attack,
+        scaling: 0,
+        slow: false,
+        hero_base: [1200., 5500., 600., 110., 15., 150., 0., 0., 3.],
+        cr_cap: 0.,
+        cd_limit: None,
+        cd_base: 350.,
+        twins: false,
+        needs_crit: false,
+        minimum: [0.; 9],
+        maximum: [None; 9],
+        abyssal_yufine: false,
+    };
+    let mut armor_only_atk = base_tank_pieces();
+    armor_only_atk[2] = make(
+        2,
+        90,
+        "ImmunitySet",
+        "Defense",
+        &[("EffectivenessPercent", 7., Some(0))],
+    );
+    assert!(
+        make_build(
+            [3000., 10000., 900., 200., 15., 150., 7., 0., 3.],
+            armor_only_atk
+        )
+        .conversion_hints(&dps_ctx)
+        .iter()
+        .all(Option::is_none)
+    );
+}
+
+#[test]
+fn assume_reforge_solves_with_reforged_stats_and_keeps_library_plan_unreforged() {
+    let catalog = Catalog::embedded().unwrap();
+    let hero = &catalog.heroes["c1001"];
+    let mut items = Vec::new();
+    // 武器 A（Lv85 可重铸，未重铸暴击 10%，重铸后 +3% -> 13%，速度 10 -> 12）
+    items.push(json!({
+        "gear": "Weapon",
+        "ingameId": "w-reforge",
+        "set": "SpeedSet",
+        "level": 85,
+        "grade": 5,
+        "enhance": 15,
+        "reforgeable": 1,
+        "main": {"type": "Attack", "value": 500},
+        "substats": [
+            {"type": "CriticalHitChancePercent", "value": 10, "rolls": 3},
+            {"type": "Speed", "value": 10, "rolls": 3},
+            {"type": "AttackPercent", "value": 12, "rolls": 2},
+            {"type": "CriticalHitDamagePercent", "value": 6, "rolls": 1}
+        ]
+    }));
+    // 其余 5 件 Lv90 装备
+    for (slot, gear, main, subs) in [
+        (
+            1,
+            "Helmet",
+            ("Health", 2835.),
+            vec![
+                ("CriticalHitChancePercent", 15.),
+                ("Speed", 10.),
+                ("AttackPercent", 15.),
+                ("CriticalHitDamagePercent", 15.),
+            ],
+        ),
+        (
+            2,
+            "Armor",
+            ("Defense", 310.),
+            vec![
+                ("CriticalHitChancePercent", 15.),
+                ("Speed", 10.),
+                ("HealthPercent", 15.),
+                ("CriticalHitDamagePercent", 15.),
+            ],
+        ),
+        (
+            3,
+            "Necklace",
+            ("CriticalHitDamagePercent", 70.),
+            vec![
+                ("CriticalHitChancePercent", 15.),
+                ("Speed", 10.),
+                ("AttackPercent", 15.),
+                ("HealthPercent", 10.),
+            ],
+        ),
+        (
+            4,
+            "Ring",
+            ("AttackPercent", 65.),
+            vec![
+                ("CriticalHitChancePercent", 15.),
+                ("Speed", 10.),
+                ("CriticalHitDamagePercent", 15.),
+                ("HealthPercent", 10.),
+            ],
+        ),
+        (
+            5,
+            "Boots",
+            ("Speed", 45.),
+            vec![
+                ("CriticalHitChancePercent", 12.),
+                ("AttackPercent", 15.),
+                ("CriticalHitDamagePercent", 15.),
+                ("HealthPercent", 10.),
+            ],
+        ),
+    ] {
+        items.push(json!({
+            "gear": gear,
+            "ingameId": format!("p-{slot}"),
+            "set": if slot < 4 { "SpeedSet" } else { "CriticalSet" },
+            "level": 90,
+            "grade": 5,
+            "enhance": 15,
+            "main": {"type": main.0, "value": main.1},
+            "substats": subs.into_iter().map(|(t, v)| json!({"type": t, "value": v})).collect::<Vec<_>>()
+        }));
+    }
+    let doc = json!({"heroes": [{"code": hero.id, "id": "h-1"}], "items": items});
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let inventory = Inventory::from_export(Path::new("reforge-test.json"), &bytes, &doc)
+        .unwrap()
+        .unwrap();
+    assert!(inventory.items[0].reforge.is_some());
+    assert_eq!(inventory.items[0].sub_enhances[0], Some(2));
+    let reforged = inventory.items[0].reforged_preview().unwrap();
+    assert_eq!(reforged.level, 90);
+    assert_eq!(reforged.main.amount, 525.);
+    assert_eq!(reforged.subs[0].amount, 13.);
+    assert_eq!(reforged.subs[1].amount, 12.);
+
+    // 关闭重铸模式：暴击未达 100%（重铸前缺 3% -> 97%，触发下限不满足或低分）。
+    let goal_raw = Goal {
+        assume_reforge: false,
+        ..Default::default()
+    };
+    let raw_build = &solve(&inventory, hero, &goal_raw).unwrap()[0];
+
+    // 开启重铸模式：自动按重铸后 Lv90 数值求解，暴击 +3%、速度 +2、攻击 +25，且保留原 Lv85 Piece。
+    let goal_reforge = Goal {
+        assume_reforge: true,
+        ..Default::default()
+    };
+    let reforge_build = &solve(&inventory, hero, &goal_reforge).unwrap()[0];
+    let request = super::super::roster::Request {
+        scope: super::super::roster::Scope::Listed,
+        priority: vec![hero.id.clone()],
+        goals: [(hero.id.clone(), goal_reforge.clone())].into(),
+        respect_goal_flags: true,
+        pool_selected: true,
+        ..Default::default()
+    };
+    let report = request.run(&catalog, &inventory).unwrap();
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    assert_eq!(report.assigned[0].plan.stats, reforge_build.stats);
+    assert_eq!(report.assigned[0].plan.pieces[0].level, 85);
+    let mut useful = [true; 9];
+    let preview = ReforgePreview::new(&inventory);
+    let projected = preview.items(&inventory);
+    let pieces = std::array::from_fn(|i| projected[i]);
+    let waste = reforge_build.wasted_points(&useful, pieces);
+    useful[3] = false;
+    assert_eq!(
+        reforge_build.wasted_points(&useful, pieces) - waste,
+        2. * (12. + 4. * 10.)
+    );
+    assert_eq!(reforge_build.pieces[0].level, 85);
+    assert!(reforge_build.pieces[0].reforge.is_some());
+    assert!((reforge_build.stats[3] - raw_build.stats[3] - 2.).abs() < 1e-4);
+    assert!(
+        reforge_build.stats[4] + reforge_build.overflow.crit_rate
+            > raw_build.stats[4] + raw_build.overflow.crit_rate + 2.5
+    );
+
+    // 入库保存为配装库方案时：仍按未重铸原件计算面板，且不持久化 assume_reforge。
+    let saved = inventory
+        .library_plan(hero, reforge_build, goal_reforge)
+        .unwrap();
+    assert!(!saved.goal.as_ref().unwrap().assume_reforge);
+    assert_eq!(saved.stats.unwrap(), raw_build.stats);
 }
 
 #[test]

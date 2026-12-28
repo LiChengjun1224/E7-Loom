@@ -227,32 +227,194 @@ impl Piece {
         value: &Value,
         main: &GearStat,
         subs: &[GearStat],
-    ) -> Option<Vec<f64>> {
-        if value["level"] != 85
-            || value["enhance"] != 15
-            || !(value["reforgeable"] == 1 || value["reforgeable"] == true)
-            || subs.len() != 4
+        sub_enhances: &[Option<u8>; 4],
+        grade: u8,
+    ) -> (Option<Vec<f64>>, bool) {
+        if value["level"] != 85 || value["enhance"] != 15 || subs.len() != 4 {
+            return (None, false);
+        }
+        let explicitly_blocked = value["reforgeable"] == 0 || value["reforgeable"] == false;
+        if explicitly_blocked {
+            return (None, false);
+        }
+        let code = value["equipCode"]
+            .as_str()
+            .or_else(|| value["code"].as_str())
+            .filter(|s| !s.is_empty());
+        let code_allowed = code.is_none_or(capture::is_reforgeable_code);
+        if !code_allowed {
+            return (None, false);
+        }
+        if let Some(data) = value
+            .get("reforgedStats")
+            .filter(|v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()))
         {
-            return None;
+            if !(value["reforgeable"] == 1 || value["reforgeable"] == true) {
+                return (None, false);
+            }
+            if data["mainType"] != ATTRS[main.key()] {
+                return (None, false);
+            }
+            let Some(result) = std::iter::once(main)
+                .chain(subs)
+                .enumerate()
+                .map(|(i, stat)| {
+                    let key = if i == 0 {
+                        "mainValue"
+                    } else {
+                        ATTRS[stat.key()]
+                    };
+                    bounded(&data[key], 10000.).filter(|n| *n >= stat.amount)
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return (None, false);
+            };
+            return ((result[0] > main.amount).then_some(result), true);
         }
-        let data = &value["reforgedStats"];
-        if data["mainType"] != ATTRS[main.key()] {
-            return None;
+        // 无显式 `reforgedStats` 时，仅对已确认可重铸的 Lv85 +15 装备按 Fribbels `reforge.js` 规则推算。
+        let reforgeable =
+            code.is_some() || value["reforgeable"] == 1 || value["reforgeable"] == true;
+        if !reforgeable {
+            return (None, false);
         }
-        let result = std::iter::once(main)
-            .chain(subs)
-            .enumerate()
-            .map(|(i, stat)| {
-                let key = if i == 0 {
-                    "mainValue"
-                } else {
-                    ATTRS[stat.key()]
-                };
-                bounded(&data[key], 10000.).filter(|n| *n >= stat.amount)
-            })
-            .collect::<Option<Vec<_>>>()?;
-        (result[0] > main.amount).then_some(result)
+        let Some(target_main) = capture::reforge_main_target(ATTRS[main.key()]) else {
+            return (None, false);
+        };
+        if target_main <= main.amount {
+            return (None, false);
+        }
+        let Some(total_rolls) = Self::estimate_reforge_rolls(subs, sub_enhances, grade) else {
+            return (None, false);
+        };
+        let mut result = Vec::with_capacity(5);
+        result.push(target_main);
+        for (stat, rolls) in subs.iter().zip(total_rolls) {
+            let Some(bonus) = capture::reforge_substat_bonus(ATTRS[stat.key()], rolls) else {
+                return (None, false);
+            };
+            let next = ((stat.amount + bonus) * 100.).round() / 100.;
+            result.push(next);
+        }
+        (Some(result), false)
     }
+
+    /// 优先采用已知强化次数；若导入文件缺少强化记录则参照 Fribbels `reforge.js` 估算各副属性总次数。
+    fn estimate_reforge_rolls(
+        subs: &[GearStat],
+        sub_enhances: &[Option<u8>; 4],
+        grade: u8,
+    ) -> Option<[u8; 4]> {
+        if subs.len() != 4 {
+            return None;
+        }
+        if let (Some(a), Some(b), Some(c), Some(d)) = (
+            sub_enhances[0],
+            sub_enhances[1],
+            sub_enhances[2],
+            sub_enhances[3],
+        ) {
+            let rolls = [a + 1, b + 1, c + 1, d + 1];
+            let valid_total = !(1..=5).contains(&grade) || rolls.iter().sum::<u8>() == grade + 4;
+            return (valid_total && rolls.iter().all(|n| (1..=6).contains(n))).then_some(rolls);
+        }
+        if !(1..=5).contains(&grade) {
+            return None;
+        }
+        let expected_total = grade + 4;
+        let mut mins = [1u8; 4];
+        let mut maxs = [6u8; 4];
+        let mut multis = [6f64; 4];
+        for (i, stat) in subs.iter().enumerate() {
+            let v = stat.amount;
+            let (min_r, max_r, multi) = match stat.key() {
+                6..=10 => ((v / 8.).ceil() as u8, (v / 4.).floor() as u8, 6.),
+                4 => ((v / 5.).ceil() as u8, (v / 3.).floor() as u8, 4.),
+                5 => ((v / 7.).ceil() as u8, (v / 4.).floor() as u8, 5.5),
+                // 传说 Lv85 存在 5 速单跳，其余品质单跳上限为 4 速。
+                3 => (
+                    (v / if grade == 5 { 5. } else { 4. }).ceil() as u8,
+                    (v / 2.).round() as u8,
+                    3.,
+                ),
+                0 => ((v / 47.).ceil() as u8, (v / 33.).floor() as u8, 39.),
+                1 => ((v / 202.).ceil() as u8, (v / 157.).floor() as u8, 174.),
+                2 => ((v / 35.).ceil() as u8, (v / 28.).floor() as u8, 31.),
+                _ => return None,
+            };
+            let min_r = min_r.clamp(1, 6);
+            let max_r = max_r.max(min_r).min(6);
+            mins[i] = min_r;
+            maxs[i] = max_r;
+            multis[i] = multi;
+        }
+        // 非传说装后出现的副属性在 +15 时最多 2 次总次数（初始 + +15 一跳）。
+        let capped_from = usize::from(grade.saturating_sub(1));
+        for max in maxs.iter_mut().skip(capped_from) {
+            *max = (*max).min(2);
+        }
+        let mut rolls = [0u8; 4];
+        for i in 0..4 {
+            rolls[i] = sub_enhances[i]
+                .map(|e| (e + 1).clamp(1, 6))
+                .unwrap_or(mins[i].min(maxs[i]));
+        }
+        let sum: u8 = rolls.iter().copied().sum();
+        if sum < expected_total {
+            for _ in 0..(expected_total - sum) {
+                let best = (0..4)
+                    .filter(|&i| sub_enhances[i].is_none() && rolls[i] < maxs[i])
+                    .max_by(|&a, &b| {
+                        let da = (subs[a].amount - f64::from(rolls[a]) * multis[a]) / multis[a];
+                        let db = (subs[b].amount - f64::from(rolls[b]) * multis[b]) / multis[b];
+                        da.total_cmp(&db)
+                    });
+                let Some(idx) = best else {
+                    break;
+                };
+                rolls[idx] += 1;
+            }
+        } else if sum > expected_total {
+            for _ in 0..(sum - expected_total) {
+                let best = (0..4)
+                    .filter(|&i| sub_enhances[i].is_none() && rolls[i] > 1)
+                    .min_by(|&a, &b| {
+                        let da = (subs[a].amount - f64::from(rolls[a]) * multis[a]) / multis[a];
+                        let db = (subs[b].amount - f64::from(rolls[b]) * multis[b]) / multis[b];
+                        da.total_cmp(&db)
+                    });
+                let Some(idx) = best else {
+                    break;
+                };
+                rolls[idx] -= 1;
+            }
+        }
+        (rolls.iter().sum::<u8>() == expected_total).then_some(rolls)
+    }
+
+    pub fn can_reforge_preview(&self) -> bool {
+        self.reforge
+            .as_ref()
+            .is_some_and(|v| v.len() == 1 + self.subs.len())
+    }
+
+    /// 返回按 `self.reforge` 预测重铸为 Lv90 后的装备副本（仅供预览，不修改原件）。
+    pub fn reforged_preview(&self) -> Option<Self> {
+        let values = self.reforge.as_ref()?;
+        if !self.can_reforge_preview() {
+            return None;
+        }
+        let mut projected = self.clone();
+        projected.level = 90;
+        projected.main.amount = values[0];
+        projected.values[projected.main.key()] = values[0];
+        for (stat, &value) in projected.subs.iter_mut().zip(&values[1..]) {
+            stat.amount = value;
+            projected.values[stat.key()] = value;
+        }
+        Some(projected)
+    }
+
     pub fn potential(&self) -> String {
         let mut lines = vec![format!(
             "{} · 当前 {} 分",
@@ -285,30 +447,6 @@ impl Piece {
             }
         }
         lines.join("\n")
-    }
-
-    pub fn reforge_preview(&self) -> Option<String> {
-        let values = self.reforge.as_ref()?;
-        let mut projected = self.clone();
-        let mut lines = Vec::new();
-        for (stat, value) in std::iter::once(&mut projected.main)
-            .chain(&mut projected.subs)
-            .zip(values)
-        {
-            if *value > stat.amount {
-                let old = stat.to_string();
-                stat.amount = *value;
-                lines.push(format!(
-                    "{old} → {value}{}",
-                    if stat.percent { "%" } else { "" }
-                ));
-            }
-        }
-        lines.push(format!(
-            "重铸预测 {} 分 · 未计入当前面板",
-            projected.equipment_score()
-        ));
-        Some(lines.join("\n"))
     }
 }
 impl Inventory {
@@ -551,6 +689,22 @@ mod tests {
     }
 
     #[test]
+    fn reforge_rejects_inconsistent_rolls_and_handles_zero_delta() {
+        let stat = GearStat {
+            index: 4,
+            percent: true,
+            amount: 5.,
+        };
+        assert_eq!(Piece::enhances_from_reforge(&stat, 5.), None);
+        let subs = vec![stat; 4];
+        for known in [[Some(0); 4], [Some(5); 4], [None; 4]] {
+            assert_eq!(Piece::estimate_reforge_rolls(&subs, &known, 5), None);
+        }
+        let rows = Value::Array(vec![json!(["speed", 1]); 258]);
+        assert!(capture::op_substat_rolls(&rows, "Attack", 5, 15).is_empty());
+    }
+
+    #[test]
     fn quarantine_bad_rows_and_keep_forecast_separate() {
         let mut piece = json!({"gear":"Weapon","ingameId":1,"set":"HealthSet","enhance":15,"level":85,"reforgeable":1,"main":{"type":"Attack","value":500},"substats":[{"type":"Speed","value":8,"modified":true},{"type":"HealthPercent","value":8},{"type":"AttackPercent","value":8},{"type":"Health","value":170}],"reforgedStats":{"mainType":"Attack","mainValue":525,"Speed":10,"HealthPercent":9,"AttackPercent":9,"Health":210}});
         let mut bad = piece.clone();
@@ -576,5 +730,30 @@ mod tests {
         assert!(other.changes(&inventory).is_none());
         piece["reforgedStats"]["Speed"] = json!(1);
         assert!(Piece::parse(&piece, 0).unwrap().reforge.is_none());
+    }
+
+    #[test]
+    fn estimated_reforge_does_not_mark_sub_enhances_as_known_and_supports_epic_5_speed() {
+        // 无显式 reforgedStats 与强化记录时，估算重铸应生效（含传说 5 速单跳与偏高/偏低固定副属性），
+        // 且不能把估算结果反写成已知 sub_enhances。
+        let estimated = json!({
+            "gear": "Helmet",
+            "ingameId": 10,
+            "set": "SpeedSet",
+            "rank": "Epic",
+            "enhance": 15,
+            "level": 85,
+            "reforgeable": true,
+            "main": {"type": "Health", "value": 2700},
+            "substats": [
+                {"type": "Speed", "value": 5},
+                {"type": "Attack", "value": 95},
+                {"type": "CriticalHitDamagePercent", "value": 18},
+                {"type": "HealthPercent", "value": 16}
+            ]
+        });
+        let parsed = Piece::parse(&estimated, 0).unwrap();
+        assert!(parsed.can_reforge_preview());
+        assert_eq!(parsed.sub_enhances, [None; 4]);
     }
 }

@@ -28,6 +28,7 @@ impl ShopBotApp {
                 Panel::GearTags => (self.gear_tags(), 640, fitting::TAG_PANEL_HEIGHT),
                 Panel::GearSets(mode) => (self.gear_set_picker(mode), 516, 516),
                 Panel::GearRoster => (self.gear_roster(), 925, 580),
+                Panel::BatchRefine => (self.gear_batch_refine(), 540, 648),
                 Panel::Hotspot => (self.gear_hotspot(), 500, 430),
                 Panel::CloudSync => (self.gear_cloud(), 920, 680),
             };
@@ -101,6 +102,7 @@ impl ShopBotApp {
                     .width(Length::Fill),
             )
             .anchor_bottom()
+            .direction(epic::slim_scroll())
             .height(Length::Fill)
             .style(epic::scrollable_style)
             .into()
@@ -177,6 +179,7 @@ impl ShopBotApp {
             container(empty).center(Length::Fill).into()
         } else {
             scrollable(Column::with_children(choices).spacing(6).padding([0, 8]))
+                .direction(epic::slim_scroll())
                 .height(Length::Fill)
                 .style(epic::scrollable_style)
                 .into()
@@ -201,7 +204,7 @@ impl ShopBotApp {
                         '\u{e148}',
                         "刷新",
                         Message::ShowWindowPicker,
-                        ButtonKind::Ghost
+                        ButtonKind::Info
                     ),
                 ]
                 .align_y(iced::Alignment::Center),

@@ -129,6 +129,7 @@ fn header(state: &Fitting) -> Element<'static, Message> {
             text("点击恢复默认排序").size(12),
             tooltip::Position::Top,
         )
+        .delay(epic::TIP_HELP)
         .padding(6)
         .gap(4)
         .snap_within_viewport(true)
@@ -190,8 +191,31 @@ fn header(state: &Fitting) -> Element<'static, Message> {
         .into()
 }
 
+fn effective_for<'a>(state: &Fitting, hero: &Hero, plan: &'a Build) -> std::borrow::Cow<'a, Build> {
+    if plan.pieces.iter().any(gear::Piece::can_reforge_preview) {
+        std::borrow::Cow::Owned(state.preview_build(plan, hero))
+    } else {
+        std::borrow::Cow::Borrowed(plan)
+    }
+}
+
+#[cfg(test)]
 fn plan_order(state: &Fitting, hero: &Hero, record: Option<&Worn>) -> Vec<usize> {
-    let mut order: Vec<_> = (0..state.plans.len()).collect();
+    let plans: Vec<_> = state
+        .plans
+        .iter()
+        .map(|plan| effective_for(state, hero, plan))
+        .collect();
+    plan_order_for(state, &plans, hero, record)
+}
+
+fn plan_order_for(
+    state: &Fitting,
+    plans: &[std::borrow::Cow<'_, Build>],
+    hero: &Hero,
+    record: Option<&Worn>,
+) -> Vec<usize> {
+    let mut order: Vec<_> = (0..plans.len()).collect();
     let formula = state
         .applied
         .as_ref()
@@ -201,10 +225,10 @@ fn plan_order(state: &Fitting, hero: &Hero, record: Option<&Worn>) -> Vec<usize>
         let keys = std::iter::once((metric, descending))
             .chain(state.secondary.iter().copied())
             .map(|(key, desc)| {
-                let values = state
-                    .plans
+                let values = plans
                     .iter()
                     .map(|plan| {
+                        let plan = plan.as_ref();
                         let value = match (key, formula) {
                             (Metric::Score, _) if let Some(a) = state.applied_analysis => a
                                 .target
@@ -262,13 +286,22 @@ pub(super) fn table(
         goal.formula(inventory?, hero, number)
     });
     let analysis = state.applied_analysis;
+    let effective_plans: Vec<_> = state
+        .plans
+        .iter()
+        .map(|plan| effective_for(state, hero, plan))
+        .collect();
+    let effective_current = current.map(|plan| effective_for(state, hero, plan));
     let objective = |p: &Build| {
         analysis.map_or(p.score, |a| {
             a.target
                 .value(p.stats, p.score, damage.map(|f| f.estimate(p)))
         })
     };
-    let peak = state.plans.first().map(objective).unwrap_or_default();
+    let peak = effective_plans
+        .first()
+        .map(|p| objective(p.as_ref()))
+        .unwrap_or_default();
     let active_limit = state.effective_plan_limit();
     let title = if let Some(a) = analysis {
         let scope = if state.plans.first().is_some_and(|p| p.approximate) {
@@ -324,6 +357,7 @@ pub(super) fn table(
             .size(12),
             tooltip::Position::Top,
         )
+        .delay(epic::TIP_DETAIL)
         .padding(6)
         .gap(4)
         .snap_within_viewport(true)
@@ -334,12 +368,13 @@ pub(super) fn table(
     };
     let can_undo = inventory.is_some_and(Inventory::can_undo);
     let bar_action = |label: &'static str, hint: Option<&'static str>, message: Option<Message>| {
-        let control = button(text(label).size(13).font(title_font()))
-            .padding([3, 8])
+        let control = button(text(label).size(12).font(title_font()))
+            .padding([4, 9])
             .on_press_maybe(message)
-            .style(|_, status| epic::button_style(ButtonKind::Ghost, status));
+            .style(|_, status| epic::button_style(ButtonKind::Secondary, status));
         if let Some(hint) = hint {
             tooltip(control, text(hint).size(12), tooltip::Position::Top)
+                .delay(epic::TIP_HELP)
                 .padding(6)
                 .gap(4)
                 .snap_within_viewport(true)
@@ -442,10 +477,10 @@ pub(super) fn table(
         .align_y(Center)
         .height(26);
     let conversion_ctx = state.goal().conversion_context(hero, inventory);
-    let line = |plan: &Build, index: Option<usize>| -> Element<'static, Message> {
+    let line = |effective: &Build, index: Option<usize>| -> Element<'static, Message> {
         let selected = index == Some(state.selected);
-        let hints = plan.conversion_hints(&conversion_ctx);
-        let conversions: Vec<_> = plan
+        let hints = effective.conversion_hints(&conversion_ctx);
+        let conversions: Vec<_> = effective
             .pieces
             .iter()
             .filter_map(|piece| {
@@ -477,9 +512,11 @@ pub(super) fn table(
                     row![number, tinted_conversion_icon()]
                         .spacing(4)
                         .align_y(Center),
-                    text(hint).size(12),
+                    container(text(hint).size(12).wrapping(text::Wrapping::WordOrGlyph))
+                        .max_width(300),
                     tooltip::Position::Top,
                 )
+                .delay(epic::TIP_ICON)
                 .padding(6)
                 .gap(4)
                 .snap_within_viewport(true)
@@ -488,7 +525,7 @@ pub(super) fn table(
             .width(48)
             .into()
         };
-        let sets = plan
+        let sets = effective
             .sets
             .iter()
             .filter_map(|name| SETS.iter().position(|set| set.1 == name))
@@ -499,15 +536,15 @@ pub(super) fn table(
             .align_y(Center)
             .height(23);
         for metric in Metric::columns() {
-            let value = metric.value(plan, hero, record);
+            let value = metric.value(effective, hero, record);
             let value = match (analysis, metric) {
-                (Some(_), Metric::Stat(i)) => plan.stats[i],
+                (Some(_), Metric::Stat(i)) => effective.stats[i],
                 _ => value,
             };
             let formatted = if metric == Metric::Score
                 && let Some(a) = analysis
             {
-                let v = objective(plan);
+                let v = objective(effective);
                 match a.target {
                     Objective::Stat(i) => stat_amount(i, v),
                     Objective::Score => format!("{v:.1}"),
@@ -516,13 +553,13 @@ pub(super) fn table(
             } else if metric == Metric::Score
                 && let Some(formula) = damage
             {
-                formula.estimate(plan).to_string()
+                formula.estimate(effective).to_string()
             } else {
                 metric.display(value)
             };
             let mut color = epic::TEXT;
             if index.is_some()
-                && let Some(base) = current
+                && let Some(base) = effective_current.as_deref()
                 && !matches!(metric, Metric::Borrowed | Metric::Score)
             {
                 let prior = match (analysis, metric) {
@@ -548,7 +585,7 @@ pub(super) fn table(
                     && damage.is_none()
                     && analysis.is_none_or(|a| a.target == Objective::Score)
                 {
-                    toolbar_hint(cell, "有效分明细", &plan.score_detail)
+                    toolbar_hint(cell, "有效分明细", &effective.score_detail)
                 } else {
                     cell
                 },
@@ -560,7 +597,7 @@ pub(super) fn table(
             } else if index == Some(0) {
                 "最高".to_string()
             } else {
-                format!("-{:.1}%", 100. * (peak - objective(plan)) / peak)
+                format!("-{:.1}%", 100. * (peak - objective(effective)) / peak)
             };
             cells = cells.push(text(loss).size(12).color(epic::MUTED).width(64).center());
         }
@@ -579,7 +616,7 @@ pub(super) fn table(
             .padding(iced::Padding::ZERO.right(12))
             .into()
     };
-    let order = plan_order(state, hero, record);
+    let order = plan_order_for(state, &effective_plans, hero, record);
     let body: Element<'static, Message> = if order.is_empty() {
         let hint = if state.opening {
             "正在读取装备…"
@@ -597,7 +634,7 @@ pub(super) fn table(
             .into()
     } else {
         let rows = order.into_iter().fold(column![].spacing(2), |rows, index| {
-            rows.push(line(&state.plans[index], Some(index)))
+            rows.push(line(effective_plans[index].as_ref(), Some(index)))
         });
         scrollable(rows)
             .direction(table_scroll())
@@ -608,7 +645,7 @@ pub(super) fn table(
             .into()
     };
     column![controls, header(state)]
-        .extend(current.map(|plan| line(plan, None)))
+        .extend(effective_current.as_deref().map(|plan| line(plan, None)))
         .push(body)
         .spacing(2)
         .height(Length::Fill)

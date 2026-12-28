@@ -5,8 +5,8 @@
     python scripts/build_rust_release.py --debug         # cargo build (debug profile)
 
 Outputs (relative to the repository root, one level above this crate):
-  release/e7-shop-bot-rs-portable/            e7-shop-bot.exe + README.md + LICENSE.txt
-  release/e7-shop-bot-rs-portable.zip         the same folder, zipped
+  release/E7-Loom-portable/                   E7-Loom.exe + README.txt + LICENSE.txt
+  release/E7-Loom-portable.zip                the same folder, zipped
 
 The ZIP is written with deterministic entry order and timestamps so repeated
 runs of the same binary produce a byte-identical archive.
@@ -18,7 +18,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -31,19 +30,19 @@ from pathlib import Path
 # a publish directory with any other checkout.
 ROOT = Path(__file__).resolve().parent.parent
 RELEASE_DIR = ROOT / 'release'
-DIST = RELEASE_DIR / 'e7-shop-bot-rs-portable'
-ZIP_PATH = RELEASE_DIR / 'e7-shop-bot-rs-portable.zip'
-EXE_NAME = 'e7-shop-bot.exe'
+DIST = RELEASE_DIR / 'E7-Loom-portable'
+ZIP_PATH = RELEASE_DIR / 'E7-Loom-portable.zip'
+EXE_NAME = 'E7-Loom.exe'
 
 # README.txt shipped to end users. Deliberately *not* the crate's README.md:
 # that one is developer documentation (crate layout, Cargo.lock, renderer
 # internals) and is useless to someone who just unzipped a portable build.
-README_TEXT = """第七史诗助手 · Rust 版（便携版）
+README_TEXT = """E7-Loom（便携版）
 ======================================
 
 本目录内容
 ----------
-  e7-shop-bot.exe     主程序（CLI + 图形界面，单文件自包含）
+  E7-Loom.exe         主程序（CLI + 图形界面，单文件自包含）
   README.txt          本文件
   LICENSE.txt         许可声明
   version.json        版本号
@@ -52,11 +51,11 @@ README_TEXT = """第七史诗助手 · Rust 版（便携版）
 
 运行
 ----
-  双击 e7-shop-bot.exe            → 打开图形界面
-  e7-shop-bot.exe --help          → 命令行用法
+  双击 E7-Loom.exe                → 打开图形界面
+  E7-Loom.exe --help              → 命令行用法
 
   商店：先进入秘密商店，关闭弹窗。唯一的 STOVE 官方游戏窗口自动绑定；
-  多开或模拟器请点「选择」手动绑定，模拟器建议 16:9 横屏并收起工具栏。
+  多开或模拟器请点「选择游戏窗口」手动绑定，模拟器建议 16:9 横屏并收起工具栏。
   「模拟运行」只用假数据。后台消息无效时可在选窗面板开启前台兼容模式，
   会占用鼠标，需保持游戏在前台且无遮挡。友情书签默认关闭，不计入金币估算。
   刷新预算用完后仍扫完最后一页；购买数量目标任一达成即停止。
@@ -78,10 +77,11 @@ README_TEXT = """第七史诗助手 · Rust 版（便携版）
   每两件夹攻套增加 8 个百分点。暴击率/暴伤/夹攻率按 100%/350%/30% 封顶，偏离各英雄合格标准点越远扣分越多；留空不硬限。神器按职业或通用筛选。
 神器库按同名分组，可按数量排序；图鉴库跟随当前数据源，外部文件更新后自动刷新。旧数据缺少突破记录时请重新同步或采集。
   「跟踪文件变化」每 2 秒检查一次装备文件，不直接从游戏登录获取数据。
-  调节条件只修改草稿，点击「生成配装」才计算，最多对比 30 套。
+  调节条件只修改草稿，点击「生成配装」才计算，可在对比栏自定义方案保留数（默认 30 套）。
+  各英雄个人配装偏好自动持久化保存，云同步档案按账号标识继承。可在「数据源管理」点「导入 Fribbels 偏好」读取本机自动存档或指定完整 JSON，先预览逐英雄勾选后再补录空缺设置，不改动当前装备库。
   选择外部文件后会记住文件位置，点击「恢复默认来源」可切回默认目录。文件时间只代表上次保存时间。
   纯净模式可点击属性名调整有效词条。借装开关允许借用其他英雄的未锁定装备。
-  在「选择英雄」面板点「全队自动配装」可多选或按筛选「全选当前」英雄一键配装：先将所选英雄装备视作卸下并与未佩戴装备混合，再统一全局优化再分配，未选英雄装备保持不动；结果弹窗支持「一键全队穿戴」或「仅保存到配装库」。单人「穿戴为主配装」会替换主配装并更新装备归属；「存为备选方案」仅保存预览，主配装删除后首个备选自动升为主配装并穿戴。
+  在「选择英雄」面板点「全队自动配装」可多选或按筛选「全选当前」英雄进入批量配装工作区：支持拖拽或直接输入序号调整分配优先级、锁定保留方案、统一设置共同条件与逐英雄精调，一键全局分配后再「一键穿戴」或「存配装库」。单人「穿戴为主配装」会替换主配装并更新装备归属；「存为备选方案」仅保存预览，主配装删除后首个备选自动升为主配装并穿戴。
   Magpie MCP 开关允许已接入的 AI 助手访问当前装备档，跨重启保留。关闭或换档可停止共享，推荐需在界面确认保存。
   当前穿戴按同一目标显示有效分，推荐列表排除相同的六件装备、神器、专属和刻印组合。缺少合格榜单记录的主套装，仅在官方穿戴统计和英雄推荐均支持时才用社区均值估算，并标注「估算」。榜单参考取同一套榜前有效属性（含实际暴击率与散件标注）。每位最多六套玩法，点玩法名切换，点击玩法名展开列表，按来源、原排名和套装图标直选，当前项高亮。Epic7DB 转录自 Fribbels，攻、血、防约有 ±2% 扰动，无法验证逐件词条。
   双暴评分按各英雄标准点计算（常规输出 100%/350%，札哈克、智武 50%/350%，斗神诺托斯 50%/175%，克制或暴伤增益自动调整）：小幅偏离几乎不扣分，每多偏离 2.5% 惩罚按指数级加大；不可暴击英雄不受双暴扣分影响，必暴英雄仅对暴伤溢出扣分。旁观者和英、克莉丝媞、赛姬超越者、深渊优芬妮等机制自动生效，悬停有效分可查看直白的加减分明细。
@@ -90,7 +90,8 @@ README_TEXT = """第七史诗助手 · Rust 版（便携版）
   点表头选择类型，再点「按此技能排序」并重新生成配装。自身和目标状态默认关闭，目标防御 1500。
   悬停「烧魂」查看灵魂消耗和技能效果。抗穿与减伤可调。伤害按满强化估算，未涵盖全部被动、神器触发和追击。
   推荐套装会检查弱化与单体攻击机制。需要驱散、退条或增加冷却时，可手动指定命中需求。
-  同名英雄使用号机按钮，空白处选人。完整穿戴自动入配装库，改造数值以金色显示。重铸预测不修改当前属性。
+  同名英雄使用号机按钮，空白处选人。完整穿戴自动入配装库，改造数值以金色显示。配装页默认开启「重铸」开关，未重铸 Lv85 装备按重铸后属性参与配装与溢出联动，点击装备底下带 ↑ 的分数可单件切换重铸前后预览（仅预览用，入库及四库界面保持未重铸原效果）。
+  属性转换提示在强化次数 <= 1 或数值 <= 阈值时生效，悬停可查看按角色定位与核心属性排序的推荐转换目标及预计亏损。
   悬停库存来源看导入质量，悬停装备分看重铸和改造信息。组合排序依次点击最多三个表头，再点同列反向。
   英雄图鉴按导入记录点亮，标有「未拥有」的英雄也可配装并收藏。保存模拟配装不会点亮英雄。
   图鉴与配装库共用属性、职业、星座和初始星级筛选。配装库展示各号机的穿戴与附件，空实例不入库。
@@ -109,29 +110,29 @@ README_TEXT = """第七史诗助手 · Rust 版（便携版）
 
 常用命令
 --------
-  e7-shop-bot gear heroes                  输出英雄、属性顺序和套装列表
-  e7-shop-bot gear mcp                     本地 MCP 标准输入输出服务
-  e7-shop-bot gear solve gear.txt c1001    生成配装结果 JSON
-  e7-shop-bot gear cloud sync              拉取百里云端快照并更新当前库存
-  e7-shop-bot gear update [APK]            手动联网检查，或指定 APK 离线更新
-  e7-shop-bot doctor [--forge]             检查商店或打铁画面
-  e7-shop-bot list-windows                 列出可见窗口（拿句柄）
-  e7-shop-bot capture <句柄> out.png       抓取窗口截图（只读，不点击）
-  e7-shop-bot price out.png                读取购买弹窗里的金币价格
-  e7-shop-bot verify out.png               完整弹窗校验 + 各阶段耗时
-  e7-shop-bot scan out.png                 对截图做图标识别
-  e7-shop-bot diagnose out.png             完整诊断（识别 + 弹窗校验）
-  e7-shop-bot run --fake --max-refreshes 2 模拟运行，验证流程
-  e7-shop-bot run --dry-run                 自动选 STOVE，只读识别
-  e7-shop-bot run --window <句柄>           手选游戏或模拟器，只读识别
-  e7-shop-bot run --live --max-refreshes 1  真实点击，最多刷新一次
+  E7-Loom gear heroes                      输出英雄、属性顺序和套装列表
+  E7-Loom gear mcp                         本地 MCP 标准输入输出服务
+  E7-Loom gear solve gear.txt c1001        生成配装结果 JSON
+  E7-Loom gear cloud sync                  拉取百里云端快照并更新当前库存
+  E7-Loom gear update [APK]                手动联网检查，或指定 APK 离线更新
+  E7-Loom doctor [--forge]                 检查商店或打铁画面
+  E7-Loom list-windows                     列出可见窗口（拿句柄）
+  E7-Loom capture <句柄> out.png           抓取窗口截图（只读，不点击）
+  E7-Loom price out.png                    读取购买弹窗里的金币价格
+  E7-Loom verify out.png                   完整弹窗校验 + 各阶段耗时
+  E7-Loom scan out.png                     对截图做图标识别
+  E7-Loom diagnose out.png                 完整诊断（识别 + 弹窗校验）
+  E7-Loom run --fake --max-refreshes 2     模拟运行，验证流程
+  E7-Loom run --dry-run                    自动选 STOVE，只读识别
+  E7-Loom run --window <句柄>              手选游戏或模拟器，只读识别
+  E7-Loom run --live --max-refreshes 1     真实点击，最多刷新一次
   可选参数：--foreground 前台鼠标；--friendship 额外购买友情书签
-  e7-shop-bot --overlay                    打开图形界面并同时显示悬浮统计窗
+  E7-Loom --overlay                        打开图形界面并同时显示悬浮统计窗
 
 坐标：不需要预先校准
 --------------------
   每个动作点在运行时**实时识别**；识别不到才依次回退到「本轮学到的位置 →
-  用户校准值 → 出厂比例锚点」。因此「设置」页整页留空也能跑。
+  用户校准值 → 出厂比例锚点」。无需预先校准即可直接运行。
 
   日志里会标出每个点来自哪一级：实时识别 / 本轮学到 / 用户校准 / 安卓坐标 / 比例兜底。
   反复看到「比例兜底」说明识别没命中，应检查游戏窗口是否为无边框全屏、
@@ -153,14 +154,14 @@ README_TEXT = """第七史诗助手 · Rust 版（便携版）
 
 注意
 ----
-  · 配置文件默认位于 %USERPROFILE%\\.e7-shop-bot\\profile.json
-    可用环境变量 E7_SHOP_BOT_PROFILE 覆盖。
+  · 配置文件默认位于 %USERPROFILE%\\.e7-shop-bot\\profile.json（保留旧路径兼容）
+    可用环境变量 E7_LOOM_PROFILE（或 E7_SHOP_BOT_PROFILE）覆盖。
   · **单文件自包含**：不需要 onnxruntime.dll 或任何外部运行时。
     图标模板与数字模板（每个字形约 0.4 KB）都已编进 exe。
   · 游戏自动化可能违反游戏或平台条款，请自行评估风险。
 """
 
-LICENSE = """e7-shop-bot-rs — 第七史诗「秘密商店」自动刷店助手（Rust 实现）
+LICENSE = """E7-Loom — 《第七史诗》（Epic Seven）Windows 桌面配装器与助手
 Copyright (c) 2026
 
 本目录内只有可执行文件、说明文档与本许可声明；程序为单文件自包含，
@@ -258,14 +259,13 @@ def package(exe: Path) -> tuple[Path, Path]:
     cargo_data = tomllib.loads((ROOT / 'Cargo.toml').read_text(encoding='utf-8'))
     version = cargo_data.get('workspace', {}).get('package', {}).get('version') or 'unknown'
     (DIST / 'version.json').write_text(
-        json.dumps({'name': 'e7-shop-bot-rs', 'version': version}, ensure_ascii=False, indent=2)
-        + '\n',
+        json.dumps({'name': 'E7-Loom', 'version': version}, ensure_ascii=False, indent=2) + '\n',
         encoding='utf-8',
         newline='\n',
     )
     (DIST / 'DEPENDENCIES.json').write_bytes(dependency_manifest())
 
-    members = ['e7-shop-bot.exe', 'LICENSE.txt', 'README.txt', 'version.json', 'DEPENDENCIES.json']
+    members = [EXE_NAME, 'LICENSE.txt', 'README.txt', 'version.json', 'DEPENDENCIES.json']
     checksums = ''.join(
         f'{hashlib.sha256((DIST / name).read_bytes()).hexdigest()}  {name}\n' for name in members
     )

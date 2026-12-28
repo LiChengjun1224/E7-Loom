@@ -76,7 +76,7 @@ jobs:
         run: |
           python scripts/build_rust_release.py
           $zip = "${{ steps.meta.outputs.zip }}"
-          Copy-Item "release/e7-shop-bot-rs-portable.zip" "release/$zip" -Force
+          Copy-Item "release/E7-Loom-portable.zip" "release/$zip" -Force
           $hash = (Get-FileHash "release/$zip" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $zip" | Set-Content -Path "release/$zip.sha256" -Encoding ascii -NoNewline
 
@@ -98,7 +98,7 @@ jobs:
           python -c "from PIL import Image; im=Image.open('assets/ui/app_icon.png').convert('RGBA'); im.save(r'$ico', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])"
 
           $iss = if (Test-Path "scripts/installer.iss") { "scripts/installer.iss" } else { "packaging/scripts/installer.iss" }
-          $srcDir = Join-Path $PWD "release\e7-shop-bot-rs-portable"
+          $srcDir = Join-Path $PWD "release\E7-Loom-portable"
           $outDir = Join-Path $PWD "release"
           & $iscc `
             "/DMyAppVersion=${{ steps.meta.outputs.version }}" `

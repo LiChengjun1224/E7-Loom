@@ -5,7 +5,8 @@
 
 use iced::advanced::widget::tree::{State as TreeState, Tag};
 use iced::advanced::{
-    Clipboard, Layout, Overlay, Shell, Widget, layout, mouse, overlay, renderer, widget::Tree,
+    Clipboard, Layout, Overlay, Renderer as _, Shell, Widget, layout, mouse, overlay, renderer,
+    widget::Tree,
 };
 use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
 
@@ -101,6 +102,7 @@ impl<'a, Message: 'a> Widget<Message, iced::Theme, iced::Renderer> for Popup<'a,
             self.menu = None;
             state.pressed_at = None;
             shell.capture_event();
+            shell.invalidate_layout();
             shell.request_redraw();
             return;
         }
@@ -257,6 +259,12 @@ impl<Message> Overlay<Message, iced::Theme, iced::Renderer> for Menu<'_, '_, Mes
         let bounds = layout.bounds();
         let inside = cursor.is_over(bounds);
         match event {
+            Event::Window(iced::window::Event::Unfocused) => {
+                self.state.is_open = false;
+                self.state.pressed_at = None;
+                shell.invalidate_layout();
+                shell.request_redraw();
+            }
             Event::Keyboard(iced::keyboard::Event::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                 ..
@@ -264,6 +272,7 @@ impl<Message> Overlay<Message, iced::Theme, iced::Renderer> for Menu<'_, '_, Mes
                 self.state.is_open = false;
                 self.state.pressed_at = None;
                 shell.capture_event();
+                shell.invalidate_layout();
                 shell.request_redraw();
             }
             Event::Mouse(mouse::Event::ButtonPressed(
@@ -281,6 +290,7 @@ impl<Message> Overlay<Message, iced::Theme, iced::Renderer> for Menu<'_, '_, Mes
                     // 点菜单外（含触发器本身）：收起，且不让底下的控件跟着响应。
                     self.state.is_open = false;
                     self.state.pressed_at = None;
+                    shell.invalidate_layout();
                     shell.request_redraw();
                 }
                 shell.capture_event();
@@ -299,9 +309,14 @@ impl<Message> Overlay<Message, iced::Theme, iced::Renderer> for Menu<'_, '_, Mes
                 }
                 if !dragged && (!inside || shell.is_event_captured()) {
                     self.state.is_open = false;
+                    shell.invalidate_layout();
                 }
                 shell.capture_event();
                 shell.request_redraw();
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { .. }) if inside => {
+                self.forward(event, layout, cursor, renderer, clipboard, shell);
+                shell.capture_event();
             }
             _ => self.forward(event, layout, cursor, renderer, clipboard, shell),
         }
@@ -313,13 +328,19 @@ impl<Message> Overlay<Message, iced::Theme, iced::Renderer> for Menu<'_, '_, Mes
         cursor: mouse::Cursor,
         renderer: &iced::Renderer,
     ) -> mouse::Interaction {
-        self.menu.as_widget().mouse_interaction(
+        let interaction = self.menu.as_widget().mouse_interaction(
             &*self.tree,
             layout,
             cursor,
             &layout.bounds(),
             renderer,
-        )
+        );
+        // 只要光标落在菜单内就返回非 None（Idle），阻止 iced 把 cursor 透传给底层触发悬停或 Tooltip。
+        if interaction == mouse::Interaction::None && cursor.is_over(layout.bounds()) {
+            mouse::Interaction::Idle
+        } else {
+            interaction
+        }
     }
 
     fn draw(
@@ -330,14 +351,17 @@ impl<Message> Overlay<Message, iced::Theme, iced::Renderer> for Menu<'_, '_, Mes
         layout: Layout<'_>,
         cursor: mouse::Cursor,
     ) {
-        self.menu.as_widget().draw(
-            &*self.tree,
-            renderer,
-            theme,
-            style,
-            layout,
-            cursor,
-            &layout.bounds(),
-        );
+        let bounds = layout.bounds().expand(1.0);
+        renderer.with_layer(bounds, |renderer| {
+            self.menu.as_widget().draw(
+                &*self.tree,
+                renderer,
+                theme,
+                style,
+                layout,
+                cursor,
+                &bounds,
+            );
+        });
     }
 }

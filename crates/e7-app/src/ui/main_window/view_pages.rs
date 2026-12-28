@@ -28,14 +28,15 @@ impl ShopBotApp {
                 let brand = row![
                     image(self.assets.brand.clone()).width(36).height(36),
                     column![
-                        text("Orbis").font(title_font()).size(18),
-                        text("第七史诗助手").size(11).color(epic::MUTED)
+                        text("E7-Loom").font(title_font()).size(18),
+                        text("第七史诗桌面助手").size(11).color(epic::MUTED)
                     ],
                     motion::change(&self.status, 0, pill(&self.status, self.status_color()))
                 ]
                 .align_y(iced::Alignment::Center)
                 .spacing(10);
-                let overlay = icon_action('\u{e3b2}', label, action, ButtonKind::Secondary);
+                let overlay =
+                    icon_action('\u{e3b2}', label, action, ButtonKind::Secondary).padding([6, 12]);
                 let right: Element<'_, Message> = if let Some(update) = self.app_update_button() {
                     row![update, overlay]
                         .spacing(8)

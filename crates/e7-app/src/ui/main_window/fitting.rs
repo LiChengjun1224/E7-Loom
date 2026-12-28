@@ -8,6 +8,9 @@ use iced::Alignment::Center;
 mod analysis;
 #[macro_use]
 mod assets;
+mod batch;
+
+const SVG_UNDO: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 3.5L2.5 6.5L5.5 9.5"/><path d="M3 6.5H9.5A3.5 3.5 0 1 1 9.5 13.5H6"/></svg>"#;
 mod cards;
 mod cloud;
 mod comparison;
@@ -141,6 +144,8 @@ pub enum Event {
     MainStat(usize, Option<usize>),
     Range(range::Edit),
     Equipped(bool),
+    AssumeReforge(bool),
+    ToggleReforgePreview(String),
     Strict(bool),
     Useful(usize),
     Weight(usize, u8),
@@ -168,14 +173,28 @@ pub enum Event {
     Roster(bool),
     RosterTeam(Vec<String>),
     RosterReady(u64, Result<Arc<gear::roster::Report>, String>),
+    Batch(batch::Command),
+    BatchSingleReady(u64, String, Result<Build, String>),
     InspectRoster(usize),
     ShowRoster,
+}
+
+/// 默认开启的布尔开关，便于 `#[derive(Default)]` 自动保持开启态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DefaultTrue(pub(super) bool);
+
+impl Default for DefaultTrue {
+    fn default() -> Self {
+        Self(true)
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Fitting {
     library: library::State,
     picker: picker::State,
+    pub(super) batch: batch::State,
+    prefs: gear::prefs::HeroPrefStore,
     catalog: Option<Arc<Catalog>>,
     loading: bool,
     equipped: Option<Build>,
@@ -213,6 +232,8 @@ pub(super) struct Fitting {
     tag_draft: gear::Link,
     editing_link: Option<Tag>,
     include_equipped: bool,
+    assume_reforge: DefaultTrue,
+    reforge_overrides: std::collections::HashSet<String>,
     strict: bool,
     useful: Option<[bool; LABELS.len()]>,
     imprint: Option<ImprintChoice>,
@@ -405,6 +426,7 @@ impl Fitting {
             include_equipped: self.include_equipped,
             only_current: !self.include_equipped,
             strict: self.strict,
+            assume_reforge: self.assume_reforge.0,
             useful: self.useful,
             weights: self.weights,
             excluded_sets: SETS
@@ -451,6 +473,9 @@ impl Fitting {
         self.sort = None;
         self.secondary.clear();
         self.roster = None;
+        if self.batch.active {
+            self.sync_batch_to_roster();
+        }
         self.refresh_counts();
     }
     fn refresh_candidates(&mut self) {
@@ -462,7 +487,13 @@ impl Fitting {
             let record = Worn::for_hero(&inventory.worn, hero);
             let rejection = goal.piece_filter(hero, record);
             for piece in &inventory.items {
-                if let Some(reason) = rejection(piece) {
+                let effective = if goal.assume_reforge {
+                    piece.reforged_preview()
+                } else {
+                    None
+                };
+                let candidate = effective.as_ref().unwrap_or(piece);
+                if let Some(reason) = rejection(candidate) {
                     *exclusions[piece.slot].entry(reason).or_insert(0usize) += 1;
                 } else {
                     counts[piece.slot] += 1;
@@ -588,10 +619,62 @@ impl Fitting {
         self.accessories = Accessories::default();
         self.include_equipped = false;
         self.strict = false;
+        self.assume_reforge = DefaultTrue(true);
+        self.reforge_overrides.clear();
         self.useful = None;
         self.weights = [0; LABELS.len()];
         self.excluded.fill(false);
         self.imprint = None;
+    }
+
+    /// 当前配装界面是否以重铸后 Lv90 属性预览指定装备。
+    pub(super) fn reforge_active(&self, piece: &gear::Piece) -> bool {
+        piece.can_reforge_preview()
+            && (self.assume_reforge.0 ^ self.reforge_overrides.contains(&piece.id))
+    }
+
+    pub(super) fn preview_piece(&self, piece: &gear::Piece) -> gear::Piece {
+        if self.reforge_active(piece)
+            && let Some(projected) = piece.reforged_preview()
+        {
+            projected
+        } else {
+            piece.clone()
+        }
+    }
+
+    /// 按当前配装页的重铸开关与单件切换状态，返回用于面板/溢出/属性转换联动的预览方案。
+    pub(super) fn preview_build(&self, build: &Build, hero: &Hero) -> Build {
+        let mut preview = build.clone();
+        let mut any_changed = false;
+        for piece in &mut preview.pieces {
+            if self.reforge_active(piece)
+                && let Some(projected) = piece.reforged_preview()
+            {
+                *piece = projected;
+                any_changed = true;
+            }
+        }
+        // 当存在重铸预览，或原本由重铸模式求出的方案被手动关闭了重铸/单件还原时，统一重算面板与溢出。
+        // 沿用方案自身固化的刻印与神器，避免把单人页草稿注入「当前」行或其他已生成候选行。
+        let needs_recalc =
+            any_changed || preview.pieces.iter().any(gear::Piece::can_reforge_preview);
+        if needs_recalc {
+            let mut accessories = build.accessories.clone();
+            accessories.artifact.get_or_insert_with(String::new);
+            let goal = Goal {
+                imprint: Some(build.imprint.map(|bonus| bonus.choice).unwrap_or_default()),
+                accessories,
+                ..Default::default()
+            };
+            if let Ok((stats, overflow)) =
+                goal.preview_panel(hero, self.inventory.as_deref(), &preview.pieces)
+            {
+                preview.stats = stats;
+                preview.overflow = overflow;
+            }
+        }
+        preview
     }
     fn reset(&mut self) {
         self.reset_confirm = false;
@@ -743,6 +826,70 @@ impl ShopBotApp {
 }
 
 impl Fitting {
+    pub(super) fn pref_scope(&self) -> String {
+        if self.using_library_source()
+            && let Some(active) = &self.library.active
+        {
+            return active.preference_scope();
+        }
+        if let Some(inventory) = &self.inventory {
+            return inventory.key().to_owned();
+        }
+        "default".to_owned()
+    }
+
+    pub(super) fn pref_key(&self, hero_id: &str, instance: Option<&str>) -> String {
+        gear::prefs::HeroPrefStore::key(&self.pref_scope(), hero_id, instance)
+    }
+
+    pub(super) fn hero_pref(&self, hero_id: &str, instance: Option<&str>) -> gear::prefs::HeroPref {
+        let key = self.pref_key(hero_id, instance);
+        self.prefs.get(&key).cloned().unwrap_or_default()
+    }
+
+    pub(super) fn migrate_active_scope(&mut self) {
+        if self.using_library_source()
+            && let Some(active) = &self.library.active
+            && let Err(e) = self
+                .prefs
+                .migrate_scope(&active.entry.key, &active.preference_scope())
+        {
+            self.notify(Notice::Failure, e);
+        }
+    }
+
+    pub(super) fn load_pref_for_current(&mut self) {
+        let Some((hero_id, instance)) = self.current().map(|h| (h.id.clone(), h.instance.clone()))
+        else {
+            self.reset_conditions();
+            return;
+        };
+        let key = self.pref_key(&hero_id, instance.as_deref());
+        if let Some(pref) = self.prefs.get(&key).cloned() {
+            let goal = pref.to_goal(self.effective_plan_limit());
+            self.load_goal(goal);
+        } else {
+            self.reset_conditions();
+        }
+    }
+
+    fn write_current_pref(
+        &mut self,
+        pref: gear::prefs::HeroPref,
+        in_refine: bool,
+    ) -> Result<bool, String> {
+        let Some(hero) = self.current() else {
+            return Ok(false);
+        };
+        let key = self.pref_key(&hero.id, hero.instance.as_deref());
+        let changed = self.prefs.set(key, pref)?;
+        if changed && !in_refine {
+            // 单人编辑结束上一轮批量撤销历史，避免旧快照回滚后来的单人修改。
+            self.batch.undo_stack.clear();
+        }
+        Ok(changed)
+    }
+
     fn apply_goal(&mut self, goal: Goal) {
         self.load_goal(goal);
         self.applied = Some(self.goal());
@@ -754,6 +901,7 @@ impl Fitting {
         self.choosing_axis = false;
         self.reference_menu = false;
         self.applied_analysis = None;
+        self.reforge_overrides.clear();
         self.range.load(&goal);
         self.style = goal.style;
         self.tags = goal.tags;
@@ -787,6 +935,7 @@ impl Fitting {
         self.accessories = goal.accessories;
         self.imprint = goal.imprint;
         self.include_equipped = goal.include_equipped;
+        self.assume_reforge = DefaultTrue(goal.assume_reforge);
         self.strict = goal.strict;
         self.useful = goal.useful;
         if (gear::PLAN_LIMIT_MIN..=gear::PLAN_LIMIT_MAX).contains(&goal.plan_limit) {

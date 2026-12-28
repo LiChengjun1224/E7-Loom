@@ -86,7 +86,8 @@ fn navigation_stays_centered_across_pages_and_window_sizes() {
     let renderer = test_renderer();
     let mut app = ShopBotApp::default();
     for size in [
-        Size::new(1000., 680.),
+        Size::new(960., 680.),
+        Size::new(1080., 700.),
         Size::new(1220., 760.),
         Size::new(1600., 900.),
     ] {
@@ -99,8 +100,42 @@ fn navigation_stays_centered_across_pages_and_window_sizes() {
                 view.as_widget_mut()
                     .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
             let tabs = navigation(Layout::new(&node)).expect("navigation row");
-            assert_eq!(tabs.center_x(), size.width / 2., "{page:?}");
-            assert_eq!(tabs.y, 13., "{page:?}");
+            assert_eq!(tabs.center_x(), size.width / 2., "{page:?} @ {size:?}");
+            assert_eq!(tabs.y, 13., "{page:?} @ {size:?}");
+            // 校验顶部栏左、中、右三段互不重叠，品牌与状态胶囊不超出左槽、不换行遮挡。
+            let header = &node.children()[0].children()[0].children()[0];
+            assert_eq!(header.children().len(), 3, "{page:?} @ {size:?}");
+            let left_slot = header.children()[0].bounds();
+            let mid_slot = header.children()[1].bounds();
+            let right_slot = header.children()[2].bounds();
+            assert!(
+                left_slot.x + left_slot.width <= mid_slot.x + 0.5,
+                "{page:?} @ {size:?}: left header {left_slot:?} overlaps tabs {mid_slot:?}"
+            );
+            assert!(
+                mid_slot.x + mid_slot.width <= right_slot.x + 0.5,
+                "{page:?} @ {size:?}: tabs {mid_slot:?} overlaps right header {right_slot:?}"
+            );
+            if page == Page::Stats {
+                let brand_row = &header.children()[0].children()[0].children()[0];
+                let brand_bounds = brand_row.bounds();
+                assert!(
+                    brand_bounds.width <= left_slot.width + 0.5,
+                    "Stats @ {size:?}: E7-Loom brand clipped: {brand_bounds:?} > {left_slot:?}"
+                );
+                assert!(
+                    brand_bounds.height <= left_slot.height + 0.5,
+                    "Stats @ {size:?}: E7-Loom brand wrapped vertically: {brand_bounds:?} > {left_slot:?}"
+                );
+                for pair in brand_row.children().windows(2) {
+                    assert!(
+                        pair[0].bounds().x + pair[0].bounds().width <= pair[1].bounds().x + 0.5,
+                        "Stats @ {size:?}: brand items overlap {:?} vs {:?}",
+                        pair[0].bounds(),
+                        pair[1].bounds()
+                    );
+                }
+            }
         }
     }
 }

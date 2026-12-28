@@ -256,6 +256,14 @@ fn records(value: &Value) -> Vec<(Option<&String>, &Value)> {
 }
 
 impl Snapshot {
+    /// 偏好随账号而非每次同步的文件哈希隔离。只读取已有元数据。
+    pub(crate) fn preference_scope(&self) -> String {
+        match self.cloud_account.as_deref().filter(|id| valid_key(id)) {
+            Some(id) => format!("cloud-{id}"),
+            None => self.entry.key.clone(),
+        }
+    }
+
     pub fn catalog_only(catalog: &Catalog) -> Self {
         Self {
             atlas: catalog.heroes.keys().cloned().collect(),

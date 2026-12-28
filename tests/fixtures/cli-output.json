@@ -1,6 +1,6 @@
 {
-  "version": "45c8f3c797a9b3eebe8fc6c93a77c5007281d789057683ace8e4208147b43a90",
-  "--help": "9000c1ecd46a549f2af73c9b68c7a833c4041cd063f48d5259e52ad65971acaa",
+  "version": "7f77b5291da21ea01b6da864b19a8d0700bb4a2df8b8f4d3ade4f248ce2ec648",
+  "--help": "b0012fbc3232c36c8581b6aaba3736824b4e1adc65d7ebd2f089eb94c7f37541",
   "run --fake --max-refreshes 2 --json": "948d0963263076444e0fa79480b008d6bb626675b9e104d64ece8cff5741a8f4",
   "run --fake --max-refreshes 2": "5fb1e11f4e6ffb75c5aa9cd90421b064c7c49e0bd78420543b410f07ca67a279",
   "replay tests/fixtures/shop --max-ticks 6 --json": "f0a82ea4112bd262c2b1edb364133160072c72383d4089de919d0ab6bc73959e",

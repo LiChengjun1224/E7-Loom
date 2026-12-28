@@ -12,6 +12,7 @@
 
 use iced::widget::{button, container, progress_bar, scrollable, text_input, toggler};
 use iced::{Background, Border, Color, Shadow, Theme};
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // 调色板
@@ -42,6 +43,19 @@ const ON_GOLD: Color = rgb(0x1B, 0x15, 0x08);
 pub(super) const RADIUS_CARD: f32 = 8.0;
 pub(super) const OVERLAY_RADIUS: f32 = 14.0;
 const RADIUS_CONTROL: f32 = 8.0;
+
+// ---------------------------------------------------------------------------
+// 悬浮提示触发延迟（按场景分层）
+// ---------------------------------------------------------------------------
+
+/// 图标/角标等无文字控件：快速识义，同时避免 0ms 划过闪烁。
+pub(super) const TIP_ICON: Duration = Duration::from_millis(180);
+/// 数值差异、截断文本、禁用原因、已选摘要等短信息核查。
+pub(super) const TIP_DETAIL: Duration = Duration::from_millis(260);
+/// 装备组、神器卡、专属装备、技能/特质等重内容预览卡。
+pub(super) const TIP_PREVIEW: Duration = Duration::from_millis(320);
+/// 有清晰文字标签的按钮/开关/配置项补充说明。
+pub(super) const TIP_HELP: Duration = Duration::from_millis(480);
 
 // ---------------------------------------------------------------------------
 // 容器
@@ -164,13 +178,15 @@ pub(super) fn dot_style(color: Color) -> container::Style {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ButtonKind {
-    /// 金色实底：每屏只出现一次的主操作（开始委托）。
+    /// 金色实底：每屏只出现一次的主操作（开始委托、确认提交）。
     Primary,
+    /// 蓝色淡底：换文件、导入偏好、外部读取、云同步等数据来源/辅助操作。
+    Info,
     /// 次级：深色底 + 细边框。
     Secondary,
     /// 幽灵：无底色，悬停才显形。用于关闭、展开这类低权重操作。
     Ghost,
-    /// 危险：红色淡底。
+    /// 危险：红色淡底。用于删除、停止、放弃当前预览的醒目取消。
     Danger,
 }
 
@@ -202,6 +218,20 @@ pub(super) fn button_style(kind: ButtonKind, status: button::Status) -> button::
             },
             ON_GOLD,
             Color::TRANSPARENT,
+        ),
+        ButtonKind::Info => (
+            over(
+                BLUE.scale_alpha(if pressed {
+                    0.08
+                } else if hovered {
+                    0.22
+                } else {
+                    0.14
+                }),
+                SURFACE,
+            ),
+            rgb(0xA6, 0xD1, 0xFA),
+            BLUE.scale_alpha(if hovered { 0.70 } else { 0.40 }),
         ),
         ButtonKind::Secondary => (
             if pressed {
@@ -371,37 +401,20 @@ pub(super) fn progress_style(accent: Color) -> progress_bar::Style {
     }
 }
 
-/// 细滚动条：平时很淡，悬停/拖动时变亮。比完全隐藏更能提示「这里能滚」。
-pub(super) fn scrollable_style(_theme: &Theme, status: scrollable::Status) -> scrollable::Style {
-    let active = matches!(
-        status,
-        scrollable::Status::Hovered { .. } | scrollable::Status::Dragged { .. }
-    );
-    let rail = scrollable::Rail {
-        background: None,
-        border: Border::default(),
-        scroller: scrollable::Scroller {
-            background: Background::Color(if active { BORDER_HI } else { BORDER }),
-            border: Border {
-                radius: 999.0.into(),
-                ..Border::default()
-            },
-        },
-    };
-    scrollable::Style {
-        container: container::Style::default(),
-        vertical_rail: rail,
-        horizontal_rail: rail,
-        gap: None,
-        // 0.14 新增的「自动滚动」浮层（滚动时闪现的方向提示）。
-        // 本程序没有自动滚动，浮层保持全透明，避免在浅色主题下反而更显眼。
-        auto_scroll: scrollable::AutoScroll {
-            background: Background::Color(Color::TRANSPARENT),
-            border: Border::default(),
-            shadow: Shadow::default(),
-            icon: Color::TRANSPARENT,
-        },
-    }
+pub(super) fn slim_scrollbar() -> scrollable::Scrollbar {
+    scrollable::Scrollbar::new()
+        .width(4)
+        .scroller_width(4)
+        .margin(1)
+}
+
+pub(super) fn slim_scroll() -> scrollable::Direction {
+    scrollable::Direction::Vertical(slim_scrollbar().spacing(9))
+}
+
+/// 滚动条样式：与原英雄详情弹层一致，采用 iced 默认主题配色（带轨道底色，触碰/拖动滑块时主题色高亮）。
+pub(super) fn scrollable_style(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    scrollable::default(theme, status)
 }
 
 // ---------------------------------------------------------------------------
@@ -516,8 +529,9 @@ mod tests {
         }
     }
 
-    const KINDS: [ButtonKind; 4] = [
+    const KINDS: [ButtonKind; 5] = [
         ButtonKind::Primary,
+        ButtonKind::Info,
         ButtonKind::Secondary,
         ButtonKind::Ghost,
         ButtonKind::Danger,

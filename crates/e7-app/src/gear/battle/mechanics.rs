@@ -152,6 +152,52 @@ pub fn mechanics(hero_id: &str, slot: u8, b: Battle) -> Vec<Mechanic> {
     }
     // 2. 技能级机制。
     match (hero_id, slot) {
+        ("c1009", 3) => out.push(Mechanic::HighestStatPen {
+            label: "最高防御目标",
+            pen: 1.,
+        }),
+        ("c1006", 2) | ("c1069", 3) => out.push(Mechanic::SelfState {
+            label: if hero_id == "c1006" {
+                "自身隐身"
+            } else {
+                "自身无敌"
+            },
+            atk: 0.,
+            bonus: 0.,
+            pen: 0.6,
+        }),
+        ("c1072", 3) => out.push(Mechanic::DebuffPen),
+        ("c1013", 3) => out.push(Mechanic::LowHpAttack),
+        ("c1101", 2) => out.push(Mechanic::FocusHp),
+        ("c1020", 3) => out.push(Mechanic::FullResource {
+            label: "专注力已满",
+            inc: 0.,
+            rate: 0.25,
+        }),
+        ("c1008" | "c1135" | "c1141" | "c1161" | "c1183" | "c5016" | "c5110" | "c6008", 1) => {
+            let (label, effect) = match hero_id {
+                "c1008" => ("非自身回合", "全体攻击"),
+                "c1135" => ("未发动暴焰", "无穿透"),
+                "c1141" => ("非自身回合", "倍率 1.0"),
+                "c1183" => ("非自身回合", "伤害 ×2"),
+                "c5110" => ("非自身回合", "单体 ×1.1"),
+                _ => ("非自身回合", "单体攻击"),
+            };
+            out.push(Mechanic::AlternateAttack { label, effect });
+        }
+        ("c1034", 3) => out.push(Mechanic::HighestStatPen {
+            label: "最高生命目标",
+            pen: 1.,
+        }),
+        ("c1104", 3) => out.push(Mechanic::HighestStatPen {
+            label: "最高生命目标",
+            pen: 0.7,
+        }),
+        ("c1004", 1) => out.push(Mechanic::FocusAttack),
+        ("c3143" | "c4143", 3) => out.push(Mechanic::TargetState {
+            label: "精英或首领",
+            bonus: 0.10,
+        }),
         ("c1023", 1) => out.push(Mechanic::SelfLostHpRate {
             factor: 0.20,
             default: 0,
@@ -431,7 +477,7 @@ pub fn mechanics(hero_id: &str, slot: u8, b: Battle) -> Vec<Mechanic> {
             stat: 1,
             self_higher: false,
             base_pen: 0.,
-            pen_per: 0.000063,
+            pen_per: 0.0000625,
             max_pen: 1.0,
             inc_per: 0.,
             max_inc: 0.,
@@ -473,7 +519,10 @@ pub fn mechanics(hero_id: &str, slot: u8, b: Battle) -> Vec<Mechanic> {
 }
 
 pub fn default_debuff_count(b: Battle) -> u8 {
-    u8::from(b.has(8)) + u8::from(b.has(10))
+    [b.has(8), b.has(10), b.taunted, b.stunned, b.sleeping]
+        .into_iter()
+        .map(u8::from)
+        .sum()
 }
 
 /// 供界面实时预览与公式共享：应用所有攻/血/防/速增益、固有叠层与毒雾固定攻击。
@@ -533,12 +582,7 @@ pub(super) fn apply_stat_buffs(hero_id: &str, slot: u8, b: Battle, s: &mut Stats
 
 /// 供界面实时预览与公式共享：返回计入出手前增益、开战转化、变身形态、固有叠层及毒雾固定攻击后的战斗面板。
 pub fn effective_stats(hero: &Hero, slot: u8, mut s: Stats, mut b: Battle) -> Stats {
-    if hero.id == "c2181" && b.alternate {
-        b.flags &= 1 << 7;
-    }
-    if hero.id == "c2128" {
-        b.flags &= !0x7f;
-    }
+    b.sanitize_effects(&hero.id);
     let effects: &[BeforeHit] = if hero.id == "c2185" && b.alternate && slot <= 2 {
         &[BeforeHit::Attack]
     } else {
@@ -574,17 +618,17 @@ pub fn effective_stats(hero: &Hero, slot: u8, mut s: Stats, mut b: Battle) -> St
 }
 
 pub(super) fn apply_mechanics(hero_id: &str, slot: u8, b: Battle, s: Stats, h: &mut Hit) {
-    if hero_id == "c1023" && slot == 1 && [0, 1, 3, 4, 5, 6].iter().any(|&i| b.has(i)) {
+    if hero_id == "c1023" && slot == 1 && b.has_self_buff() {
         // 凯隆自身带强化时 S1 变为全体攻击，烧魂倍率按条件分支取 1.1。
         h.single = false;
         if b.soulburn {
             h.rate = 1.1;
         }
     }
-    if hero_id == "c1009" && [0, 1, 3, 4, 5, 6].iter().any(|&i| b.has(i)) {
+    if hero_id == "c1009" && b.has_self_buff() {
         h.increase.0[4] += 0.50;
     }
-    if hero_id == "c1092" && slot == 1 && (b.has(9) || b.has(11)) {
+    if hero_id == "c1092" && slot == 1 && b.has_target_buff() {
         // heroes.json.gz 的索尔 S1 默认已含目标无强化 +20%。
         h.increase.0[4] = (h.increase.0[4] - 0.20).max(0.);
     }
@@ -737,30 +781,119 @@ pub(super) fn apply_mechanics(hero_id: &str, slot: u8, b: Battle, s: Stats, h: &
                     h.increase.0[4] += bonus;
                 }
             }
-            Mechanic::StatDiff {
-                stat,
-                self_higher,
-                base_pen,
-                pen_per,
-                max_pen,
-                inc_per,
-                max_inc,
-                ..
-            } => {
-                if let Some(target) = b.target_stat {
-                    let diff = if self_higher {
-                        s[stat] - f64::from(target)
-                    } else {
-                        f64::from(target) - s[stat]
-                    };
-                    if pen_per > 0. {
-                        h.pen = (base_pen + pen_per * diff.max(0.)).clamp(base_pen, max_pen);
+            Mechanic::AlternateAttack { .. } => {
+                let other = b.alternate_attack;
+                match hero_id {
+                    "c1008" => h.single = !other,
+                    "c1135" => h.pen = if other { 0. } else { 0.5 },
+                    "c1141" => h.rate = if other { 1. } else { 1.2 },
+                    "c1183" => {
+                        if other {
+                            h.rate *= 2.;
+                            h.bonus.0[1] *= 2.;
+                        }
                     }
-                    if inc_per > 0. {
-                        h.increase.0[4] += (inc_per * diff.max(0.)).clamp(0., max_inc);
+                    _ => {
+                        h.single = other;
+                        if other {
+                            match hero_id {
+                                "c1161" => h.rate = 0.85,
+                                "c5110" => h.rate = 1.1,
+                                _ => (),
+                            }
+                        }
                     }
+                }
+            }
+            Mechanic::DebuffPen => h.pen = debuff_pen(b),
+            Mechanic::FocusHp => {
+                if b.full_spirit {
+                    h.bonus.0[1] = 0.15;
+                }
+            }
+            Mechanic::LowHpAttack => {
+                if b.self_lost_hp.unwrap_or(0) > 25 {
+                    (h.rate, h.bonus.0[1]) = if b.soulburn { (1.25, 0.10) } else { (1., 0.08) };
+                }
+            }
+            Mechanic::HighestStatPen { pen, .. } => {
+                h.pen = if b.secondary_target { 0. } else { pen }
+            }
+            Mechanic::FocusAttack => {
+                if b.focus.unwrap_or(0) >= 2 {
+                    h.rate = 1.2;
+                    h.pen = 0.2;
+                }
+            }
+            m @ Mechanic::StatDiff { .. } => {
+                let effect = m.stat_effect(s, b.target_stat).unwrap();
+                if effect.penetration {
+                    h.pen = effect.value;
+                } else {
+                    h.increase.0[4] += effect.value;
                 }
             }
         }
     }
+}
+
+pub struct StatEffect {
+    pub own: f64,
+    pub difference: Option<f64>,
+    pub penetration: bool,
+    pub value: f64,
+    pub cap: f64,
+    pub remaining: f64,
+}
+
+impl Mechanic {
+    /// 保留有方向的差值供界面解释；差值不足或目标未填时仍有基础穿透。
+    pub fn stat_effect(self, stats: Stats, target: Option<u32>) -> Option<StatEffect> {
+        let Self::StatDiff {
+            stat,
+            self_higher,
+            base_pen,
+            pen_per,
+            max_pen,
+            inc_per,
+            max_inc,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let own = stats[stat];
+        let difference = target.map(|v| {
+            if self_higher {
+                own - f64::from(v)
+            } else {
+                f64::from(v) - own
+            }
+        });
+        let penetration = pen_per > 0.;
+        let (base, rate, cap) = if penetration {
+            (base_pen, pen_per, max_pen)
+        } else {
+            (0., inc_per, max_inc)
+        };
+        let delta = difference.unwrap_or_default();
+        let value = (base + rate * delta.max(0.)).min(cap);
+        Some(StatEffect {
+            own,
+            difference,
+            penetration,
+            value,
+            cap,
+            remaining: ((cap - base) / rate - delta - 1e-9).ceil().max(0.),
+        })
+    }
+}
+
+pub fn uses_current_hp(hero_id: &str, slot: u8) -> bool {
+    slot == 3 && matches!(hero_id, "c1133" | "c1148" | "c2102")
+}
+
+pub fn debuff_pen(b: Battle) -> f64 {
+    let count = b.target_debuffs.unwrap_or_else(|| default_debuff_count(b));
+    (0.3 + 0.1 * f64::from(count)).min(1.)
 }

@@ -246,23 +246,27 @@ impl ShopBotApp {
                 Some(action(Event::ApplyUpdate)),
             )
         };
+        let kind = if self.fitting.update_progress.is_some() && on_press.is_some() {
+            ButtonKind::Danger
+        } else {
+            ButtonKind::Info
+        };
         Some(
             button(
                 row![
-                    glyph(icon, 14.0).color(epic::GOLD),
+                    glyph(icon, 14.0),
                     text(label)
                         .size(12)
                         .font(title_font())
-                        .color(epic::GOLD)
                         .wrapping(iced::widget::text::Wrapping::None)
                 ]
                 .spacing(6)
                 .align_y(Center),
             )
             .width(Length::Shrink)
-            .style(|_, status| epic::button_style(ButtonKind::Secondary, status))
+            .style(move |_, status| epic::button_style(kind, status))
             .on_press_maybe(on_press)
-            .padding([5, 10])
+            .padding([6, 12])
             .into(),
         )
     }
@@ -381,6 +385,7 @@ pub(super) fn notice_body(entry: &NoticeEntry) -> Element<'_, Message> {
             .size(13)
             .line_height(1.32)
             .width(Length::Fill)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
             .color(epic::TEXT),
     ]
     .spacing(3)

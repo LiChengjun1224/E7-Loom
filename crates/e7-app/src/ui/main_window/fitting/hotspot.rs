@@ -192,8 +192,8 @@ impl Hotspot {
         } else {
             Event::HotspotToggle
         };
-        let kind = if self.busy() {
-            ButtonKind::Primary
+        let kind = if self.busy() || self.recover {
+            ButtonKind::Info
         } else {
             ButtonKind::Secondary
         };
@@ -214,7 +214,12 @@ impl Hotspot {
         } else {
             tooltip(
                 button,
-                container(text(self.detail.clone()).size(12)).max_width(280),
+                container(
+                    text(self.detail.clone())
+                        .size(12)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                )
+                .max_width(280),
                 tooltip::Position::Bottom,
             )
             .gap(8)
@@ -365,21 +370,18 @@ impl ShopBotApp {
         .spacing(8)
         .align_y(Center);
         if !h.busy() || !closing {
-            let label = match (h.busy(), h.clients, h.recover) {
-                (false, _, true) => "重试还原",
-                (false, ..) => "重新开启",
-                (_, Some(_), _) => "关闭热点",
-                _ => "取消开启",
+            let (label, kind) = match (h.busy(), h.clients, h.recover) {
+                (false, _, true) => ("重试还原", ButtonKind::Primary),
+                (false, ..) => ("重新开启", ButtonKind::Primary),
+                (_, Some(_), _) => ("关闭热点", ButtonKind::Danger),
+                _ => ("取消开启", ButtonKind::Danger),
             };
-            footer = footer.push(action_button(
-                label,
-                action(Event::HotspotToggle),
-                ButtonKind::Primary,
-            ));
+            footer = footer.push(action_button(label, action(Event::HotspotToggle), kind));
         }
         container(
             column![
                 scrollable(body)
+                    .direction(slim_scroll())
                     .style(epic::scrollable_style)
                     .height(Length::Fill),
                 separator(),

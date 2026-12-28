@@ -12,12 +12,15 @@ class GearMcp(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             exe = Path(
-                os.environ.get(
-                    'E7_SHOP_BOT_EXE',
-                    str(Path(__file__).resolve().parents[1] / 'target/release/e7-shop-bot.exe'),
-                )
+                os.environ.get('E7_LOOM_EXE')
+                or os.environ.get('E7_SHOP_BOT_EXE')
+                or str(Path(__file__).resolve().parents[1] / 'target/release/E7-Loom.exe')
             )
-            env = dict(os.environ, E7_SHOP_BOT_PROFILE=str(root / 'profile.json'))
+            env = dict(
+                os.environ,
+                E7_LOOM_PROFILE=str(root / 'profile.json'),
+                E7_SHOP_BOT_PROFILE=str(root / 'profile.json'),
+            )
             with subprocess.Popen(
                 [str(exe), 'gear', 'mcp'],
                 env=env,

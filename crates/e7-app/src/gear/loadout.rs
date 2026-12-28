@@ -233,15 +233,20 @@ impl Inventory {
             return Err("方案装备不完整，请重新生成".into());
         }
         // 固化实际计算值；None 表示继承，空字符串才是明确卸下神器。
+        // 重铸开关仅作配装页预览用，入库方案始终按未重铸原件计算面板。
+        goal.assume_reforge = false;
         goal.accessories = plan.accessories.clone();
         goal.accessories.artifact.get_or_insert_with(String::new);
         goal.imprint = Some(plan.imprint.map(|bonus| bonus.choice).unwrap_or_default());
+        let (stats, overflow) = goal
+            .preview_panel(hero, Some(self), &plan.pieces)
+            .unwrap_or((plan.stats, plan.overflow));
         Ok(vault::Plan {
             hero: hero.id.clone(),
             instance,
             pieces,
-            stats: Some(plan.stats),
-            overflow: plan.overflow,
+            stats: Some(stats),
+            overflow,
             goal: Some(goal),
             role: vault::PlanRole::Primary,
         })

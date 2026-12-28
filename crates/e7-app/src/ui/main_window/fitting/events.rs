@@ -2,6 +2,73 @@ use super::*;
 
 impl ShopBotApp {
     pub(super) fn handle_gear_event(&mut self, event: Event) -> Task<Message> {
+        let in_refine = self.panel == Some(Panel::BatchRefine)
+            || (self.fitting.batch.return_to_refine
+                && matches!(
+                    self.panel,
+                    Some(Panel::GearTags | Panel::GearSets(_) | Panel::Artifacts)
+                ));
+        let persist_pref = !matches!(event, Event::Range(_) | Event::Analysis(_));
+        let refine_override = match &event {
+            Event::Minimum(i, _) => Some(batch::OverrideField::Min(*i)),
+            Event::Maximum(i, _) => Some(batch::OverrideField::Max(*i)),
+            Event::Equipped(_) => Some(batch::OverrideField::Borrow),
+            Event::AssumeReforge(_) => Some(batch::OverrideField::Reforge),
+            Event::Strict(_) => Some(batch::OverrideField::Strict),
+            Event::CycleSet(_) | Event::AddSet(_) | Event::RemoveSet(_) | Event::ClearSets => {
+                Some(batch::OverrideField::ReqSet)
+            }
+            Event::Exclude(_) | Event::ClearExcluded => Some(batch::OverrideField::ExclSet),
+            Event::MainStat(slot, _) => Some(batch::OverrideField::MainStat(*slot)),
+            Event::ArtifactLevel(_) => Some(batch::OverrideField::ArtifactLevel),
+            Event::Imprint(_) => Some(batch::OverrideField::ImprintGrade),
+            _ => None,
+        };
+        let refine_undo_label: Option<String> = if in_refine {
+            let hero_name = self.fitting.current().map_or("英雄", |h| h.name.as_str());
+            match &event {
+                Event::Minimum(i, _) => Some(format!("修改 {hero_name} {}下限", LABELS[*i])),
+                Event::Maximum(i, _) => Some(format!("修改 {hero_name} {}上限", LABELS[*i])),
+                Event::Weight(i, _) => Some(format!("调整 {hero_name} {}权重", LABELS[*i])),
+                Event::MainStat(slot, _) => {
+                    Some(format!("修改 {hero_name} {}主属性", SLOTS[slot + 3]))
+                }
+                Event::CycleSet(_) | Event::AddSet(_) | Event::RemoveSet(_) | Event::ClearSets => {
+                    Some(format!("修改 {hero_name} 指定套装"))
+                }
+                Event::Exclude(_) | Event::ClearExcluded => {
+                    Some(format!("修改 {hero_name} 排除套装"))
+                }
+                Event::ToggleTag(_)
+                | Event::ClearTags(_)
+                | Event::ResetTags
+                | Event::ReferenceBuild(_) => Some(format!("修改 {hero_name} 配装目标")),
+                Event::Equipped(_)
+                | Event::AssumeReforge(_)
+                | Event::Strict(_)
+                | Event::Useful(_) => Some(format!("修改 {hero_name} 配装选项")),
+                Event::Imprint(_)
+                | Event::Preview(_)
+                | Event::UnequipArtifact
+                | Event::ArtifactLevel(_)
+                | Event::ExclusiveValue(_) => Some(format!("修改 {hero_name} 配件配置")),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let pre_refine_undo = refine_undo_label.and_then(|label| {
+            let same_top = self
+                .fitting
+                .batch
+                .undo_stack
+                .last()
+                .is_some_and(|last| last.label == label);
+            (!same_top).then(|| {
+                let snap = self.fitting.prefs.snapshot();
+                self.fitting.batch.capture_undo_snapshot(label, snap)
+            })
+        });
         let state = &mut self.fitting;
         let affects_candidates = match &event {
             Event::Imprint(_)
@@ -11,7 +78,8 @@ impl ShopBotApp {
             | Event::ExclusiveValue(_)
             | Event::Analysis(_)
             | Event::Range(_)
-            | Event::Maximum(..) => false,
+            | Event::Maximum(..)
+            | Event::ToggleReforgePreview(_) => false,
             Event::Weight(..) | Event::Minimum(..) => state.strict && state.useful.is_none(),
             Event::ToggleTag(_) | Event::ClearTags(_) | Event::ResetTags | Event::Useful(_) => {
                 state.strict
@@ -38,6 +106,7 @@ impl ShopBotApp {
                 | Event::CloudLoggedOut(_)
                 | Event::Solved(..)
                 | Event::RosterReady(..)
+                | Event::ToggleReforgePreview(_)
         ) {
             state.reset_confirm = false;
         }
@@ -46,6 +115,9 @@ impl ShopBotApp {
                 let request = state.request;
                 let was_library = state.using_library_source();
                 let task = self.library_event(command);
+                if !self.fitting.batch.active && self.panel == Some(Panel::BatchRefine) {
+                    self.panel = None;
+                }
                 let state = &mut self.fitting;
                 if state.request != request && state.using_library_source() {
                     if !was_library && let Err(error) = Source::library().remember() {
@@ -62,6 +134,7 @@ impl ShopBotApp {
                 state.running = false;
                 state.checking = false;
                 state.app_checking = false;
+                state.library.busy = false;
                 if let Some(progress) = state.update_progress.take() {
                     progress.cancel();
                 }
@@ -84,11 +157,17 @@ impl ShopBotApp {
                 match result {
                     Ok(catalog) => {
                         state.catalog = Some(catalog);
+                        state.prefs = gear::prefs::HeroPrefStore::load();
+                        if let Some(e) = state.prefs.load_error.clone() {
+                            state.notify(Notice::Failure, e);
+                        }
+                        state.migrate_active_scope();
                         let saved_limit = Source::load_plan_limit();
                         state.plan_limit = saved_limit;
                         state.plan_limit_input = saved_limit.to_string();
                         state.library.invalidate_matches();
                         state.focus_imported_hero();
+                        state.load_pref_for_current();
                         state.invalidate();
                         let library = state.source.get_or_insert_with(Source::restore).library
                             && !state.opening;
@@ -416,6 +495,7 @@ impl ShopBotApp {
                             self.page = Page::Gear;
                         }
                         let state = &mut self.fitting;
+                        let previous_scope = state.pref_scope();
                         if state.source.as_ref() != Some(&source) {
                             if let Err(error) = source.remember() {
                                 state.source_error = error;
@@ -457,12 +537,32 @@ impl ShopBotApp {
                                 format!("已载入 {} 件装备", inventory.items.len()),
                             );
                         }
+                        state.batch = Default::default();
+                        state.library.reset_transient();
+                        if matches!(self.panel, Some(Panel::Vault | Panel::BatchRefine)) {
+                            self.panel = None;
+                        }
                         state.inventory = Some(inventory);
+                        let owned: std::collections::HashSet<String> =
+                            state.owned_ids().iter().cloned().collect();
+                        state
+                            .picker
+                            .selected
+                            .retain(|id| owned.contains(id.as_str()));
+                        if state.picker.selected.is_empty() {
+                            state.picker.only_selected = false;
+                        }
                         if first && !state.adjusted || state.current().is_none() {
                             state.focus_imported_hero();
-                            state.reset();
+                            state.load_pref_for_current();
+                            state.invalidate();
                         } else {
                             state.sync_instance(preferred.as_deref());
+                            if previous_scope != state.pref_scope()
+                                || state.current().and_then(|h| h.instance.clone()) != preferred
+                            {
+                                state.load_pref_for_current();
+                            }
                             state.invalidate();
                         }
                         if !state.using_library_source() {
@@ -723,10 +823,11 @@ impl ShopBotApp {
                         state.library.preview = None;
                         state.library.initialized = true;
                         state.library.reset_transient();
-                        if self.panel == Some(Panel::Vault) {
+                        if matches!(self.panel, Some(Panel::Vault | Panel::BatchRefine)) {
                             self.panel = None;
                         }
                         state.source = Some(Source::library());
+                        state.batch = Default::default();
                         state.inventory = snapshot.inventory.clone();
                         state.sync_mcp_inventory();
                         state.external_heroes.take();
@@ -741,7 +842,8 @@ impl ShopBotApp {
                         state.hero.clear();
                         state.instance = None;
                         state.focus_imported_hero();
-                        state.reset();
+                        state.load_pref_for_current();
+                        state.invalidate();
                         state.status = format!("资源库 · {}", snapshot.entry.name);
                         let mut message = format!(
                             "云同步完成 · 英雄 {} · 装备 {} · 保留副本 {} 套",
@@ -814,7 +916,12 @@ impl ShopBotApp {
                 return self.show_panel(Panel::Heroes);
             }
             Event::Picker(command) => return self.picker_event(command),
-            Event::Artifacts => return self.show_panel(Panel::Artifacts),
+            Event::Artifacts => {
+                if self.panel == Some(Panel::BatchRefine) {
+                    state.batch.return_to_refine = true;
+                }
+                return self.show_panel(Panel::Artifacts);
+            }
             Event::Menu(menu) => {
                 state.menu = menu;
                 return Task::none();
@@ -828,7 +935,12 @@ impl ShopBotApp {
                 match event {
                     Event::Imprint(choice) => state.imprint = choice,
                     Event::Preview(item) => {
-                        self.panel = None;
+                        if state.batch.return_to_refine {
+                            state.batch.return_to_refine = false;
+                            self.panel = Some(Panel::BatchRefine);
+                        } else {
+                            self.panel = None;
+                        }
                         self.filter.clear();
                         let current_level = state.current().and_then(|hero| {
                             state
@@ -842,7 +954,12 @@ impl ShopBotApp {
                         state.accessories.imported = item.is_none();
                     }
                     Event::UnequipArtifact => {
-                        self.panel = None;
+                        if state.batch.return_to_refine {
+                            state.batch.return_to_refine = false;
+                            self.panel = Some(Panel::BatchRefine);
+                        } else {
+                            self.panel = None;
+                        }
                         self.filter.clear();
                         state.accessories.artifact = Some(String::new());
                         state.accessories.level = None;
@@ -863,7 +980,9 @@ impl ShopBotApp {
                 {
                     hero.instance = Some(instance);
                     state.adjusted = true;
-                    state.reset();
+                    state.reset_confirm = false;
+                    state.load_pref_for_current();
+                    state.invalidate();
                 }
                 return Task::none();
             }
@@ -875,11 +994,14 @@ impl ShopBotApp {
                 {
                     return Task::none();
                 }
+                state.exit_batch_for_single_hero();
                 state.adjusted = true;
                 if state.hero != id {
                     state.hero = id;
                     state.sync_instance(None);
-                    state.reset();
+                    state.reset_confirm = false;
+                    state.load_pref_for_current();
+                    state.invalidate();
                 }
                 return self.update(Message::Dismiss);
             }
@@ -933,6 +1055,9 @@ impl ShopBotApp {
                 if state.analysis.is_some() {
                     state.choosing_axis = false;
                     state.tag_page = traits::Page::Links;
+                }
+                if self.panel == Some(Panel::BatchRefine) {
+                    state.batch.return_to_refine = true;
                 }
                 state.reference_menu = false;
                 self.panel = Some(Panel::GearTags);
@@ -995,17 +1120,31 @@ impl ShopBotApp {
                 if let Some(hero) = state.current().cloned() {
                     state.range.sanitize(&hero);
                 }
-                if let Some(a) = &mut state.analysis
-                    && let Some(n) = objective
-                {
-                    a.target = if n == 0 {
-                        Objective::Score
-                    } else {
-                        Objective::Skill(n)
-                    };
+                if let Some(a) = &mut state.analysis {
+                    if let Some(n) = objective {
+                        a.target = if n == 0 {
+                            Objective::Score
+                        } else {
+                            Objective::Skill(n)
+                        };
+                    } else if matches!(a.target, Objective::Skill(_))
+                        && state.range.objective().is_none()
+                    {
+                        a.target = Objective::Score;
+                    }
                 }
             }
             Event::Equipped(enabled) => state.include_equipped = enabled,
+            Event::AssumeReforge(enabled) => {
+                state.assume_reforge.0 = enabled;
+                state.reforge_overrides.clear();
+            }
+            Event::ToggleReforgePreview(id) => {
+                if !state.reforge_overrides.remove(&id) {
+                    state.reforge_overrides.insert(id);
+                }
+                return Task::none();
+            }
             Event::Strict(enabled) => state.strict = enabled,
             Event::Useful(index) => {
                 if let Some(hero) = state.current() {
@@ -1020,6 +1159,9 @@ impl ShopBotApp {
                 return Task::none();
             }
             Event::Analysis(options) => {
+                if in_refine {
+                    return Task::none();
+                }
                 let prev_page = state.tag_page;
                 state.reference_menu = false;
                 state.choosing_axis = false;
@@ -1035,6 +1177,9 @@ impl ShopBotApp {
                 state.analysis = options;
             }
             Event::OpenSets(mode) => {
+                if self.panel == Some(Panel::BatchRefine) {
+                    state.batch.return_to_refine = true;
+                }
                 state.reference_menu = false;
                 self.panel = Some(Panel::GearSets(mode));
                 return Task::none();
@@ -1105,8 +1250,36 @@ impl ShopBotApp {
                 return Task::none();
             }
             Event::Reset => {
+                let snap = state.prefs.snapshot();
+                let pref_changed = match state.write_current_pref(Default::default(), in_refine) {
+                    Ok(changed) => changed,
+                    Err(e) => {
+                        state.notify(Notice::Failure, e);
+                        return Task::none();
+                    }
+                };
+                if in_refine {
+                    let hero_id = state.hero.clone();
+                    let had_override = state.batch.personal_overrides.contains_key(&hero_id);
+                    if pref_changed || had_override {
+                        let name = state
+                            .current()
+                            .map_or("当前英雄", |h| h.name.as_str())
+                            .to_owned();
+                        state.batch.push_undo(format!("重置 {name}"), snap);
+                        state.batch.personal_overrides.remove(&hero_id);
+                        state.batch.pending_heroes.insert(hero_id);
+                        state.revision += 1;
+                    }
+                }
                 state.adjusted = true;
-                state.reset();
+                state.reset_confirm = false;
+                state.reset_conditions();
+                if in_refine {
+                    state.refresh_counts();
+                } else {
+                    state.invalidate();
+                }
                 return Task::none();
             }
             Event::Solve => return state.generate(),
@@ -1213,70 +1386,48 @@ impl ShopBotApp {
                 );
             }
             Event::RosterTeam(ids) => {
-                if state.running || state.opening {
-                    return Task::none();
-                }
-                let (Some(inventory), Some(catalog)) =
-                    (state.inventory.clone(), state.catalog.clone())
-                else {
-                    return Task::none();
-                };
-                let owned: std::collections::HashSet<String> =
-                    state.owned_ids().iter().cloned().collect();
-                let mut priority = Vec::new();
-                for id in ids {
-                    if owned.contains(&id)
-                        && catalog.heroes.contains_key(&id)
-                        && !priority.contains(&id)
-                    {
-                        priority.push(id);
+                return self.enter_batch_with_ids(ids);
+            }
+            Event::Batch(command) => return self.batch_event(command),
+            Event::BatchSingleReady(revision, hero_id, result) => {
+                state.running = false;
+                let pending_undo = state
+                    .batch
+                    .pending_single_undo
+                    .take()
+                    .filter(|(rev, _)| *rev == revision)
+                    .map(|(_, snap)| snap);
+                if state.revision == revision {
+                    if let Some(snap) = pending_undo {
+                        state.batch.push_undo_snapshot(snap);
                     }
-                }
-                if priority.is_empty() {
-                    state.notify(Notice::Warning, "请先选择至少一位已拥有英雄");
-                    return Task::none();
-                }
-                let current_id = state.current().map(|h| h.id.clone());
-                let current_instance = state.current().and_then(|h| h.instance.clone());
-                let mut instances = std::collections::BTreeMap::new();
-                for id in &priority {
-                    let hero = &catalog.heroes[id];
-                    let mut copies = Worn::instances(&inventory.worn, hero);
-                    let Some(first) = copies.next() else {
-                        continue;
-                    };
-                    if copies.next().is_some() {
-                        let chosen = if current_id.as_deref() == Some(id.as_str())
-                            && current_instance.is_some()
-                        {
-                            current_instance.clone()
-                        } else {
-                            first.instance.clone()
-                        };
-                        if let Some(inst) = chosen {
-                            instances.insert(id.clone(), inst);
+                    let name = state
+                        .catalog
+                        .as_ref()
+                        .and_then(|db| db.heroes.get(&hero_id))
+                        .map_or(hero_id.as_str(), |h| h.name.as_str())
+                        .to_owned();
+                    match result {
+                        Ok(plan) => {
+                            state.batch.results.insert(hero_id.clone(), Arc::new(plan));
+                            state.batch.skipped.remove(&hero_id);
+                            state.batch.pending_heroes.remove(&hero_id);
+                            state.sync_batch_to_roster();
+                            state.notify(
+                                Notice::Success,
+                                format!("已为 {name} 单独重新配装并更新本批方案"),
+                            );
+                        }
+                        Err(error) => {
+                            state.batch.results.remove(&hero_id);
+                            state.batch.pending_heroes.remove(&hero_id);
+                            state.batch.skipped.insert(hero_id, error.clone());
+                            state.sync_batch_to_roster();
+                            state.notify(Notice::Warning, format!("{name} 单独配装失败：{error}"));
                         }
                     }
                 }
-                let count = priority.len();
-                let request = gear::roster::Request {
-                    scope: gear::roster::Scope::Listed,
-                    priority,
-                    instances,
-                    strict: true,
-                    include_equipped: false,
-                    pool_selected: true,
-                    ..Default::default()
-                };
-                self.panel = None;
-                state.invalidate();
-                state.running = true;
-                state.status = format!("正在为 {count} 位英雄规划全队配装…");
-                let revision = state.revision;
-                return background(move || {
-                    let report = request.run(&catalog, &inventory);
-                    Event::RosterReady(revision, report.map(Arc::new))
-                });
+                return Task::none();
             }
             Event::Roster(agent) => {
                 if state.running || state.opening {
@@ -1318,8 +1469,42 @@ impl ShopBotApp {
                 if state.revision == revision {
                     match result {
                         Ok(report) => {
-                            state.roster = Some(report);
-                            self.panel = Some(Panel::GearRoster);
+                            if state.batch.active {
+                                state.batch.results.clear();
+                                state.batch.skipped.clear();
+                                for entry in &report.assigned {
+                                    state
+                                        .batch
+                                        .results
+                                        .insert(entry.hero.clone(), Arc::new(entry.plan.clone()));
+                                }
+                                for (id, reason) in &report.skipped {
+                                    state.batch.skipped.insert(id.clone(), reason.clone());
+                                }
+                                state.batch.dirty = false;
+                                state.batch.pending_heroes.clear();
+                                let assigned_n = report.assigned.len();
+                                let skipped_n = report.skipped.len();
+                                state.roster = Some(report);
+                                let msg = if skipped_n == 0 {
+                                    format!("批量配装完成：{assigned_n} 位英雄已分配方案")
+                                } else {
+                                    format!(
+                                        "批量配装完成：{assigned_n} 位已分配，{skipped_n} 位无可用方案"
+                                    )
+                                };
+                                state.notify(
+                                    if skipped_n == 0 {
+                                        Notice::Success
+                                    } else {
+                                        Notice::Warning
+                                    },
+                                    msg,
+                                );
+                            } else {
+                                state.roster = Some(report);
+                                self.panel = Some(Panel::GearRoster);
+                            }
                         }
                         Err(error) => state.notify(Notice::Failure, error),
                     }
@@ -1389,6 +1574,7 @@ impl ShopBotApp {
                                 note,
                                 ..
                             } = recommendation;
+                            state.exit_batch_for_single_hero();
                             state.reset();
                             state.invalidate();
                             state.hero = hero;
@@ -1402,6 +1588,36 @@ impl ShopBotApp {
                 }
                 return Task::none();
             }
+        }
+        let pref_changed = if persist_pref {
+            let pref = gear::prefs::HeroPref::from_goal(&state.goal());
+            match state.write_current_pref(pref, in_refine) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    // 磁盘冲突或写入失败时，撤回本次尚未确认的界面编辑。
+                    state.load_pref_for_current();
+                    state.refresh_counts();
+                    state.notify(Notice::Failure, e);
+                    return Task::none();
+                }
+            }
+        } else {
+            false
+        };
+        if in_refine {
+            let hero_id = state.hero.clone();
+            let active_shared_override = refine_override
+                .filter(|&field| state.batch.shared_override_hint(&hero_id, field).is_some());
+            if !pref_changed && active_shared_override.is_none() {
+                return Task::none();
+            }
+            if let Some(undo_snap) = pre_refine_undo {
+                state.batch.push_undo_snapshot(undo_snap);
+            }
+            if let Some(field) = refine_override {
+                state.batch.mark_override(&hero_id, field);
+            }
+            state.batch.pending_heroes.insert(hero_id);
         }
         if state.applied.is_none() {
             state.refresh_equipped();

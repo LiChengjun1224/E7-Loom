@@ -17,21 +17,34 @@ const EFFECTS: [(&str, &str); EFFECT_COUNT] = [
     ("防御力提升", "effect/stic_def_up"),
     ("标靶", "effect/stic_target"),
     ("魄力（无法解除）", "effect/stic_haki"),
+    ("狂气", "effect/stic_madness"),
+    ("魔剑解放", "effect/stic_unleashed_aura"),
+    ("超载", "effect/stic_overload_aura"),
+    ("暴击率提升", "effect/stic_cri_up"),
+    ("穿透提升", "effect/stic_pen_up"),
+    ("命中提升", "effect/stic_increase_hit"),
+    ("命中降低", "effect/stic_blind"),
+    ("防护罩", "effect/stic_protect"),
+    ("暴击抗性提升", "effect/stic_crires_up"),
+    ("穿透抗性提升", "effect/stic_penres_up"),
+    ("回避提升", "effect/stic_dodge_up"),
+    ("挑衅", "effect/stic_provoke"),
+    ("晕眩", "effect/stic_stun"),
+    ("睡眠", "effect/stic_sleep"),
+    ("隐身", "effect/stic_hide"),
 ];
 
 pub(super) fn effect_info(index: usize) -> (&'static str, &'static str) {
-    match index {
-        3 => ("魄力", EFFECTS[3].1),
-        12 => ("狂气", "effect/stic_madness"),
-        13 => ("魔剑解放", "effect/stic_unleashed_aura"),
-        14 => ("超载", "effect/stic_overload_aura"),
-        _ => EFFECTS[index],
+    if index == 3 {
+        ("魄力", EFFECTS[3].1)
+    } else {
+        EFFECTS[index]
     }
 }
 
 pub(super) fn effect_allowed(hero: &Hero, alternate: bool, index: usize) -> bool {
     if hero.id == "c2128" {
-        return index >= 7;
+        return index == 7 || battle::TARGET_EFFECTS.contains(&index);
     }
     if hero.id == "c2181" && alternate {
         // 决斗圣域不应用强化与弱化，只保留属性克制。
@@ -62,6 +75,10 @@ pub(super) fn effect_style(
 #[derive(Debug, Clone)]
 pub enum Edit {
     Show(bool),
+    ExpandEffects(bool),
+    ClearEffects(bool),
+    SelectValue(usize),
+    ResetValues,
     Inspect(u8),
     SwitchForm { passive_s2: bool },
     PoisonMist(String),
@@ -75,6 +92,8 @@ pub enum Edit {
     Stacks(u8),
     TargetStat(String),
     TargetHp(String),
+    AlternateAttack,
+    SecondaryTarget,
     TargetShield,
     TargetLowHp,
     TargetElement,
@@ -99,6 +118,8 @@ pub enum Edit {
 pub(super) struct Range {
     pub(super) open: bool,
     inspected: u8,
+    expanded: [bool; 2],
+    selected_value: usize,
     poison_mist: String,
     ally_attack: String,
     ally_health: String,
@@ -204,6 +225,40 @@ impl Range {
                     && v.parse::<u16>().is_ok_and(|n| n <= max)
         };
         match edit {
+            Edit::ExpandEffects(target) => {
+                self.expanded[target as usize] ^= true;
+                return false;
+            }
+            Edit::SelectValue(i) if i < 3 => {
+                self.selected_value = i;
+                return false;
+            }
+            Edit::ClearEffects(target) => {
+                let ids: &[usize] = if target {
+                    &battle::TARGET_EFFECTS
+                } else {
+                    &battle::SELF_EFFECTS
+                };
+                if !ids.iter().any(|&i| self.fight.has(i)) {
+                    return false;
+                }
+                self.fight.clear_effects(ids);
+            }
+            Edit::ResetValues => {
+                if self.defense.is_empty()
+                    && self.reduction.is_empty()
+                    && self.resist.is_empty()
+                    && self.fight.reduction == 0
+                    && self.fight.pen_resist == 0
+                {
+                    return false;
+                }
+                self.defense.clear();
+                self.reduction.clear();
+                self.resist.clear();
+                self.fight.reduction = 0;
+                self.fight.pen_resist = 0;
+            }
             Edit::Show(open) => {
                 self.open = open;
                 return false;
@@ -261,6 +316,8 @@ impl Range {
                 self.fight.target_hp = v.parse().ok();
                 self.target_hp = v;
             }
+            Edit::AlternateAttack => self.fight.alternate_attack = !self.fight.alternate_attack,
+            Edit::SecondaryTarget => self.fight.secondary_target = !self.fight.secondary_target,
             Edit::TargetShield => self.fight.target_shield = !self.fight.target_shield,
             Edit::TargetLowHp => self.fight.target_low_hp = !self.fight.target_low_hp,
             Edit::TargetElement => self.fight.target_element = !self.fight.target_element,
@@ -271,7 +328,11 @@ impl Range {
             Edit::Sleeping => self.fight.sleeping = !self.fight.sleeping,
             Edit::FirstBurn => self.fight.first_burn = !self.fight.first_burn,
             Edit::AllyHealth(value) => {
-                self.ally_health = value.chars().filter(char::is_ascii_digit).take(6).collect();
+                let next: String = value.chars().filter(char::is_ascii_digit).take(6).collect();
+                if next == self.ally_health {
+                    return false;
+                }
+                self.ally_health = next;
                 self.fight.ally_health = self.ally_health.parse().unwrap_or(0);
             }
             Edit::Taunted => self.fight.taunted = !self.fight.taunted,
@@ -287,6 +348,21 @@ impl Range {
                 self.resist = v;
             }
             Edit::ResetFight => {
+                if !self.has_custom_fight()
+                    && self.lost_hp.is_empty()
+                    && self.self_lost_hp.is_empty()
+                    && self.target_debuffs.is_empty()
+                    && self.injury.is_empty()
+                    && self.target_stat.is_empty()
+                    && self.target_hp.is_empty()
+                    && self.poison_mist.is_empty()
+                    && self.ally_attack.is_empty()
+                    && self.ally_health.is_empty()
+                    && self.reduction.is_empty()
+                    && self.resist.is_empty()
+                {
+                    return false;
+                }
                 self.fight = Battle::default();
                 self.defense.clear();
                 self.lost_hp.clear();
@@ -303,7 +379,11 @@ impl Range {
                 return true;
             }
             Edit::Defense(v) if v.len() <= 4 && v.bytes().all(|b| b.is_ascii_digit()) => {
-                self.defense = v;
+                let normalized = if v == "1500" { String::new() } else { v };
+                if normalized == self.defense {
+                    return false;
+                }
+                self.defense = normalized;
             }
             Edit::Objective(n) if n <= 3 => self.objective = n,
             _ => return false,
@@ -313,42 +393,14 @@ impl Range {
     }
 
     pub(super) fn sanitize(&mut self, hero: &Hero) {
-        if hero.id == "c2128" {
-            self.fight.flags &= !0x7f;
-        } else if hero.id == "c2181" && self.fight.alternate {
-            self.fight.flags &= 1 << 7;
-        }
+        self.fight.sanitize_effects(&hero.id);
     }
 
     pub(super) fn has_custom_fight(&self) -> bool {
-        self.fight.hit != 0
-            || self.fight.flags != 0
-            || self.fight.soulburn
-            || self.fight.alternate
-            || self.fight.poison_mist != 0
-            || self.fight.ally_attack != 0
-            || self.fight.ally_health != 0
-            || self.fight.lost_hp.is_some()
-            || self.fight.self_lost_hp.is_some()
-            || self.fight.target_debuffs.is_some()
-            || self.fight.target_count.is_some()
-            || self.fight.focus.is_some()
-            || self.fight.injury.is_some()
-            || self.fight.stacks.is_some()
-            || self.fight.target_stat.is_some()
-            || self.fight.target_hp.is_some()
-            || self.fight.target_shield
-            || self.fight.target_low_hp
-            || self.fight.target_element
-            || self.fight.taunted
-            || self.fight.full_spirit
-            || self.fight.self_state
-            || self.fight.target_state
-            || self.fight.stunned
-            || self.fight.sleeping
-            || self.fight.first_burn
-            || self.fight.reduction != 0
-            || self.fight.pen_resist != 0
+        Battle {
+            template: false,
+            ..self.fight
+        } != Battle::default()
             || !self.defense.is_empty()
     }
 }
@@ -365,49 +417,39 @@ fn choice(label: &str, active: bool, edit: Edit) -> motion::Action<'static> {
     .padding([3, 5])
     .style(popup_item_style(active))
 }
-fn stack_pills<'a>(
-    label: &'static str,
-    count: u8,
-    max: u8,
-    readout: String,
-) -> Element<'a, Message> {
-    if max <= 5 {
-        let pills = (0u8..=max).fold(row![].spacing(2), |r, n| {
-            r.push(choice(&format!("{n}"), count == n, Edit::Stacks(n)))
-        });
-        row![
-            text(label).size(12).color(epic::MUTED),
-            pills,
-            Space::new().width(Length::Fill),
-            motion::change(
-                count,
-                0,
-                text(readout).size(12).color(AMBER).font(title_font())
-            ),
-        ]
-        .spacing(4)
-        .align_y(Center)
-        .into()
-    } else {
-        let header = row![
-            text(label).size(12).color(epic::MUTED),
-            Space::new().width(Length::Fill),
-            motion::change(
-                count,
-                0,
-                text(readout).size(12).color(AMBER).font(title_font())
-            ),
-        ]
-        .spacing(4)
-        .align_y(Center);
-        let first = (0u8..=5).fold(row![].spacing(2), |r, n| {
-            r.push(choice(&format!("{n}"), count == n, Edit::Stacks(n)))
-        });
-        let second = (6u8..=max).fold(row![].spacing(2), |r, n| {
-            r.push(choice(&format!("{n}"), count == n, Edit::Stacks(n)))
-        });
-        column![header, first, second].spacing(3).into()
+mod controls;
+mod effects;
+use controls::*;
+
+pub(super) fn mechanism_panel(items: Vec<Element<'_, Message>>) -> Element<'_, Message> {
+    let header = row![
+        text("机制")
+            .size(13)
+            .font(title_font())
+            .color(epic::GOLD)
+            .width(Length::Fill),
+        text("生效结果")
+            .size(11)
+            .color(iced::Color::from_rgb8(0x99, 0xab, 0xb4)),
+    ]
+    .align_y(Center);
+    let mut rows = column![header].spacing(6);
+    for item in items {
+        rows = rows.push(effects::divider()).push(item);
     }
+    container(rows)
+        .width(Length::Fill)
+        .padding([8, 12])
+        .style(|theme| {
+            let mut style = effects::panel_style(theme);
+            style.border = iced::Border {
+                color: epic::GOLD.scale_alpha(0.55),
+                width: 1.0,
+                radius: 8.0.into(),
+            };
+            style
+        })
+        .into()
 }
 
 fn choice_fixed(
@@ -503,7 +545,9 @@ impl Fitting {
         }
         self.set_problem.clone()
     }
+}
 
+impl Fitting {
     pub(super) fn range_controls<'a>(
         &'a self,
         fields: Element<'a, Message>,
@@ -520,33 +564,50 @@ impl Fitting {
             choice_fixed(damage_tab, r.open, Edit::Show(true), 78., 26.),
             Space::new().width(Length::Fill)
         ]
-        .extend(r.open.then(|| {
-            let mut reset = button(
-                container(
-                    text(if dirty {
-                        "• 还原状态"
-                    } else {
-                        "还原状态"
-                    })
-                    .size(12)
-                    .align_x(Center),
-                )
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
-            )
-            .width(84)
-            .height(26)
-            .padding([0, 6])
-            .on_press_maybe(dirty.then(|| event(Edit::ResetFight)))
-            .style(popup_item_style(false));
-            if dirty {
-                reset = reset.style(|theme, status| {
-                    let mut style = popup_item_style(false)(theme, status);
-                    style.text_color = AMBER;
-                    style
+        .extend(r.open.then(|| -> Element<'_, Message> {
+            const SVG_DASHED_RESET: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 84 26" fill="none"><rect x="0.5" y="0.5" width="83" height="25" rx="6" stroke="currentColor" stroke-width="1" stroke-dasharray="4 3"/></svg>"#;
+            let color = if dirty { AMBER } else { epic::SUBTLE };
+            let label = row![inline_svg(SVG_UNDO, 14, color), text("还原状态").size(12)]
+                .spacing(5)
+                .align_y(Center);
+            let reset = button(container(label).center(Length::Fill))
+                .width(84)
+                .height(26)
+                .padding(0)
+                .on_press_maybe(dirty.then(|| event(Edit::ResetFight)))
+                .style(move |_, status| {
+                    let (fill, edge) = match status {
+                        button::Status::Disabled => (0.04, 0.0),
+                        button::Status::Hovered => (0.17, 0.80),
+                        button::Status::Pressed => (0.28, 1.00),
+                        button::Status::Active => (0.08, 0.46),
+                    };
+                    button::Style {
+                        background: Some(color.scale_alpha(fill).into()),
+                        text_color: color,
+                        border: iced::Border {
+                            color: if dirty {
+                                color.scale_alpha(edge)
+                            } else {
+                                iced::Color::TRANSPARENT
+                            },
+                            width: if dirty { 1. } else { 0. },
+                            radius: 6.0.into(),
+                        },
+                        ..Default::default()
+                    }
                 });
-            }
-            reset.into()
+            let dashed = iced::widget::svg(cached_svg_handle(SVG_DASHED_RESET))
+                .width(84)
+                .height(26)
+                .style(move |_, _| iced::widget::svg::Style {
+                    color: Some(if dirty {
+                        iced::Color::TRANSPARENT
+                    } else {
+                        epic::SUBTLE.scale_alpha(0.45)
+                    }),
+                });
+            stack![reset, dashed].width(84).height(26).into()
         }))
         .height(26)
         .align_y(Center)
@@ -729,63 +790,7 @@ impl Fitting {
                 26.,
             ));
         }
-        let element = format!("element/{}", element_info(&hero.element).0);
-        let flag = |index: usize| -> Element<'_, Message> {
-            let (label, key) = EFFECTS[index];
-            let icon = artwork(if index == 7 { &element } else { key }, 17);
-            let allowed = effect_allowed(hero, range.fight.alternate, index);
-            let active = allowed && range.fight.has(index);
-            let mut label = text(label).size(12);
-            if !allowed {
-                label = label.color(epic::SUBTLE);
-            } else if !active {
-                label = label.color(if matches!(index, 2 | 8 | 10) {
-                    epic::RED
-                } else {
-                    epic::BLUE
-                });
-            }
-            let btn = button(
-                row![]
-                    .extend(icon.map(Into::into))
-                    .push(label)
-                    .spacing(4)
-                    .align_y(Center),
-            )
-            .padding([3, 4])
-            .width(Length::Fill)
-            .style(effect_style(active, !allowed))
-            .on_press_maybe(allowed.then(|| event(Edit::Toggle(index))));
-            if !allowed {
-                tooltip(
-                    btn,
-                    text("当前英雄或形态机制下该效果不生效").size(12),
-                    tooltip::Position::Top,
-                )
-                .padding(6)
-                .gap(4)
-                .snap_within_viewport(true)
-                .style(epic::well_style)
-                .into()
-            } else {
-                btn.into()
-            }
-        };
-        const EFFECT_LABEL: f32 = 32.;
-        let inset = iced::Padding::new(0.).left(EFFECT_LABEL);
-        let group = |label: &'static str, start: usize, end: usize| {
-            let pairs = (start..end)
-                .step_by(2)
-                .map(|i| row![flag(i), flag(i + 1)].spacing(4).into());
-            row![
-                text(label).color(epic::MUTED).size(12).width(EFFECT_LABEL),
-                column![].extend(pairs).spacing(2).width(Length::Fill)
-            ]
-            .align_y(Center)
-        };
-        let mut body = column![title]
-            .spacing(5)
-            .padding(iced::Padding::new(0.).right(10));
+        let mut body = column![title, effects::divider()].spacing(4);
         if let Some(reason) = unsupported {
             body = body.push(text(reason).size(12).color(AMBER));
         }
@@ -799,50 +804,16 @@ impl Fitting {
             formula.map_or(0., |f| f.target_speed_inc()),
         );
         if !special.is_empty() {
-            let mut inner = column![].spacing(4).width(Length::Fill);
-            for item in special {
-                inner = inner.push(item);
-            }
-            let block = row![
-                text("机制")
-                    .color(epic::GOLD)
-                    .size(12)
-                    .font(title_font())
-                    .width(EFFECT_LABEL),
-                container(inner)
-                    .padding([5, 7])
-                    .width(Length::Fill)
-                    .style(|_| container::Style {
-                        background: Some(epic::WELL.into()),
-                        border: iced::Border::default()
-                            .rounded(6)
-                            .width(1)
-                            .color(epic::GOLD.scale_alpha(0.26)),
-                        ..Default::default()
-                    }),
-            ]
-            .align_y(Center);
-            body = body.push(block);
+            body = body.push(mechanism_panel(special));
         }
-        body = body
-            .push(group("自身", 0, 8))
-            .push(separator())
-            .push(group("目标", 8, 12))
-            .push(
-                row![
-                    field("防御", "1500", &range.defense, Edit::Defense),
-                    field("减伤%", "0", &range.reduction, Edit::Reduction),
-                    field("抗穿%", "0", &range.resist, Edit::Resist)
-                ]
-                .spacing(8)
-                .padding(inset),
-            );
+        body = body.push(range.effect_panel(hero));
         column![
             table,
             separator(),
             scrollable(body)
-                .direction(slim_scroll())
-                .style(epic::scrollable_style)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::hidden(),
+                ))
                 .height(Length::Fill)
         ]
         .spacing(4)
@@ -850,7 +821,7 @@ impl Fitting {
         .into()
     }
 
-    fn mechanic_controls(
+    pub(super) fn mechanic_controls(
         &self,
         hero: &Hero,
         focus: u8,
@@ -865,228 +836,202 @@ impl Fitting {
         let eff_stats = battle::effective_stats(hero, focus, stats, b);
         for m in battle::mechanics(&hero.id, focus, b) {
             match m {
+                battle::Mechanic::AlternateAttack { label, effect } => rows.push(condition(
+                    label,
+                    b.alternate_attack,
+                    Edit::AlternateAttack,
+                    effect.into(),
+                )),
+                battle::Mechanic::LowHpAttack => rows.push(percent(
+                    "自身损血%",
+                    &range.self_lost_hp,
+                    Edit::SelfLostHp,
+                    0,
+                    100,
+                    &[0, 25, 26, 50, 99],
+                    if b.self_lost_hp.unwrap_or(0) > 25 {
+                        "强化攻击"
+                    } else {
+                        "生命 <75% 触发"
+                    }
+                    .into(),
+                )),
+                battle::Mechanic::FocusHp => rows.push(condition(
+                    "专注力已满",
+                    b.full_spirit,
+                    Edit::FullSpirit,
+                    "生命倍率 15%".into(),
+                )),
+                battle::Mechanic::HighestStatPen { label, pen } => rows.push(condition(
+                    label,
+                    !b.secondary_target,
+                    Edit::SecondaryTarget,
+                    format!("穿透 {:.0}%", pen * 100.),
+                )),
+                battle::Mechanic::FocusAttack => {
+                    let n = b.focus.unwrap_or(0).min(5);
+                    rows.push(digits(
+                        "专注",
+                        n,
+                        0,
+                        5,
+                        Edit::Focus,
+                        if n >= 2 {
+                            "连发 · 穿透20%"
+                        } else {
+                            "单发"
+                        }
+                        .into(),
+                    ));
+                }
                 battle::Mechanic::SelfLostHpRate {
                     factor, default, ..
                 } => {
                     let pct = b.self_lost_hp.unwrap_or(default).min(100);
-                    let bonus = factor * f64::from(pct);
-                    let ph = match default {
-                        99 => "99",
-                        88 => "88",
-                        75 => "75",
-                        70 => "70",
-                        _ => "0",
-                    };
-                    let presets = [0u8, 50, 80, 99]
-                        .into_iter()
-                        .fold(row![].spacing(3), |r, v| {
-                            r.push(choice(
-                                &format!("{v}%"),
-                                b.self_lost_hp == Some(v),
-                                Edit::SelfLostHp(v.to_string()),
-                            ))
-                        });
-                    rows.push(
-                        row![
-                            field("自身已损生命%", ph, &range.self_lost_hp, Edit::SelfLostHp),
-                            text(format!("增伤 +{bonus:.1}%"))
-                                .size(12)
-                                .color(AMBER)
-                                .font(title_font()),
-                        ]
-                        .spacing(6)
-                        .align_y(Center)
-                        .into(),
-                    );
-                    rows.push(presets.into());
-                }
-                battle::Mechanic::SelfCurrentHpRate { factor } => {
-                    let lost = b.self_lost_hp.unwrap_or(0).min(100);
-                    let current = 100u8.saturating_sub(lost);
-                    let bonus = factor * f64::from(current);
-                    let presets = [0u8, 30, 50, 80]
-                        .into_iter()
-                        .fold(row![].spacing(3), |r, v| {
-                            r.push(choice(
-                                &format!("损{v}%"),
-                                b.self_lost_hp == Some(v),
-                                Edit::SelfLostHp(v.to_string()),
-                            ))
-                        });
-                    rows.push(
-                        row![
-                            field("自身已损生命%", "0", &range.self_lost_hp, Edit::SelfLostHp),
-                            text(format!("余{current}% · +{bonus:.1}%"))
-                                .size(12)
-                                .color(AMBER)
-                                .font(title_font()),
-                        ]
-                        .spacing(6)
-                        .align_y(Center)
-                        .into(),
-                    );
-                    rows.push(presets.into());
+                    rows.push(percent(
+                        "自身损血%",
+                        &range.self_lost_hp,
+                        Edit::SelfLostHp,
+                        default,
+                        100,
+                        &[0, 50, 80, 99],
+                        format!("增伤 +{:.1}%", factor * f64::from(pct)),
+                    ));
                 }
                 battle::Mechanic::SelfLostHpFlat { factor } => {
                     let pct = b.self_lost_hp.unwrap_or(0).min(100);
-                    let bonus = eff_stats[1] * (f64::from(pct) / 100.) * factor;
-                    let presets = [0u8, 50, 80, 99]
-                        .into_iter()
-                        .fold(row![].spacing(3), |r, v| {
-                            r.push(choice(
-                                &format!("{v}%"),
-                                b.self_lost_hp == Some(v),
-                                Edit::SelfLostHp(v.to_string()),
-                            ))
-                        });
-                    rows.push(
-                        row![
-                            field("自身已损生命%", "0", &range.self_lost_hp, Edit::SelfLostHp),
-                            text(format!("追加 +{bonus:.0}"))
-                                .size(12)
-                                .color(AMBER)
-                                .font(title_font()),
-                        ]
-                        .spacing(6)
-                        .align_y(Center)
-                        .into(),
-                    );
-                    rows.push(presets.into());
+                    rows.push(percent(
+                        "自身损血%",
+                        &range.self_lost_hp,
+                        Edit::SelfLostHp,
+                        0,
+                        100,
+                        &[0, 50, 80, 99],
+                        format!("追加 +{:.0}", eff_stats[1] * factor * f64::from(pct) / 100.),
+                    ));
                 }
                 battle::Mechanic::TargetLostHpRate {
                     factor, default, ..
                 } => {
                     let pct = b.lost_hp.unwrap_or(default).min(100);
-                    let bonus = factor * f64::from(pct);
-                    let placeholder = if default == 70 { "70" } else { "0" };
-                    let presets = [0u8, 50, 70, 95]
-                        .into_iter()
-                        .fold(row![].spacing(3), |r, v| {
-                            r.push(choice(
-                                &format!("{v}%"),
-                                b.lost_hp == Some(v),
-                                Edit::LostHp(v.to_string()),
-                            ))
-                        });
-                    rows.push(
-                        row![
-                            field("目标已损生命%", placeholder, &range.lost_hp, Edit::LostHp),
-                            text(format!("增伤 +{bonus:.1}%"))
-                                .size(12)
-                                .color(AMBER)
-                                .font(title_font()),
-                        ]
-                        .spacing(6)
-                        .align_y(Center)
-                        .into(),
-                    );
-                    rows.push(presets.into());
+                    rows.push(percent(
+                        "目标损血%",
+                        &range.lost_hp,
+                        Edit::LostHp,
+                        default,
+                        100,
+                        &[0, 50, 70, 95],
+                        format!("增伤 +{:.1}%", factor * f64::from(pct)),
+                    ));
                 }
-                battle::Mechanic::TargetDebuffs { per } => {
+                battle::Mechanic::SelfCurrentHpRate { factor }
+                | battle::Mechanic::TargetCurrentHpRate { factor } => {
+                    let (label, value, edit, lost): (_, _, fn(String) -> Edit, _) =
+                        if matches!(m, battle::Mechanic::SelfCurrentHpRate { .. }) {
+                            (
+                                "自身损血%",
+                                &range.self_lost_hp,
+                                Edit::SelfLostHp,
+                                b.self_lost_hp,
+                            )
+                        } else {
+                            ("目标损血%", &range.lost_hp, Edit::LostHp, b.lost_hp)
+                        };
+                    let current = 100u8.saturating_sub(lost.unwrap_or(0));
+                    rows.push(percent(
+                        label,
+                        value,
+                        edit,
+                        0,
+                        100,
+                        &[0, 30, 50, 80],
+                        format!("余{current}% · +{:.1}%", factor * f64::from(current)),
+                    ));
+                }
+                battle::Mechanic::TargetDebuffs { .. } | battle::Mechanic::DebuffPen => {
                     let auto = battle::default_debuff_count(b);
                     let count = b.target_debuffs.unwrap_or(auto).min(10);
-                    let bonus = per * 100. * f64::from(count);
-                    let presets = [0u8, 2, 4, 6].into_iter().fold(row![].spacing(3), |r, v| {
-                        r.push(choice(
-                            &format!("{v}层"),
-                            b.target_debuffs == Some(v),
-                            Edit::TargetDebuffs(v.to_string()),
-                        ))
-                    });
+                    let output = if let battle::Mechanic::TargetDebuffs { per } = m {
+                        format!("增伤 +{:.0}%", per * 100. * f64::from(count))
+                    } else {
+                        format!("穿透 {:.0}%", battle::debuff_pen(b) * 100.)
+                    };
+                    let header = row![
+                        caption("目标弱化数"),
+                        choice_fixed(
+                            "自动",
+                            b.target_debuffs.is_none(),
+                            Edit::TargetDebuffs(String::new()),
+                            44.,
+                            26.
+                        )
+                        .style(effects::tile(b.target_debuffs.is_none(), false)),
+                        square(
+                            0,
+                            b.target_debuffs == Some(0),
+                            Edit::TargetDebuffs("0".into()),
+                            26.
+                        ),
+                        result(output)
+                    ]
+                    .spacing(4)
+                    .align_y(Center);
                     rows.push(
-                        row![
-                            field(
-                                "目标弱化数",
-                                "0–10",
-                                &range.target_debuffs,
-                                Edit::TargetDebuffs
-                            ),
-                            text(format!("增伤 +{bonus:.0}%"))
-                                .size(12)
-                                .color(AMBER)
-                                .font(title_font()),
-                        ]
-                        .spacing(6)
-                        .align_y(Center)
-                        .into(),
-                    );
-                    rows.push(presets.into());
-                }
-                battle::Mechanic::TargetCount { per } => {
-                    let count = b.target_count.unwrap_or(1).clamp(1, 4);
-                    let bonus = per * 100. * f64::from(4 - count);
-                    let pills = (1u8..=4).fold(row![].spacing(3), |r, n| {
-                        r.push(choice(&format!("{n}人"), count == n, Edit::TargetCount(n)))
-                    });
-                    rows.push(
-                        row![
-                            text("敌方人数").size(12).color(epic::MUTED),
-                            pills,
-                            Space::new().width(Length::Fill),
-                            text(format!("+{bonus:.0}%"))
-                                .size(12)
-                                .color(AMBER)
-                                .font(title_font()),
-                        ]
-                        .spacing(5)
-                        .align_y(Center)
-                        .into(),
-                    );
-                }
-                battle::Mechanic::Focus { per } => {
-                    let pts = b.focus.unwrap_or(0).min(5);
-                    let bonus = per * 100. * f64::from(pts);
-                    let pills = (0u8..=5).fold(row![].spacing(2), |r, n| {
-                        r.push(choice(&format!("{n}"), pts == n, Edit::Focus(n)))
-                    });
-                    rows.push(
-                        row![
-                            text("专注").size(12).color(epic::MUTED),
-                            pills,
-                            Space::new().width(Length::Fill),
-                            text(format!("+{bonus:.0}%"))
-                                .size(12)
-                                .color(AMBER)
-                                .font(title_font()),
+                        column![
+                            header,
+                            number_strip(1, 10, b.target_debuffs, |n| Edit::TargetDebuffs(
+                                n.to_string()
+                            ))
                         ]
                         .spacing(4)
-                        .align_y(Center)
                         .into(),
                     );
                 }
+                battle::Mechanic::TargetCount { per } => {
+                    let n = b.target_count.unwrap_or(1).clamp(1, 4);
+                    rows.push(digits(
+                        "敌方人数",
+                        n,
+                        1,
+                        4,
+                        Edit::TargetCount,
+                        format!("增伤 +{:.1}%", per * 100. * f64::from(4 - n)),
+                    ));
+                }
+                battle::Mechanic::Focus { per } => {
+                    let n = b.focus.unwrap_or(0).min(5);
+                    rows.push(digits(
+                        "专注",
+                        n,
+                        0,
+                        5,
+                        Edit::Focus,
+                        format!("增伤 +{:.0}%", per * 100. * f64::from(n)),
+                    ));
+                }
                 battle::Mechanic::Injury { factor, self_side } => {
-                    let pct = b.injury.unwrap_or(0).min(50);
-                    let bonus = factor * f64::from(pct);
                     let label = if self_side {
                         "自身伤口%"
                     } else {
                         "目标伤口%"
                     };
-                    let presets = [0u8, 25, 50].into_iter().fold(row![].spacing(3), |r, v| {
-                        r.push(choice(
-                            &format!("{v}%"),
-                            b.injury == Some(v),
-                            Edit::Injury(v.to_string()),
-                        ))
-                    });
-                    rows.push(
-                        row![
-                            field(label, "0–50", &range.injury, Edit::Injury),
-                            text(format!("+{bonus:.1}%"))
-                                .size(12)
-                                .color(AMBER)
-                                .font(title_font()),
-                        ]
-                        .spacing(6)
-                        .align_y(Center)
-                        .into(),
-                    );
-                    rows.push(presets.into());
+                    rows.push(percent(
+                        label,
+                        &range.injury,
+                        Edit::Injury,
+                        0,
+                        50,
+                        &[0, 25, 50],
+                        format!(
+                            "增伤 +{:.1}%",
+                            factor * f64::from(b.injury.unwrap_or(0).min(50))
+                        ),
+                    ));
                 }
                 battle::Mechanic::Stacks { per, max, label } => {
                     let count = b.stacks.unwrap_or(0).min(max);
                     let bonus = per * 100. * f64::from(count);
-                    rows.push(stack_pills(label, count, max, format!("+{bonus:.0}%")));
+                    rows.push(stack_pills(label, count, max, format!("增伤 +{bonus:.0}%")));
                 }
                 battle::Mechanic::StacksPen { per, max, label } => {
                     let count = b.stacks.unwrap_or(0).min(max);
@@ -1102,81 +1047,65 @@ impl Fitting {
                     label,
                 } => {
                     let count = b.stacks.unwrap_or(0).min(max);
-                    let mut parts = Vec::new();
-                    if atk != 0. {
-                        let v = atk * 100. * f64::from(count);
-                        parts.push(format!("攻{v:+.0}%"));
-                    }
-                    if hp != 0. {
-                        let v = hp * 100. * f64::from(count);
-                        parts.push(format!("血{v:+.0}%"));
-                    }
-                    if def != 0. {
-                        let v = def * 100. * f64::from(count);
-                        parts.push(format!("防{v:+.0}%"));
-                    }
-                    if spd != 0. {
-                        let v = spd * 100. * f64::from(count);
-                        parts.push(format!("速{v:+.0}%"));
+                    let mut gains: Vec<(String, f64)> = Vec::new();
+                    for (name, rate) in [("攻", atk), ("血", hp), ("防", def), ("速", spd)] {
+                        if rate == 0. {
+                            continue;
+                        }
+                        if let Some((names, _)) = gains.iter_mut().find(|(_, v)| *v == rate) {
+                            names.push_str(name);
+                        } else {
+                            gains.push((name.to_owned(), rate));
+                        }
                     }
                     let readout = if count == 0 {
                         "0层".to_owned()
                     } else {
-                        parts.join(" ")
+                        gains
+                            .iter()
+                            .map(|(names, rate)| {
+                                format!("{names}{:+.0}%", rate * 100. * f64::from(count))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     };
                     rows.push(stack_pills(label, count, max, readout));
                 }
-                battle::Mechanic::TargetCurrentHpRate { factor } => {
-                    let lost = b.lost_hp.unwrap_or(0).min(100);
-                    let current = 100u8.saturating_sub(lost);
-                    let bonus = factor * f64::from(current);
-                    let presets = [0u8, 30, 50, 80]
-                        .into_iter()
-                        .fold(row![].spacing(3), |r, v| {
-                            r.push(choice(
-                                &format!("损{v}%"),
-                                b.lost_hp == Some(v),
-                                Edit::LostHp(v.to_string()),
-                            ))
-                        });
-                    rows.push(
-                        row![
-                            field("目标已损生命%", "0", &range.lost_hp, Edit::LostHp),
-                            text(format!("余{current}% · +{bonus:.1}%"))
-                                .size(12)
-                                .color(AMBER)
-                                .font(title_font()),
-                        ]
-                        .spacing(6)
-                        .align_y(Center)
-                        .into(),
-                    );
-                    rows.push(presets.into());
-                }
-                battle::Mechanic::SelfState { label, bonus, .. } => {
-                    let tag = if bonus > 0. {
-                        format!("{label} · +{:.0}%", bonus * 100.)
-                    } else {
-                        label.to_owned()
-                    };
+                battle::Mechanic::SelfState {
+                    label,
+                    bonus,
+                    pen,
+                    atk,
+                } => {
                     let active = b.self_state
                         || (matches!(hero.id.as_str(), "c1028" | "c3131") && b.has(12));
-                    rows.push(choice(&tag, active, Edit::SelfState).into());
-                }
-                battle::Mechanic::TargetState { label, bonus } => {
-                    let tag = format!("{label} · +{:.0}%", bonus * 100.);
-                    rows.push(choice(&tag, b.target_state, Edit::TargetState).into());
-                }
-                battle::Mechanic::FullResource { label, inc, rate } => {
-                    let tag = if inc > 0. {
-                        format!("{label} · +{:.0}%", inc * 100.)
-                    } else if rate > 0. {
-                        format!("{label} · 倍率 +{rate:.2}")
+                    let effect = if atk > 0. {
+                        format!("攻击 +{:.0}%", atk * 100.)
+                    } else if pen > 0. {
+                        format!("穿透 {:.0}%", pen * 100.)
+                    } else if bonus > 0. {
+                        format!("增伤 +{:.0}%", bonus * 100.)
                     } else {
-                        label.to_owned()
+                        "生效".into()
                     };
-                    rows.push(choice(&tag, b.full_spirit, Edit::FullSpirit).into());
+                    rows.push(condition(label, active, Edit::SelfState, effect));
                 }
+                battle::Mechanic::TargetState { label, bonus } => rows.push(condition(
+                    label,
+                    b.target_state,
+                    Edit::TargetState,
+                    format!("增伤 +{:.0}%", bonus * 100.),
+                )),
+                battle::Mechanic::FullResource { label, inc, rate } => rows.push(condition(
+                    label,
+                    b.full_spirit,
+                    Edit::FullSpirit,
+                    if inc > 0. {
+                        format!("增伤 +{:.0}%", inc * 100.)
+                    } else {
+                        format!("倍率 +{rate:.2}")
+                    },
+                )),
                 battle::Mechanic::Passion { max } => {
                     let count = b.stacks.unwrap_or(0).min(max);
                     let rate = match count {
@@ -1213,240 +1142,254 @@ impl Fitting {
                     } else {
                         format!("损血≥{need_lost}%触发")
                     };
-                    let presets =
-                        [0u8, need_lost, 99]
-                            .into_iter()
-                            .fold(row![].spacing(3), |r, v| {
-                                r.push(choice(
-                                    &format!("{v}%"),
-                                    b.self_lost_hp == Some(v),
-                                    Edit::SelfLostHp(v.to_string()),
-                                ))
-                            });
-                    rows.push(
-                        row![
-                            field("自身已损生命%", "0", &range.self_lost_hp, Edit::SelfLostHp),
-                            motion::change(
-                                active,
-                                0,
-                                text(readout).size(12).color(AMBER).font(title_font())
-                            ),
-                        ]
-                        .spacing(6)
-                        .align_y(Center)
-                        .into(),
-                    );
-                    rows.push(presets.into());
+                    rows.push(percent(
+                        "自身损血%",
+                        &range.self_lost_hp,
+                        Edit::SelfLostHp,
+                        0,
+                        100,
+                        &[0, need_lost.into(), 99],
+                        readout,
+                    ));
                 }
-                battle::Mechanic::TargetShield { bonus, pen } => {
-                    let tag = if pen > 0. {
-                        format!("目标有护盾 · 穿透 {:.0}%", pen * 100.)
+                battle::Mechanic::TargetShield { bonus, pen } => rows.push(condition(
+                    "目标护盾",
+                    b.target_shield,
+                    Edit::TargetShield,
+                    if pen > 0. {
+                        format!("穿透 {:.0}%", pen * 100.)
                     } else {
-                        format!("目标有护盾 · +{:.0}%", bonus * 100.)
-                    };
-                    rows.push(choice(&tag, b.target_shield, Edit::TargetShield).into());
-                }
-                battle::Mechanic::TargetLowHp { bonus } => {
-                    rows.push(
-                        choice(
-                            &format!("目标生命 <30% · +{:.0}%", bonus * 100.),
-                            b.target_low_hp,
-                            Edit::TargetLowHp,
-                        )
-                        .into(),
-                    );
-                }
-                battle::Mechanic::TargetElement { bonus, label } => {
-                    rows.push(
-                        choice(
-                            &format!("{label} · +{:.0}%", bonus * 100.),
-                            b.target_element,
-                            Edit::TargetElement,
-                        )
-                        .into(),
-                    );
-                }
-                battle::Mechanic::TargetSleep { bonus } => {
-                    rows.push(
-                        choice(
-                            &format!("目标处于睡眠 · +{:.0}%", bonus * 100.),
-                            b.sleeping,
-                            Edit::Sleeping,
-                        )
-                        .into(),
-                    );
-                }
-                battle::Mechanic::TargetTaunt { bonus } => {
-                    rows.push(
-                        choice(
-                            &format!("目标被挑衅 · +{:.0}%", bonus * 100.),
-                            b.taunted,
-                            Edit::Taunted,
-                        )
-                        .into(),
-                    );
-                }
+                        format!("增伤 +{:.0}%", bonus * 100.)
+                    },
+                )),
+                battle::Mechanic::TargetLowHp { bonus } => rows.push(condition(
+                    "目标生命 <30%",
+                    b.target_low_hp,
+                    Edit::TargetLowHp,
+                    format!("增伤 +{:.0}%", bonus * 100.),
+                )),
+                battle::Mechanic::TargetElement { label, bonus } => rows.push(condition(
+                    label,
+                    b.target_element,
+                    Edit::TargetElement,
+                    format!("增伤 +{:.0}%", bonus * 100.),
+                )),
+                battle::Mechanic::TargetSleep { bonus } => rows.push(condition(
+                    "目标睡眠",
+                    b.sleeping,
+                    Edit::Sleeping,
+                    format!("增伤 +{:.0}%", bonus * 100.),
+                )),
+                battle::Mechanic::TargetTaunt { bonus } => rows.push(condition(
+                    "目标被挑衅",
+                    b.taunted,
+                    Edit::Taunted,
+                    format!("增伤 +{:.0}%", bonus * 100.),
+                )),
                 battle::Mechanic::StatDiff {
+                    label,
                     stat,
                     self_higher,
-                    base_pen,
-                    pen_per,
-                    max_pen,
-                    inc_per,
-                    max_inc,
-                    label,
+                    ..
                 } => {
-                    let readout = if let Some(target) = b.target_stat {
-                        let diff = if self_higher {
-                            eff_stats[stat] - f64::from(target)
-                        } else {
-                            f64::from(target) - eff_stats[stat]
-                        };
-                        if pen_per > 0. {
-                            let pen = (base_pen + pen_per * diff.max(0.)).clamp(base_pen, max_pen);
-                            format!("穿透 {:.1}%", pen * 100.)
-                        } else {
-                            let inc = (inc_per * diff.max(0.)).clamp(0., max_inc);
-                            format!("增伤 +{:.1}%", inc * 100.)
-                        }
+                    let effect = m.stat_effect(eff_stats, b.target_stat).unwrap();
+                    let direction = if self_higher {
+                        "自身 − 目标"
                     } else {
-                        "填入生效".to_owned()
+                        "目标 − 自身"
+                    };
+                    let diff = effect
+                        .difference
+                        .map_or_else(|| "—".into(), |x| format!("{x:+.0}"));
+                    let color = match effect.difference {
+                        Some(d) if d > 0. => epic::GREEN,
+                        Some(d) if d < 0. => iced::Color::from_rgb8(245, 112, 100),
+                        _ => epic::MUTED,
+                    };
+                    let cap = if effect.value >= effect.cap {
+                        "已达上限"
+                    } else {
+                        "上限"
+                    };
+                    let output = if effect.difference.is_none() && effect.value == 0. {
+                        "待输入".into()
+                    } else if effect.penetration {
+                        format!("穿透 {:.1}%", effect.value * 100.)
+                    } else {
+                        format!("增伤 +{:.1}%", effect.value * 100.)
+                    };
+                    let input = stepper(
+                        label,
+                        &range.target_stat,
+                        Edit::TargetStat,
+                        0,
+                        [100, 1000, 50, 10][stat],
+                        99999,
+                        output,
+                    );
+                    let info = row![
+                        text(format!("自身 {:.0}", effect.own)).size(11).width(72),
+                        text(direction).size(11),
+                        text(diff).size(11).color(color),
+                        text(format!("{cap} {:.0}%", effect.cap * 100.))
+                            .size(11)
+                            .width(Length::Fill)
+                            .align_x(iced::Right)
+                    ]
+                    .spacing(4)
+                    .align_y(Center);
+                    let hint = if effect.difference.is_none() {
+                        format!("填入{label}后按差值计算")
+                    } else if effect.remaining == 0. {
+                        "已达到收益上限".into()
+                    } else {
+                        format!("{direction} 还需提高 {:.0} 才能达到上限", effect.remaining)
                     };
                     rows.push(
-                        row![
-                            field(label, "数值", &range.target_stat, Edit::TargetStat),
-                            motion::change(
-                                b.target_stat,
-                                0,
-                                text(readout).size(12).color(AMBER).font(title_font())
-                            ),
-                        ]
-                        .spacing(6)
-                        .align_y(Center)
-                        .into(),
+                        column![input, tip(info, hint, tooltip::Position::Top)]
+                            .spacing(4)
+                            .into(),
                     );
                 }
             }
         }
         if target_hp_ratio > 0. {
-            let bonus = target_hp_ratio * f64::from(b.target_hp.unwrap_or(0));
-            let presets = [10000u32, 20000, 30000]
-                .into_iter()
-                .fold(row![].spacing(3), |r, v| {
-                    r.push(choice(
-                        &format!("{}k", v / 1000),
-                        b.target_hp == Some(v),
-                        Edit::TargetHp(v.to_string()),
-                    ))
-                });
+            let label = if battle::uses_current_hp(&hero.id, focus) {
+                "目标当前生命"
+            } else {
+                "目标最大生命"
+            };
+            let input = stepper(
+                label,
+                &range.target_hp,
+                Edit::TargetHp,
+                0,
+                1000,
+                999999,
+                format!(
+                    "+{:.0}",
+                    target_hp_ratio * f64::from(b.target_hp.unwrap_or(0))
+                ),
+            );
             rows.push(
-                row![
-                    field("目标最大生命", "0", &range.target_hp, Edit::TargetHp),
-                    text(format!("+{bonus:.0}"))
-                        .size(12)
-                        .color(AMBER)
-                        .font(title_font()),
+                column![
+                    input,
+                    presets(&[10000, 20000, 30000], b.target_hp, Edit::TargetHp, "")
                 ]
-                .spacing(6)
-                .align_y(Center)
+                .spacing(4)
                 .into(),
             );
-            rows.push(presets.into());
         }
         if target_spd_inc > 0. {
-            let readout = if let Some(spd) = b.target_stat {
-                format!("增伤 +{:.1}%", target_spd_inc * 100. * f64::from(spd))
-            } else {
-                "填入生效".to_owned()
-            };
-            rows.push(
-                row![
-                    field("目标速度", "数值", &range.target_stat, Edit::TargetStat),
-                    motion::change(
-                        b.target_stat,
-                        0,
-                        text(readout).size(12).color(AMBER).font(title_font())
-                    ),
-                ]
-                .spacing(6)
-                .align_y(Center)
-                .into(),
-            );
+            rows.push(stepper(
+                "目标速度",
+                &range.target_stat,
+                Edit::TargetStat,
+                0,
+                10,
+                99999,
+                b.target_stat.map_or_else(
+                    || "待输入".into(),
+                    |spd| format!("增伤 +{:.1}%", target_spd_inc * 100. * f64::from(spd)),
+                ),
+            ));
         }
         match (hero.id.as_str(), focus) {
-            ("c1109", 3) => {
-                rows.push(choice("斗志已满（额外穿透）", b.full_spirit, Edit::FullSpirit).into());
-            }
-            ("c2038", 3) => rows.push(
-                row![
-                    choice("目标晕眩 · 100%穿透", b.stunned, Edit::Stunned),
-                    choice("目标睡眠", b.sleeping, Edit::Sleeping)
-                ]
-                .spacing(4)
+            ("c1109", 3) => rows.push(condition(
+                "斗志已满",
+                b.full_spirit,
+                Edit::FullSpirit,
+                if equipped.is_some_and(|(_, i, _)| i == 2) {
+                    "穿透 60%"
+                } else {
+                    "穿透 50%"
+                }
                 .into(),
-            ),
-            ("c2103", 1) if b.soulburn && equipped.is_some_and(|(_, index, _)| index == 1) => {
-                rows.push(choice("首次烧魂", b.first_burn, Edit::FirstBurn).into());
+            )),
+            ("c2038", 3) => {
+                rows.push(condition(
+                    "目标晕眩",
+                    b.stunned,
+                    Edit::Stunned,
+                    "穿透 100%".into(),
+                ));
+                rows.push(condition(
+                    "目标睡眠",
+                    b.sleeping,
+                    Edit::Sleeping,
+                    if equipped.is_some_and(|(_, i, _)| i == 1) {
+                        "穿透 100%"
+                    } else {
+                        "需专属"
+                    }
+                    .into(),
+                ));
             }
-            ("c1162", 2) => rows.push(field(
+            ("c2103", 1) if b.soulburn && equipped.is_some_and(|(_, i, _)| i == 1) => {
+                rows.push(condition(
+                    "首次烧魂",
+                    b.first_burn,
+                    Edit::FirstBurn,
+                    "倍率 ×1.5".into(),
+                ));
+            }
+            ("c1162", 2) => rows.push(stepper(
                 "前排队友生命",
-                "0",
                 &range.ally_health,
                 Edit::AllyHealth,
+                0,
+                1000,
+                999999,
+                String::new(),
             )),
-            _ => {}
-        }
-        if hero.id == "c1189" {
-            let stacks = row![]
-                .extend(form_effect_icon("毒雾").map(Into::into))
-                .push(field(
+            ("c1189", _) => {
+                let input = stepper(
                     "毒雾叠层",
-                    "0–20",
                     &range.poison_mist,
                     Edit::PoisonMist,
-                ))
-                .align_y(Center)
-                .spacing(4)
-                .width(Length::Fill);
-            let bonus = text(format!("攻击力 +{}", u32::from(b.poison_mist) * 350))
-                .color(AMBER)
-                .size(12)
-                .font(title_font());
-            rows.push(row![stacks, bonus].align_y(Center).spacing(6).into());
-        }
-        if hero.id == "c1089" && focus == 3 {
-            rows.push(field(
-                "我军最高攻击力",
-                "必填",
-                &range.ally_attack,
-                Edit::AllyAttack,
-            ));
-            rows.push(choice("目标被挑衅 · +80%", b.taunted, Edit::Taunted).into());
+                    0,
+                    1,
+                    20,
+                    format!(
+                        "攻击 +{}",
+                        u32::from(b.poison_mist) * if b.base { 250 } else { 350 }
+                    ),
+                );
+                rows.push(
+                    column![
+                        input,
+                        presets(
+                            &[0, 5, 10, 15, 20],
+                            Some(b.poison_mist.into()),
+                            Edit::PoisonMist,
+                            ""
+                        )
+                    ]
+                    .spacing(4)
+                    .into(),
+                );
+            }
+            ("c1089", 3) => {
+                rows.push(stepper(
+                    "我军最高攻击力",
+                    &range.ally_attack,
+                    Edit::AllyAttack,
+                    0,
+                    100,
+                    99999,
+                    if b.ally_attack == 0 { "必填" } else { "" }.into(),
+                ));
+                rows.push(condition(
+                    "目标被挑衅",
+                    b.taunted,
+                    Edit::Taunted,
+                    "增伤 +80%".into(),
+                ));
+            }
+            _ => {}
         }
         rows
     }
-}
-
-fn field<'a>(
-    label: &'static str,
-    placeholder: &'static str,
-    value: &'a str,
-    edit: fn(String) -> Edit,
-) -> Element<'a, Message> {
-    row![
-        text(label).size(12).color(epic::MUTED),
-        motion::input(
-            text_input(placeholder, value)
-                .on_input(move |input| event(edit(input)))
-                .size(12)
-                .padding(4)
-                .style(epic::input_style)
-        )
-    ]
-    .align_y(Center)
-    .spacing(3)
-    .width(Length::Fill)
-    .into()
 }
 
 // 每个部位最多穿一件。同套装的 20 双鞋也只能填一个位置。

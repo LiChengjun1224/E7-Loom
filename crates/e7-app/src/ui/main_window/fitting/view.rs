@@ -20,7 +20,7 @@ impl ShopBotApp {
         actions = actions.push(action_button(
             "卸下神器",
             action(Event::UnequipArtifact),
-            ButtonKind::Ghost,
+            ButtonKind::Danger,
         ));
         let mut content = column![].spacing(3);
         let mut count = 0;
@@ -119,7 +119,7 @@ impl ShopBotApp {
                 text(title).size(16).font(title_font()),
                 Space::new().width(Length::Fill),
                 action_button("清空", action(clear), ButtonKind::Ghost),
-                close_button(ButtonKind::Secondary)
+                close_button(ButtonKind::Ghost)
             ]
             .align_y(Center)
             .spacing(8)
@@ -306,10 +306,27 @@ impl ShopBotApp {
     }
 
     pub(super) fn gear_conditions(&self, compact: bool) -> Element<'_, Message> {
+        self.gear_conditions_inner(compact, true)
+    }
+
+    pub(super) fn gear_conditions_for_refine(&self) -> Element<'_, Message> {
+        self.gear_conditions_inner(false, false)
+    }
+
+    fn gear_conditions_inner(&self, compact: bool, allow_damage: bool) -> Element<'_, Message> {
         let state = &self.fitting;
+        let in_refine = !allow_damage;
+        let refine_hero = in_refine.then_some(state.hero.as_str());
         let style = state.tag_trigger();
         let choose_set = |mode: SetPicker| {
             let excluded = mode == SetPicker::Excluded && state.excluded.contains(&true);
+            let shared_hint = refine_hero.and_then(|id| {
+                let field = match mode {
+                    SetPicker::Required => batch::OverrideField::ReqSet,
+                    SetPicker::Excluded => batch::OverrideField::ExclSet,
+                };
+                state.batch.shared_override_hint(id, field)
+            });
             let mut content = row![].spacing(4).align_y(Center).height(20);
             if mode == SetPicker::Required {
                 if state.sets.iter().all(Option::is_none) {
@@ -325,17 +342,31 @@ impl ShopBotApp {
             } else {
                 content = content.push(text("无").size(13).width(Length::Fill));
             }
-            button(content.push(glyph('\u{e071}', 14.).width(14)))
+            let has_shared = shared_hint.is_some();
+            let btn = button(content.push(glyph('\u{e071}', 14.).width(14)))
                 .padding([3, 6])
                 .width(Length::Fill)
                 .style(move |_, status| {
                     if excluded {
                         exclusion_style(status)
                     } else {
-                        epic::button_style(ButtonKind::Secondary, status)
+                        let mut style = epic::button_style(ButtonKind::Secondary, status);
+                        if has_shared {
+                            style.border.color = epic::BLUE.scale_alpha(0.75);
+                        }
+                        style
                     }
                 })
-                .on_press(action(Event::OpenSets(mode)))
+                .on_press(action(Event::OpenSets(mode)));
+            if let Some(hint) = shared_hint {
+                tip(
+                    btn,
+                    format!("{hint}\n直接修改将改为个人覆写并永久保存"),
+                    tooltip::Position::Top,
+                )
+            } else {
+                btn.into()
+            }
         };
         let name_width = if compact { 73 } else { 79 };
         let useful = state
@@ -390,33 +421,78 @@ impl ShopBotApp {
                     text(hint).size(12),
                     tooltip::Position::Top,
                 )
+                .delay(epic::TIP_HELP)
                 .padding(5)
                 .style(epic::well_style)
                 .into()
             } else {
                 name.width(name_width).into()
             };
-            let maximum = motion::input(
-                text_input("不限", &state.limits[index])
-                    .on_input(move |value| action(Event::Maximum(index, value)))
-                    .on_submit(action(Event::Solve))
-                    .style(epic::input_style)
+            let submit_event = if in_refine {
+                Event::Batch(batch::Command::SolveOne)
+            } else {
+                Event::Solve
+            };
+            let bound_input = |upper: bool| -> Element<'_, Message> {
+                let (field, value, shared_val) = if upper {
+                    (
+                        batch::OverrideField::Max(index),
+                        &state.limits[index],
+                        state.batch.shared.stat_max[index],
+                    )
+                } else {
+                    (
+                        batch::OverrideField::Min(index),
+                        &state.inputs[index],
+                        state.batch.shared.stat_min[index],
+                    )
+                };
+                let shared_hint =
+                    refine_hero.and_then(|id| state.batch.shared_override_hint(id, field));
+                let placeholder = match (&shared_hint, shared_val) {
+                    (Some(_), Some(v)) => format!("共同 {}", stat_amount(index, v)),
+                    _ => "不限".to_owned(),
+                };
+                let shared_active = shared_hint.is_some();
+                let mut input = text_input(&placeholder, value)
+                    .on_input(move |v| {
+                        action(if upper {
+                            Event::Maximum(index, v)
+                        } else {
+                            Event::Minimum(index, v)
+                        })
+                    })
+                    .on_submit(action(submit_event.clone()))
+                    .style(move |theme, status| {
+                        let mut style = epic::input_style(theme, status);
+                        if shared_active {
+                            style.border.color = epic::BLUE.scale_alpha(0.75);
+                        }
+                        style
+                    })
                     .size(12)
                     .width(Length::FillPortion(2))
-                    .padding([3, 6]),
-            );
-            row![
+                    .padding([3, 6]);
+                if in_refine && !upper {
+                    input = input.id(batch::refine_min_input_id(index));
+                }
+                if let Some(hint) = shared_hint {
+                    tip(
+                        motion::input(input),
+                        format!("{hint}\n直接输入将改为个人覆写并永久保存"),
+                        tooltip::Position::Top,
+                    )
+                } else {
+                    motion::input(input)
+                }
+            };
+            let min_widget = bound_input(false);
+            let max_widget = bound_input(true);
+            let focused_target = in_refine && state.batch.refine_focus_stat == Some(index);
+            let line = row![
                 label,
-                motion::input(
-                    text_input("不限", &state.inputs[index])
-                        .on_input(move |value| action(Event::Minimum(index, value)))
-                        .on_submit(action(Event::Solve))
-                        .style(epic::input_style)
-                        .size(12)
-                        .width(Length::FillPortion(2))
-                        .padding([3, 6])
-                ),
-                maximum,
+                min_widget,
+                max_widget,
                 row![
                     motion::slider(
                         iced::widget::slider(0..=10, state.weights[index], move |weight| action(
@@ -446,7 +522,34 @@ impl ShopBotApp {
             ]
             .spacing(7)
             .align_y(Center)
-            .height(Length::Fill)
+            .height(Length::Fill);
+            if in_refine {
+                container(line)
+                    .padding([1, 4])
+                    .height(Length::Fill)
+                    .style(move |_| {
+                        if focused_target {
+                            container::Style {
+                                background: Some(
+                                    iced::Color::from_rgb8(0x1E, 0x37, 0x33)
+                                        .scale_alpha(0.55)
+                                        .into(),
+                                ),
+                                border: iced::Border {
+                                    color: epic::GOLD.scale_alpha(0.85),
+                                    width: 1.0,
+                                    radius: 6.0.into(),
+                                },
+                                ..Default::default()
+                            }
+                        } else {
+                            container::Style::default()
+                        }
+                    })
+                    .into()
+            } else {
+                Element::from(line)
+            }
         };
         let caption = |name: &'static str| text(name).size(12).color(epic::MUTED);
         let labels = row![
@@ -460,30 +563,52 @@ impl ShopBotApp {
             caption("上限").width(Length::FillPortion(2)),
             caption("权重").width(Length::FillPortion(3)),
         ]
-        .spacing(7);
+        .spacing(7)
+        .padding(if in_refine { [0, 4] } else { [0, 0] });
         let fields = STAT_ORDER.into_iter().fold(
             column![labels].spacing(2).height(Length::Fill),
             |fields, index| fields.push(field(index)),
         );
         let main_stat = |slot: usize| {
-            row![
-                slot_icon(slot + 3, 17),
-                main_stat_popup(slot, state.main_stats[slot])
-            ]
-            .align_y(Center)
-            .spacing(5)
-            .width(Length::Fill)
+            let shared_hint = refine_hero.and_then(|id| {
+                state
+                    .batch
+                    .shared_override_hint(id, batch::OverrideField::MainStat(slot))
+            });
+            let popup = main_stat_popup_accent(slot, state.main_stats[slot], shared_hint.is_some());
+            let control: Element<'_, Message> = if let Some(hint) = shared_hint {
+                tip(
+                    popup,
+                    format!("{hint}\n直接选择将改为个人覆写并永久保存"),
+                    tooltip::Position::Top,
+                )
+            } else {
+                popup
+            };
+            row![slot_icon(slot + 3, 17), control]
+                .align_y(Center)
+                .spacing(5)
+                .width(Length::Fill)
         };
         let restrictions = row![main_stat(0), main_stat(1), main_stat(2),]
             .spacing(6)
             .align_y(Center);
         let dirty = state.changed();
+        let refine_locked = in_refine && state.batch.locked.contains(&state.hero);
         let run = button(
             container(
                 text(if state.opening {
                     "读取中…"
                 } else if state.running {
-                    "计算中…"
+                    if in_refine {
+                        "配装中…"
+                    } else {
+                        "计算中…"
+                    }
+                } else if refine_locked {
+                    "已锁定"
+                } else if in_refine {
+                    "单独配装"
                 } else if state.analysis.is_some() {
                     if dirty {
                         "重新分析"
@@ -503,7 +628,15 @@ impl ShopBotApp {
         .width(100)
         .padding(6)
         .style(|_, status| epic::button_style(ButtonKind::Primary, status))
-        .on_press_maybe((!state.running && !state.opening).then_some(action(Event::Solve)));
+        .on_press_maybe(
+            (!state.running && !state.opening && !refine_locked).then(|| {
+                action(if in_refine {
+                    Event::Batch(batch::Command::SolveOne)
+                } else {
+                    Event::Solve
+                })
+            }),
+        );
         let settings = row![
             text("配装目标")
                 .size(13)
@@ -537,56 +670,80 @@ impl ShopBotApp {
                 .center_y(Length::Fill),
         )
         .width(68)
-        .height(26)
+        .height(30)
         .padding([0, 6])
         .on_press(action(reset_event))
         .style(move |_, status| epic::button_style(reset_kind, status));
+        let option_toggle = |label: &'static str,
+                             checked: bool,
+                             field: batch::OverrideField,
+                             default_tip: &'static str,
+                             pad: u32,
+                             on_toggle: fn(bool) -> Event| {
+            let tip_text = refine_hero
+                .and_then(|id| state.batch.shared_override_hint(id, field))
+                .map_or_else(
+                    || default_tip.to_owned(),
+                    |h| format!("{h}\n直接切换将改为个人覆写并永久保存"),
+                );
+            tooltip(
+                motion::toggle(
+                    checked,
+                    toggler(checked)
+                        .label(label)
+                        .size(16)
+                        .spacing(4)
+                        .text_size(12)
+                        .on_toggle(move |enabled| action(on_toggle(enabled))),
+                ),
+                text(tip_text).size(12),
+                tooltip::Position::Top,
+            )
+            .delay(epic::TIP_HELP)
+            .padding(pad)
+            .style(epic::well_style)
+        };
         let controls = row![
-            tooltip(
-                motion::toggle(
-                    state.include_equipped,
-                    toggler(state.include_equipped)
-                        .label("借装")
-                        .size(16)
-                        .text_size(12)
-                        .on_toggle(|enabled| action(Event::Equipped(enabled)))
-                ),
-                text("含其他英雄未锁定装备").size(12),
-                tooltip::Position::Top
-            )
-            .padding(6)
-            .style(epic::well_style),
+            option_toggle(
+                "借装",
+                state.include_equipped,
+                batch::OverrideField::Borrow,
+                "含其他英雄未锁定装备",
+                6,
+                Event::Equipped,
+            ),
+            option_toggle(
+                "重铸",
+                state.assume_reforge.0,
+                batch::OverrideField::Reforge,
+                "未重铸装备按重铸后属性参与配装与预览（仅配装界面生效）",
+                6,
+                Event::AssumeReforge,
+            ),
             Space::new().width(Length::Fill),
-            tooltip(
-                motion::toggle(
-                    state.strict,
-                    toggler(state.strict)
-                        .label("纯净")
-                        .size(16)
-                        .text_size(12)
-                        .on_toggle(|enabled| action(Event::Strict(enabled)))
-                ),
-                text("仅选有效词条装备，开启后可点击属性名调整").size(12),
-                tooltip::Position::Top
-            )
-            .padding(5)
-            .style(epic::well_style),
+            option_toggle(
+                "纯净",
+                state.strict,
+                batch::OverrideField::Strict,
+                "仅选有效词条装备，开启后可点击属性名调整",
+                5,
+                Event::Strict,
+            ),
             reset_btn,
             run
         ]
-        .spacing(6)
+        .spacing(if compact { 4 } else { 6 })
         .align_y(Center);
-        column![
-            settings,
-            required,
-            restrictions,
-            state.range_controls(fields.into()),
-            controls
-        ]
-        .spacing(5)
-        .height(Length::Fill)
-        .width(Length::Fill)
-        .into()
+        let middle: Element<'_, Message> = if allow_damage {
+            state.range_controls(fields.into())
+        } else {
+            fields.into()
+        };
+        column![settings, required, restrictions, middle, controls]
+            .spacing(5)
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .into()
     }
 
     pub(in super::super) fn gear_roster(&self) -> Element<'_, Message> {
@@ -692,9 +849,9 @@ impl ShopBotApp {
             "开始采集".to_owned()
         };
         let capture_kind = if state.sniff.is_some() {
-            ButtonKind::Primary
+            ButtonKind::Danger
         } else {
-            ButtonKind::Secondary
+            ButtonKind::Info
         };
         let capture_btn =
             button(container(text(capture_label).size(12).align_x(Center)).center_x(Length::Fill))
@@ -708,7 +865,8 @@ impl ShopBotApp {
                 container(
                     text("需安装 Npcap，兼容 Clash/TUN 及常见本机代理；先点采集再登录进大厅")
                         .size(12)
-                        .color(epic::MUTED),
+                        .color(epic::MUTED)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                 )
                 .max_width(260),
             )
@@ -718,8 +876,7 @@ impl ShopBotApp {
         tools = tools.push(capture_widget);
         tools = tools.push(state.hotspot.button());
         tools = tools.push(tip(
-            action_button("云同步", action(Event::CloudOpen), ButtonKind::Secondary)
-                .padding([4, 6]),
+            action_button("云同步", action(Event::CloudOpen), ButtonKind::Info).padding([4, 6]),
             "登录百里账号拉取云端装备与英雄快照",
             tooltip::Position::Bottom,
         ));
@@ -744,10 +901,14 @@ impl ShopBotApp {
                     "外部文件 · 已暂停"
                 },
                 {
-                    let name = inventory.path.file_name().map_or_else(
-                        || inventory.path.display().to_string(),
-                        |name| name.to_string_lossy().into_owned(),
-                    );
+                    let name = if library {
+                        state.library_name().unwrap_or("库内数据源").to_owned()
+                    } else {
+                        inventory.path.file_name().map_or_else(
+                            || inventory.path.display().to_string(),
+                            |name| name.to_string_lossy().into_owned(),
+                        )
+                    };
                     let mut detail = if state.stamp.is_some() {
                         format!("{file}\n{name} · {age}")
                     } else {
@@ -804,7 +965,7 @@ impl ShopBotApp {
         )
     }
 
-    fn gear_layout(&self, size: Size) -> Element<'_, Message> {
+    pub(super) fn gear_layout(&self, size: Size) -> Element<'_, Message> {
         let state = &self.fitting;
         if state.initial_load_pending() {
             return container(text("读取配装数据…")).center(Length::Fill).into();
@@ -835,75 +996,18 @@ impl ShopBotApp {
             .center(Length::Fill)
             .into();
         };
-        let result = state.plans.get(state.selected);
-        let counts = state.available;
-        let current = &state.equipped;
-        let shown = result.or(current.as_ref());
-        let worn = &state.partial_worn;
-        let conversion_ctx = state
-            .goal()
-            .conversion_context(hero, state.inventory.as_deref());
-        let conversions = shown
-            .map(|build| build.conversion_hints(&conversion_ctx))
-            .unwrap_or_else(|| std::array::from_fn(|_| None));
-        let panel = panel_preview(hero, state, shown, worn.as_ref());
         let compact = size.width < 1090.;
-        let available = counts.iter().sum();
-        let mut equipment = column![
-            container(accessories(hero, state, compact)).center_y(57),
-            separator(),
-            set_line(state, shown, available)
-        ]
-        .spacing(2)
-        .height(Length::Fill)
-        .width(Length::FillPortion(39));
-        for [left, right] in [[0, 3], [1, 4], [2, 5]] {
-            let cell = |slot: usize| {
-                let piece = shown
-                    .and_then(|build| build.pieces.get(slot))
-                    .or_else(|| worn.as_ref()?.get(slot)?.as_ref());
-                let card = equipment_cell(
-                    slot,
-                    shown,
-                    conversions[slot].as_ref(),
-                    hero,
-                    state,
-                    db,
-                    compact,
-                );
-                let order = (slot % 3) * 2 + slot / 3;
-                motion::change(piece.map(|item| &item.id), order, card)
-            };
-            equipment = equipment.push(
-                row![cell(left), cell(right)]
-                    .spacing(if compact { 4 } else { 10 })
-                    .height(Length::Fill),
-            );
-        }
-        let divider = || {
-            container(Space::new())
-                .width(1)
-                .height(Length::Fill)
-                .style(epic::divider_style)
-        };
-        let upper = row![
-            container(hero_stats(hero, state, current.as_ref(), panel, compact))
-                .width(Length::FillPortion(24)),
-            divider(),
-            equipment,
-            divider(),
-            container(self.gear_conditions(compact)).width(Length::FillPortion(37))
-        ]
-        .spacing(if compact { 6 } else { 12 })
-        .height((size.height * 0.59).clamp(392., 478.));
-        let (update_label, update_icon, update_kind, update_accent, update_msg) =
+        let (update_label, update_icon, update_kind, update_msg) =
             if let Some(progress) = &state.update_progress {
                 let can_cancel = progress.phase() != crate::app_update::Phase::Verifying;
                 (
                     progress.label(),
                     '\u{e148}',
-                    ButtonKind::Secondary,
-                    Some(epic::GOLD),
+                    if can_cancel {
+                        ButtonKind::Danger
+                    } else {
+                        ButtonKind::Secondary
+                    },
                     can_cancel.then(|| action(Event::ApplyUpdate)),
                 )
             } else if let Some(release) = &state.available_update {
@@ -915,36 +1019,24 @@ impl ShopBotApp {
                 (
                     format!("{verb} {}", release.tag),
                     icon,
-                    ButtonKind::Secondary,
-                    Some(epic::GOLD),
+                    ButtonKind::Info,
                     Some(action(Event::ApplyUpdate)),
                 )
             } else if state.checking || state.app_checking {
-                (
-                    "检查中…".to_owned(),
-                    '\u{e148}',
-                    ButtonKind::Ghost,
-                    None,
-                    None,
-                )
+                ("检查中…".to_owned(), '\u{e148}', ButtonKind::Ghost, None)
             } else {
                 (
                     "检查更新".to_owned(),
                     '\u{e148}',
-                    ButtonKind::Ghost,
-                    None,
+                    ButtonKind::Info,
                     Some(action(Event::Check(true))),
                 )
             };
-        let mut update_glyph = glyph(update_icon, 14.0);
-        let mut update_text = text(update_label)
+        let update_glyph = glyph(update_icon, 14.0);
+        let update_text = text(update_label)
             .size(12)
             .font(title_font())
             .wrapping(iced::widget::text::Wrapping::None);
-        if let Some(color) = update_accent {
-            update_glyph = update_glyph.color(color);
-            update_text = update_text.color(color);
-        }
         let update_hint = if state.update_progress.is_some() {
             Some("点击取消下载并保留进度")
         } else if let Some(release) = &state.available_update {
@@ -979,56 +1071,175 @@ impl ShopBotApp {
                 complete
             )
         };
-        let explanation = state
-            .tradeoff(hero)
-            .or_else(|| {
-                result.and_then(|plan| {
-                    let data = state.inventory.as_ref()?;
-                    let goal = state.applied.as_ref()?;
-                    let k = goal.damage_skill?;
-                    let m = goal.formula(data, hero, k)?;
-                    let value = m.estimate(plan);
-                    let old = m.estimate(current.as_ref()?);
-                    Some(format!("S{k}{} {value} ({:+})", m.hit_label(), value - old))
-                })
-            })
-            .unwrap_or_default();
-        let (note, color) = if state.changed() {
-            ("条件已修改，请重新生成", AMBER)
-        } else if !state.status.is_empty() {
-            (state.status.as_str(), epic::MUTED)
-        } else if result.is_some() && !explanation.is_empty() {
-            (explanation.as_str(), epic::MUTED)
+        let batch_view = state
+            .batch
+            .active
+            .then(|| self.batch_page_with_summary(size));
+        let mut totals = row![].spacing(10).align_y(Center);
+        let (single_view, note, color) = if let Some((_, summary)) = &batch_view {
+            let (note, color) = if state.running && !state.status.is_empty() {
+                (state.status.clone(), epic::MUTED)
+            } else if state.batch.needs_solve() {
+                ("条件已修改，请重新生成".to_owned(), AMBER)
+            } else {
+                let total = state.batch.order.len();
+                let label = |content: String, color| {
+                    text(content)
+                        .size(12)
+                        .color(color)
+                        .wrapping(text::Wrapping::None)
+                };
+                if summary.unmet > 0 {
+                    totals = totals.push(label(format!("{} 人未达标", summary.unmet), epic::RED));
+                } else if !state.batch.results.is_empty() {
+                    totals = totals.push(label("已满足设置条件".into(), epic::GOLD));
+                }
+                totals = totals.push(label(
+                    format!("已锁 {} 人", state.batch.locked.len()),
+                    epic::BLUE,
+                ));
+                if !state.batch.results.is_empty() {
+                    totals = totals
+                        .push(label(format!("变动 {} 件", summary.changed), epic::GOLD))
+                        .push(label(format!("借装 {} 件", summary.borrowed), epic::BLUE));
+                }
+                (format!("整批 {total} 人"), epic::MUTED)
+            };
+            (None, note, color)
         } else {
-            ("", epic::SUBTLE)
+            let result = state.plans.get(state.selected);
+            let counts = state.available;
+            let current = &state.equipped;
+            let shown = result.or(current.as_ref());
+            let preview_shown = shown.map(|build| state.preview_build(build, hero));
+            let worn = &state.partial_worn;
+            let preview_worn = worn.as_ref().map(|pieces| {
+                std::array::from_fn(|slot| {
+                    pieces[slot]
+                        .as_ref()
+                        .map(|piece| state.preview_piece(piece))
+                })
+            });
+            let conversion_ctx = state
+                .goal()
+                .conversion_context(hero, state.inventory.as_deref());
+            let conversions = preview_shown
+                .as_ref()
+                .map(|build| build.conversion_hints(&conversion_ctx))
+                .unwrap_or_else(|| std::array::from_fn(|_| None));
+            let panel = panel_preview(hero, state, preview_shown.as_ref(), preview_worn.as_ref());
+            let available = counts.iter().sum();
+            let mut equipment = column![
+                container(accessories(hero, state, compact)).center_y(57),
+                separator(),
+                set_line(state, preview_shown.as_ref(), available)
+            ]
+            .spacing(2)
+            .height(Length::Fill)
+            .width(Length::FillPortion(39));
+            for [left, right] in [[0, 3], [1, 4], [2, 5]] {
+                let cell = |slot: usize| {
+                    let piece = shown
+                        .and_then(|build| build.pieces.get(slot))
+                        .or_else(|| worn.as_ref()?.get(slot)?.as_ref());
+                    let card = equipment_cell(
+                        slot,
+                        shown,
+                        conversions[slot].as_ref(),
+                        hero,
+                        state,
+                        db,
+                        compact,
+                    );
+                    let order = (slot % 3) * 2 + slot / 3;
+                    motion::change(piece.map(|item| &item.id), order, card)
+                };
+                equipment = equipment.push(
+                    row![cell(left), cell(right)]
+                        .spacing(if compact { 4 } else { 10 })
+                        .height(Length::Fill),
+                );
+            }
+            let divider = || {
+                container(Space::new())
+                    .width(1)
+                    .height(Length::Fill)
+                    .style(epic::divider_style)
+            };
+            let upper = row![
+                container(hero_stats(hero, state, current.as_ref(), panel, compact))
+                    .width(Length::FillPortion(24)),
+                divider(),
+                equipment,
+                divider(),
+                container(self.gear_conditions(compact)).width(Length::FillPortion(37))
+            ]
+            .spacing(if compact { 6 } else { 12 })
+            .height((size.height * 0.59).clamp(392., 478.));
+            let explanation = state
+                .tradeoff(hero)
+                .or_else(|| {
+                    result.and_then(|plan| {
+                        let data = state.inventory.as_ref()?;
+                        let goal = state.applied.as_ref()?;
+                        let k = goal.damage_skill?;
+                        let m = goal.formula(data, hero, k)?;
+                        let value = m.estimate(plan);
+                        let old = m.estimate(current.as_ref()?);
+                        Some(format!("S{k}{} {value} ({:+})", m.hit_label(), value - old))
+                    })
+                })
+                .unwrap_or_default();
+            let (note, color) = if state.changed() {
+                ("条件已修改，请重新生成".to_owned(), AMBER)
+            } else if !state.status.is_empty() {
+                (state.status.clone(), epic::MUTED)
+            } else if result.is_some() && !explanation.is_empty() {
+                (explanation, epic::MUTED)
+            } else {
+                (String::new(), epic::SUBTLE)
+            };
+            (Some((upper, current.as_ref())), note, color)
         };
-        let footer = row![
+        let mut footer = row![
             text(info).size(12).color(epic::MUTED),
             motion::change(
-                note,
+                note.clone(),
                 0,
-                text(note.to_owned())
+                text(note)
                     .color(color)
                     .size(12)
                     .width(Length::Fill)
                     .align_x(iced::alignment::Horizontal::Right)
                     .wrapping(iced::widget::text::Wrapping::None)
             ),
-            update
-        ]
-        .spacing(12)
-        .align_y(Center);
-        let page = column![
-            upper,
-            separator(),
-            motion::change(
-                (state.plans.len(), state.running),
-                0,
-                comparison::table(state, hero, current.as_ref()),
-            ),
-            footer
-        ]
-        .spacing(5);
+        ];
+        if batch_view.is_some() {
+            footer = footer.push(totals);
+        }
+        let footer = footer.push(update).spacing(12).align_y(Center);
+        let page = if let Some((page, _)) = batch_view {
+            column![page, separator(), footer]
+                .spacing(5)
+                .height(Length::Fill)
+        } else {
+            let (upper, current) = single_view.expect("单人视图已构建");
+            column![
+                upper,
+                separator(),
+                motion::change(
+                    (state.plans.len(), state.running),
+                    0,
+                    comparison::table(state, hero, current),
+                ),
+                footer
+            ]
+            .spacing(5)
+            .height(Length::Fill)
+        };
+        if state.batch.active {
+            return stack![page].into();
+        }
         let Some(menu) = state.menu else {
             return stack![page].into();
         };

@@ -21,32 +21,49 @@ pub(super) fn conversion_icon(mods: u8, row: usize) -> Option<iced::widget::Imag
         .then(|| image(art!("icon_menu_rotate").clone()).width(11).height(11))
 }
 
-pub(super) fn tinted_icon_handle(bytes: &[u8], target: u32) -> image::Handle {
-    let mut mask = ::image::load_from_memory(bytes)
-        .expect("着色图标")
+fn icon_handle_styled(
+    bytes: &[u8],
+    crop: Option<(u32, u32, u32, u32)>,
+    target: u32,
+    color: Option<iced::Color>,
+) -> image::Handle {
+    let img = ::image::load_from_memory(bytes)
+        .expect("图标素材")
         .into_rgba8();
-    let (width, height) = mask.dimensions();
+    let base = match crop {
+        Some((x, y, w, h)) => ::image::imageops::crop_imm(&img, x, y, w, h).to_image(),
+        None => img,
+    };
+    let (width, height) = base.dimensions();
     let long = width.max(height);
-    if long > target {
+    let mut mask = if long > target {
         let scale = target as f32 / long as f32;
-        mask = ::image::imageops::resize(
-            &mask,
+        ::image::imageops::resize(
+            &base,
             ((width as f32 * scale).round() as u32).max(1),
             ((height as f32 * scale).round() as u32).max(1),
             ::image::imageops::FilterType::Lanczos3,
-        );
-    }
-    let tint = [
-        (epic::GOLD.r * 255.).round() as u8,
-        (epic::GOLD.g * 255.).round() as u8,
-        (epic::GOLD.b * 255.).round() as u8,
-    ];
-    for pixel in mask.pixels_mut() {
-        for (channel, value) in pixel.0.iter_mut().zip(tint) {
-            *channel = (u16::from(*channel) * u16::from(value) / 255) as u8;
+        )
+    } else {
+        base
+    };
+    if let Some(color) = color {
+        let tint = [
+            (color.r * 255.).round() as u8,
+            (color.g * 255.).round() as u8,
+            (color.b * 255.).round() as u8,
+        ];
+        for pixel in mask.pixels_mut() {
+            for (channel, value) in pixel.0.iter_mut().zip(tint) {
+                *channel = (u16::from(*channel) * u16::from(value) / 255) as u8;
+            }
         }
     }
     image::Handle::from_rgba(mask.width(), mask.height(), mask.into_raw())
+}
+
+pub(super) fn tinted_icon_handle(bytes: &[u8], target: u32) -> image::Handle {
+    icon_handle_styled(bytes, None, target, Some(epic::GOLD))
 }
 
 pub(super) fn tinted_conversion_icon() -> iced::widget::Image {
@@ -77,6 +94,70 @@ pub(super) fn tinted_classchange_icon(size: u32) -> iced::widget::Image {
     image(handle.clone()).width(size).height(size)
 }
 
+/// 批量卡片锁定/未锁定图标：裁去原生 50×50 素材多余留白，在保持 28×28 按钮边框不变下放大锁本体；
+/// 关锁着蓝色（`epic::BLUE`），开锁柔和半透明。
+pub(super) fn batch_lock_icon(locked: bool, size: u32) -> iced::widget::Image {
+    if locked {
+        static LOCKED: OnceLock<image::Handle> = OnceLock::new();
+        let handle = LOCKED.get_or_init(|| {
+            icon_handle_styled(
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../assets/ui/gear/icon_filter_lock.png"
+                )),
+                Some((12, 12, 26, 26)),
+                26,
+                Some(epic::BLUE),
+            )
+        });
+        image(handle.clone()).width(size).height(size)
+    } else {
+        static UNLOCKED: OnceLock<image::Handle> = OnceLock::new();
+        let handle = UNLOCKED.get_or_init(|| {
+            icon_handle_styled(
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../assets/ui/gear/icon_filter_unlock.png"
+                )),
+                Some((12, 12, 26, 26)),
+                26,
+                None,
+            )
+        });
+        image(handle.clone())
+            .width(size)
+            .height(size)
+            .opacity(0.60_f32)
+    }
+}
+
+pub(super) fn cached_svg_handle(bytes: &'static [u8]) -> iced::widget::svg::Handle {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static HANDLES: RefCell<HashMap<(usize, usize), iced::widget::svg::Handle>> =
+            RefCell::new(HashMap::new());
+    }
+    let key = (bytes.as_ptr() as usize, bytes.len());
+    HANDLES.with_borrow_mut(|cache| {
+        cache
+            .entry(key)
+            .or_insert_with(|| iced::widget::svg::Handle::from_memory(bytes))
+            .clone()
+    })
+}
+
+pub(super) fn inline_svg(
+    bytes: &'static [u8],
+    size: u32,
+    color: iced::Color,
+) -> iced::widget::Svg<'static> {
+    iced::widget::svg(cached_svg_handle(bytes))
+        .width(size)
+        .height(size)
+        .style(move |_, _| iced::widget::svg::Style { color: Some(color) })
+}
+
 pub(super) fn specialty_badge(hero: &Hero, size: u32) -> Option<Element<'static, Message>> {
     let sc = gear::specialty::info(&hero.id)?;
     let mut body = column![
@@ -90,7 +171,9 @@ pub(super) fn specialty_badge(hero: &Hero, size: u32) -> Option<Element<'static,
         .align_y(Center),
         row![
             text("属性").size(11).color(epic::MUTED),
-            text(sc.stats.join(" · ")).size(12),
+            text(sc.stats.join(" · "))
+                .size(12)
+                .wrapping(text::Wrapping::WordOrGlyph),
         ]
         .spacing(6)
         .align_y(Center),
@@ -99,7 +182,12 @@ pub(super) fn specialty_badge(hero: &Hero, size: u32) -> Option<Element<'static,
     .max_width(330);
     let mut changes = column![].spacing(3);
     for line in sc.changes {
-        changes = changes.push(text(format!("· {line}")).size(11).color(epic::MUTED));
+        changes = changes.push(
+            text(format!("· {line}"))
+                .size(11)
+                .color(epic::MUTED)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
     }
     body = body.push(separator()).push(changes);
     Some(
@@ -111,7 +199,7 @@ pub(super) fn specialty_badge(hero: &Hero, size: u32) -> Option<Element<'static,
         )
         .gap(6)
         .padding(10)
-        .delay(std::time::Duration::from_millis(120))
+        .delay(epic::TIP_ICON)
         .snap_within_viewport(true)
         .style(epic::well_style)
         .into(),
@@ -284,14 +372,26 @@ pub(super) fn toolbar_hint<'a>(
 
 pub(super) fn hint_body(title: &str, body: &str) -> Element<'static, Message> {
     column![
-        text(title.to_owned()).size(12).font(title_font()),
-        container(text(body.to_owned()).size(12).color(epic::MUTED)).max_width(280),
+        container(
+            text(title.to_owned())
+                .size(12)
+                .font(title_font())
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .max_width(280),
+        container(
+            text(body.to_owned())
+                .size(12)
+                .color(epic::MUTED)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .max_width(280),
     ]
     .spacing(4)
     .into()
 }
 
-pub(super) const HINT_DELAY: Duration = Duration::from_millis(350);
+pub(super) const HINT_DELAY: Duration = epic::TIP_HELP;
 
 pub(super) fn hint_content<'a>(
     content: impl Into<Element<'a, Message>>,
@@ -478,11 +578,15 @@ pub(super) fn recommendation_hint(hero: &Hero) -> String {
     let goal = gear::Goal::default();
     let useful = goal.effective_attributes(hero);
     let core = goal.core_attributes(hero);
+    let show_dual = hero.gear_sets.iter().any(|key| key == "UnitySet") || hero.id == "c3032";
     for (label, primary) in [("核心属性", true), ("次要属性", false)] {
         let names = gear::LABELS
             .iter()
             .enumerate()
-            .filter_map(|(i, name)| (useful[i] && core[i] == primary).then_some(*name))
+            .filter_map(|(i, name)| {
+                (useful[i] && core[i] == primary && (primary || i != 8 || show_dual))
+                    .then_some(*name)
+            })
             .collect::<Vec<_>>();
         if !names.is_empty() {
             lines.push(format!("{label}：{}", names.join("、")));
@@ -494,16 +598,7 @@ pub(super) fn recommendation_hint(hero: &Hero) -> String {
     lines.join("\n")
 }
 
-pub(super) fn slim_scrollbar() -> scrollable::Scrollbar {
-    scrollable::Scrollbar::new()
-        .width(4)
-        .scroller_width(4)
-        .margin(1)
-}
-
-pub(super) fn slim_scroll() -> iced::widget::scrollable::Direction {
-    scrollable::Direction::Vertical(slim_scrollbar().spacing(9))
-}
+pub(super) use epic::{slim_scroll, slim_scrollbar};
 
 /// 主属性选项的图标：百分比与固定值共用同一属性图标。
 pub(super) const MAIN_ICONS: [usize; MAIN_NAMES.len()] = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2];
@@ -518,6 +613,7 @@ pub(super) fn popup_trigger(
     label: String,
     size: u32,
     width: impl Into<Length>,
+    shared_override: bool,
 ) -> Element<'static, Message> {
     button(
         row![]
@@ -535,7 +631,13 @@ pub(super) fn popup_trigger(
     )
     .padding(4)
     .width(width)
-    .style(|_, status| epic::button_style(ButtonKind::Secondary, status))
+    .style(move |_, status| {
+        let mut style = epic::button_style(ButtonKind::Secondary, status);
+        if shared_override {
+            style.border.color = epic::BLUE.scale_alpha(0.75);
+        }
+        style
+    })
     .into()
 }
 
@@ -556,12 +658,16 @@ pub(super) fn popup_item_style(
             return epic::button_style(ButtonKind::Ghost, status);
         }
         button::Style {
-            background: Some(iced::Background::Color(epic::GOLD)),
+            background: Some(iced::Background::Color(match status {
+                button::Status::Pressed => iced::Color::from_rgb8(0x4A, 0xC1, 0xA3),
+                button::Status::Hovered => iced::Color::from_rgb8(0x98, 0xF5, 0xDB),
+                _ => epic::GOLD,
+            })),
             text_color: iced::Color::from_rgb8(0x1B, 0x15, 0x08),
             border: iced::Border {
                 color: iced::Color::TRANSPARENT,
                 width: 0.0,
-                radius: 6.0.into(),
+                radius: epic::RADIUS_CARD.into(),
             },
             ..epic::button_style(ButtonKind::Ghost, status)
         }

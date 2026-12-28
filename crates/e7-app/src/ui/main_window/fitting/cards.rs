@@ -2,7 +2,15 @@ use super::*;
 use iced::widget::column;
 
 /// 神器等级下拉：3 列网格、每格文字居中，菜单以触发器中线居中展开。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn artifact_level_popup(level: Option<u8>) -> Element<'static, Message> {
+    artifact_level_popup_accent(level, false)
+}
+
+pub(super) fn artifact_level_popup_accent(
+    level: Option<u8>,
+    shared_override: bool,
+) -> Element<'static, Message> {
     let menu = move || {
         let cell = |value: u8| -> Element<'static, Message> {
             button(
@@ -45,6 +53,7 @@ pub(super) fn artifact_level_popup(level: Option<u8>) -> Element<'static, Messag
                 level.map_or_else(|| "待设".to_owned(), |value| format!("+{value}")),
                 11,
                 54.0,
+                shared_override,
             ),
             menu,
         )
@@ -53,7 +62,16 @@ pub(super) fn artifact_level_popup(level: Option<u8>) -> Element<'static, Messag
 }
 
 /// 主属性下拉：触发器与选项都是「图标 + 文字」；「不限」统一用无穷环。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn main_stat_popup(slot: usize, current: Option<usize>) -> Element<'static, Message> {
+    main_stat_popup_accent(slot, current, false)
+}
+
+pub(super) fn main_stat_popup_accent(
+    slot: usize,
+    current: Option<usize>,
+    shared_override: bool,
+) -> Element<'static, Message> {
     let icon_of = move |choice: Option<usize>| -> Element<'static, Message> {
         choice.map_or_else(
             || any_icon(16).into(),
@@ -97,6 +115,7 @@ pub(super) fn main_stat_popup(slot: usize, current: Option<usize>) -> Element<'s
             current.map_or("不限", |index| MAIN_NAMES[index]).to_owned(),
             12,
             Length::Fill,
+            shared_override,
         ),
         menu,
     ))
@@ -415,6 +434,7 @@ pub(super) fn hero_stats<'a>(
                 .size(12),
                 tooltip::Position::Bottom
             )
+            .delay(epic::TIP_DETAIL)
             .padding(6)
             .style(epic::well_style)
         ]
@@ -501,6 +521,7 @@ pub(super) fn hero_stats<'a>(
             let hint = panel_hint(index, value, excess);
             stats.push(
                 tooltip(line, text(hint).size(12), tooltip::Position::Top)
+                    .delay(epic::TIP_DETAIL)
                     .padding(6)
                     .style(epic::well_style),
             )
@@ -673,9 +694,15 @@ pub(super) fn accessories(
             column![
                 tooltip(
                     face,
-                    text(format!("{}\n{effect}", item.name)).size(13),
+                    container(
+                        text(format!("{}\n{effect}", item.name))
+                            .size(13)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    )
+                    .max_width(340),
                     tooltip::Position::Top,
                 )
+                .delay(epic::TIP_PREVIEW)
                 .padding(7)
                 .style(epic::well_style),
                 roll
@@ -688,7 +715,30 @@ pub(super) fn accessories(
         .push(Space::new().width(Length::Fill));
     let picker: Element<'static, Message> =
         if let Some(item) = artifact {
-            let level = motion::change(selection.level, 0, artifact_level_popup(selection.level));
+            let shared_lv_hint = state
+                .batch
+                .refine_hero
+                .as_deref()
+                .filter(|id| *id == hero.id)
+                .and_then(|id| {
+                    state
+                        .batch
+                        .shared_override_hint(id, batch::OverrideField::ArtifactLevel)
+                });
+            let level_ctrl = motion::change(
+                selection.level,
+                0,
+                artifact_level_popup_accent(selection.level, shared_lv_hint.is_some()),
+            );
+            let level: Element<'static, Message> = if let Some(hint) = shared_lv_hint {
+                tip(
+                    level_ctrl,
+                    format!("{hint}\n直接选择将改为个人覆写并永久保存"),
+                    tooltip::Position::Top,
+                )
+            } else {
+                level_ctrl
+            };
             let name_width = if compact { 118.0_f32 } else { 148.0 };
             let name_size = (name_width / item.name.chars().count().max(1) as f32)
                 .min(if compact { 12. } else { 13. });
@@ -739,9 +789,15 @@ pub(super) fn accessories(
                 row![
                     tooltip(
                         change,
-                        text(format!("{} · {bonuses}", item.name)).size(12),
+                        container(
+                            text(format!("{} · {bonuses}", item.name))
+                                .size(12)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                        )
+                        .max_width(320),
                         tooltip::Position::Bottom
                     )
+                    .delay(epic::TIP_DETAIL)
                     .style(epic::well_style)
                     .padding(7),
                     info
@@ -828,50 +884,108 @@ pub(super) fn set_line(
     line.into()
 }
 
+fn conversion_target_label(key: usize) -> &'static str {
+    match key {
+        0 => "固定攻击",
+        1 => "固定生命",
+        2 => "固定防御",
+        3 => "速度",
+        4 => "暴击",
+        5 => "暴伤",
+        6 => "命中",
+        7 => "抗性",
+        8 => "攻击%",
+        9 => "生命%",
+        10 => "防御%",
+        _ => "副属性",
+    }
+}
+
+fn conversion_target_brief(target: &gear::ConversionTarget) -> String {
+    let name = conversion_target_label(target.key);
+    let unit = if target.key >= 4 { "%" } else { "" };
+    format!("{name} {}-{}{unit}", target.range.0, target.range.1)
+}
+
+fn conversion_loss_label(loss: gear::ConversionLoss, score_delta: f64) -> &'static str {
+    match loss {
+        gear::ConversionLoss::None if score_delta >= 0.5 => "无损",
+        gear::ConversionLoss::None => "基本无损",
+        gear::ConversionLoss::Low => "轻度亏损",
+        gear::ConversionLoss::Medium => "中度亏损",
+        gear::ConversionLoss::High => "较高亏损",
+    }
+}
+
 pub(super) fn conversion_hint_text(hint: &gear::ConversionHint, already_modded: bool) -> String {
-    let prefix = if already_modded { "已转换 · " } else { "" };
+    let roll_suffix = hint
+        .enhances
+        .map_or(String::new(), |n| format!(" · {n}次强化"));
+    let mut lines = Vec::with_capacity(3);
     match hint.kind {
         gear::ConversionKind::Purify => {
-            let mut text = format!(
-                "{prefix}{}此属性以达到纯净面板",
-                if already_modded {
-                    "可再次转换"
-                } else {
-                    "可转换"
-                }
-            );
+            let head = if already_modded {
+                "已转换可重洗"
+            } else {
+                "净化转换"
+            };
             if let Some((attr, gap)) = hint.suggest {
-                text.push_str(&format!(
-                    "\n建议转为{}（缺 {}）",
+                lines.push(format!(
+                    "{head} · 补{}（缺 {}）{roll_suffix}",
                     LABELS[attr],
                     stat_amount(attr, gap)
                 ));
+            } else {
+                lines.push(format!("{head}{roll_suffix}"));
             }
-            text
         }
         gear::ConversionKind::Overflow { attr } => {
+            let prefix = if already_modded { "重洗 · " } else { "" };
             if hint.remaining <= 1e-4 {
-                format!(
-                    "{prefix}{}溢出 {}：转换后可消除溢出",
+                lines.push(format!(
+                    "{prefix}{}溢出 {} → 消除{roll_suffix}",
                     LABELS[attr],
                     stat_amount(attr, hint.delta)
-                )
+                ));
             } else {
-                format!(
-                    "{prefix}{}溢出 {}：转换后剩余溢出 {}",
+                lines.push(format!(
+                    "{prefix}{}溢出 {} → 余 {}{roll_suffix}",
                     LABELS[attr],
                     stat_amount(attr, hint.delta),
                     stat_amount(attr, hint.remaining)
-                )
+                ));
             }
         }
-        gear::ConversionKind::Repair { attr } => format!(
-            "{prefix}{}缺 {}：可转为{}以达标",
-            LABELS[attr],
-            stat_amount(attr, hint.delta),
-            LABELS[attr]
-        ),
+        gear::ConversionKind::Repair { attr } => {
+            let prefix = if already_modded { "重洗 · " } else { "" };
+            lines.push(format!(
+                "{prefix}{}缺 {} · 转{}达标{roll_suffix}",
+                LABELS[attr],
+                stat_amount(attr, hint.delta),
+                LABELS[attr]
+            ));
+        }
     }
+    if !hint.targets.is_empty() {
+        let recs: Vec<_> = hint
+            .targets
+            .iter()
+            .take(2)
+            .map(conversion_target_brief)
+            .collect();
+        lines.push(format!("推荐：{}", recs.join(" / ")));
+        let rounded = if hint.score_delta.abs() < 0.05 {
+            0.0
+        } else {
+            hint.score_delta
+        };
+        let sign = if rounded > 0. { "+" } else { "" };
+        lines.push(format!(
+            "预计：{} {sign}{rounded:.1} 分",
+            conversion_loss_label(hint.loss, hint.score_delta)
+        ));
+    }
+    lines.join("\n")
 }
 
 pub(super) fn conversion_short_text(piece: &gear::Piece, hint: &gear::ConversionHint) -> String {
@@ -879,22 +993,101 @@ pub(super) fn conversion_short_text(piece: &gear::Piece, hint: &gear::Conversion
         .subs
         .get(hint.sub)
         .map_or("副属性", |stat| STAT_NAMES[stat.index]);
+    let rec = if hint.targets.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<_> = hint
+            .targets
+            .iter()
+            .take(2)
+            .map(|t| conversion_target_label(t.key))
+            .collect();
+        format!(
+            "，转{}，{}",
+            names.join("/"),
+            conversion_loss_label(hint.loss, hint.score_delta)
+        )
+    };
     let reason = match hint.kind {
         gear::ConversionKind::Purify => match hint.suggest {
-            Some((attr, _)) => format!("净化，建议转{}", LABELS[attr]),
-            None => "净化".to_owned(),
+            Some((attr, _)) => format!("净化补{}{rec}", LABELS[attr]),
+            None => format!("净化{rec}"),
         },
         gear::ConversionKind::Overflow { attr } => {
-            format!("{}溢出 {}", LABELS[attr], stat_amount(attr, hint.delta))
+            format!(
+                "{}溢出 {}{rec}",
+                LABELS[attr],
+                stat_amount(attr, hint.delta)
+            )
         }
         gear::ConversionKind::Repair { attr } => {
-            format!("转{}补足 {}", LABELS[attr], stat_amount(attr, hint.delta))
+            format!(
+                "转{}补足 {}{rec}",
+                LABELS[attr],
+                stat_amount(attr, hint.delta)
+            )
         }
     };
     format!("{}：{stat_name}（{reason}）", SLOTS[piece.slot])
 }
 
 pub(super) const PIECE_FACE_WIDTH: u32 = 66;
+
+pub(super) fn reforge_score(
+    piece: &gear::Piece,
+    previewing: bool,
+    content: impl Into<Element<'static, Message>>,
+) -> Element<'static, Message> {
+    if previewing {
+        return content.into();
+    }
+    let Some(projected) = piece.reforged_preview() else {
+        return content.into();
+    };
+    let header = row![
+        text("重铸预测").size(13).font(title_font()).color(AMBER),
+        text("点击预览")
+            .size(12)
+            .font(iced::Font {
+                style: iced::font::Style::Italic,
+                ..iced::Font::DEFAULT
+            })
+            .color(epic::MUTED)
+            .width(iced::Fill)
+            .align_x(iced::Right),
+    ]
+    .width(144)
+    .align_y(Center);
+    let mut body = column![header].spacing(3);
+    let before = std::iter::once(&piece.main).chain(&piece.subs);
+    let after = std::iter::once(&projected.main).chain(&projected.subs);
+    for (old, new) in before.zip(after) {
+        if new.amount <= old.amount {
+            continue;
+        }
+        let unit = if old.percent { "%" } else { "" };
+        let value = |amount: f64| {
+            text(format!("{amount}{unit}"))
+                .size(13)
+                .width(38)
+                .align_x(Center)
+        };
+        body = body.push(row![
+            text(LABELS[old.index])
+                .size(13)
+                .width(48)
+                .color(epic::MUTED),
+            value(old.amount),
+            text("→")
+                .size(13)
+                .width(20)
+                .align_x(Center)
+                .color(epic::MUTED),
+            value(new.amount),
+        ]);
+    }
+    tip_element_delayed(content, body, tooltip::Position::Top, epic::TIP_PREVIEW)
+}
 
 pub(super) fn piece_details_width(compact: bool) -> u32 {
     if compact { 95 } else { 118 }
@@ -951,13 +1144,20 @@ pub(super) fn equipment_cell(
             .into();
         };
     let known = own.then_some(hero);
-    draw_piece_card(
+    let reforge_active = state.reforge_active(piece);
+    let toggle_reforge = piece
+        .reforge
+        .is_some()
+        .then(|| action(Event::ToggleReforgePreview(piece.id.clone())));
+    draw_piece_card_with_reforge(
         piece,
         inventory,
         catalog,
         known,
         compact,
         convertible,
+        reforge_active,
+        toggle_reforge,
         equipment_artwork,
     )
 }
@@ -976,9 +1176,31 @@ pub(super) fn piece_card(
     catalog: &Catalog,
     compact: bool,
 ) -> Element<'static, Message> {
-    draw_piece_card(piece, inventory, catalog, None, compact, None, artwork)
+    piece_card_interactive(piece, inventory, catalog, compact, false, None)
 }
 
+pub(super) fn piece_card_interactive(
+    piece: &gear::Piece,
+    inventory: Option<&Inventory>,
+    catalog: &Catalog,
+    compact: bool,
+    reforge_active: bool,
+    toggle_reforge: Option<Message>,
+) -> Element<'static, Message> {
+    draw_piece_card_with_reforge(
+        piece,
+        inventory,
+        catalog,
+        None,
+        compact,
+        None,
+        reforge_active,
+        toggle_reforge,
+        artwork,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn draw_piece_card(
     piece: &gear::Piece,
     inventory: Option<&Inventory>,
@@ -988,6 +1210,30 @@ pub(super) fn draw_piece_card(
     convertible: Option<&gear::ConversionHint>,
     picture_for: fn(&str, u32) -> Option<iced::widget::Image>,
 ) -> Element<'static, Message> {
+    draw_piece_card_with_reforge(
+        piece,
+        inventory,
+        catalog,
+        known,
+        compact,
+        convertible,
+        false,
+        None,
+        picture_for,
+    )
+}
+
+pub(super) fn piece_face(
+    piece: &gear::Piece,
+    inventory: Option<&Inventory>,
+    catalog: &Catalog,
+    known: Option<&Hero>,
+    projected: Option<&gear::Piece>,
+    toggle_reforge: Option<Message>,
+    picture_for: fn(&str, u32) -> Option<iced::widget::Image>,
+) -> Element<'static, Message> {
+    let shown_piece = projected.unwrap_or(piece);
+    let previewing = projected.is_some();
     // 已配置的装备用该件专属图标区分；图集缺图时用同部位装备图标兜底，
     // 白色扁平图标只用于未配置的槽位。
     let picture = piece
@@ -996,9 +1242,14 @@ pub(super) fn draw_piece_card(
         .and_then(|model| picture_for(&format!("item/{}", model.icon), 63))
         .unwrap_or_else(|| icon(14 + piece.slot, 59));
     let badges = row![
-        container(text(piece.level).size(11).font(title_font()).color(AMBER))
-            .padding([2, 4])
-            .style(epic::well_style),
+        container(
+            text(shown_piece.level)
+                .size(11)
+                .font(title_font())
+                .color(if previewing { epic::GOLD } else { AMBER })
+        )
+        .padding([2, 4])
+        .style(epic::well_style),
         Space::new().width(Length::Fill),
         container(
             text(format!("+{}", piece.enhance))
@@ -1061,6 +1312,7 @@ pub(super) fn draw_piece_card(
         picture = picture.push(
             container(
                 tooltip(marker, text(label).size(12), tooltip::Position::Top)
+                    .delay(epic::TIP_ICON)
                     .padding(5)
                     .style(epic::well_style),
             )
@@ -1095,29 +1347,106 @@ pub(super) fn draw_piece_card(
         };
         picture = picture.push(placed);
     }
-    let score_label = text(format!(
+    let score_text = format!(
         "{}{}",
-        piece.equipment_score(),
-        if piece.reforge.is_some() { " ↑" } else { "" }
-    ))
-    .font(title_font())
-    .size(12)
-    .color(AMBER);
-    let score: Element<'static, Message> = if let Some(preview) = piece.reforge_preview() {
-        tip(score_label, preview, tooltip::Position::Top)
+        shown_piece.equipment_score(),
+        if piece.can_reforge_preview() {
+            " ↑"
+        } else {
+            ""
+        }
+    );
+    let score_label = text(score_text)
+        .font(title_font())
+        .size(12)
+        .color(if previewing { epic::GOLD } else { AMBER });
+    let score: Element<'static, Message> = if piece.can_reforge_preview() {
+        let content: Element<'static, Message> = if let Some(msg) = toggle_reforge {
+            button(score_label)
+                .padding([2, 6])
+                .on_press(msg)
+                .style(move |_, status| {
+                    let hovered =
+                        matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: if previewing {
+                            Some(
+                                epic::GOLD
+                                    .scale_alpha(if hovered { 0.22 } else { 0.14 })
+                                    .into(),
+                            )
+                        } else if hovered {
+                            Some(epic::SURFACE_HI.into())
+                        } else {
+                            None
+                        },
+                        border: iced::Border {
+                            width: if previewing || hovered { 1. } else { 0. },
+                            color: if previewing {
+                                epic::GOLD.scale_alpha(0.6)
+                            } else {
+                                AMBER.scale_alpha(0.45)
+                            },
+                            radius: 6.into(),
+                        },
+                        text_color: if previewing { epic::GOLD } else { AMBER },
+                        ..Default::default()
+                    }
+                })
+                .into()
+        } else {
+            score_label.into()
+        };
+        reforge_score(piece, previewing, content)
     } else {
         score_label.into()
     };
     let face = column![picture, score]
         .width(PIECE_FACE_WIDTH)
         .align_x(Center);
+    face.into()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_piece_card_with_reforge(
+    piece: &gear::Piece,
+    inventory: Option<&Inventory>,
+    catalog: &Catalog,
+    known: Option<&Hero>,
+    compact: bool,
+    convertible: Option<&gear::ConversionHint>,
+    reforge_active: bool,
+    toggle_reforge: Option<Message>,
+    picture_for: fn(&str, u32) -> Option<iced::widget::Image>,
+) -> Element<'static, Message> {
+    let projected = if reforge_active {
+        piece.reforged_preview()
+    } else {
+        None
+    };
+    let shown_piece = projected.as_ref().unwrap_or(piece);
+    let previewing = projected.is_some();
+    let face = piece_face(
+        piece,
+        inventory,
+        catalog,
+        known,
+        projected.as_ref(),
+        toggle_reforge,
+        picture_for,
+    );
     let mut details = column![].width(piece_details_width(compact));
-    for (index, stat) in std::iter::once(&piece.main).chain(&piece.subs).enumerate() {
+    for (index, (orig_stat, stat)) in std::iter::once(&piece.main)
+        .chain(&piece.subs)
+        .zip(std::iter::once(&shown_piece.main).chain(&shown_piece.subs))
+        .enumerate()
+    {
         let primary = index == 0;
+        let boosted = previewing && stat.amount > orig_stat.amount + 1e-4;
         let tint = if primary { epic::TEXT } else { epic::MUTED };
         let value = text(gear_amount(stat))
             .size(if primary { 15 } else { 12 })
-            .color(tint);
+            .color(if boosted { epic::GOLD } else { tint });
         let active_hint = convertible.filter(|hint| index == hint.sub + 1);
         let already_modded = (1..=4).contains(&index) && piece.mods & (1 << (index - 1)) != 0;
         let badge: Option<Element<'static, Message>> = if let Some(hint) = active_hint {
@@ -1125,10 +1454,12 @@ pub(super) fn draw_piece_card(
             Some(
                 tooltip(
                     tinted_conversion_icon(),
-                    text(note).size(12),
+                    container(text(note).size(12).wrapping(text::Wrapping::WordOrGlyph))
+                        .max_width(280),
                     tooltip::Position::Top,
                 )
-                .padding(5)
+                .delay(epic::TIP_ICON)
+                .padding(8)
                 .gap(4)
                 .snap_within_viewport(true)
                 .style(epic::well_style)
@@ -1180,6 +1511,15 @@ pub(super) fn bonus_button(
     menu: BonusMenu,
     width: u32,
 ) -> Element<'static, Message> {
+    bonus_button_accent(content, menu, width, false)
+}
+
+fn bonus_button_accent(
+    content: Element<'static, Message>,
+    menu: BonusMenu,
+    width: u32,
+    shared_override: bool,
+) -> Element<'static, Message> {
     button(
         row![
             container(content).center_x(Length::Fill),
@@ -1191,7 +1531,13 @@ pub(super) fn bonus_button(
     .padding([2, 4])
     .height(21)
     .width(width)
-    .style(|_, status| epic::button_style(ButtonKind::Secondary, status))
+    .style(move |_, status| {
+        let mut style = epic::button_style(ButtonKind::Secondary, status);
+        if shared_override {
+            style.border.color = epic::BLUE.scale_alpha(0.75);
+        }
+        style
+    })
     .into()
 }
 
@@ -1253,20 +1599,36 @@ pub(super) fn imprint_controls(hero: &Hero, state: &Fitting) -> Element<'static,
     } else {
         toggle.into()
     };
-    column![
-        icon_control,
-        bonus_button(
-            text(caption)
-                .size(12)
-                .font(title_font())
-                .color(imprint_color(selected.grade))
-                .into(),
-            BonusMenu::Imprint,
-            104
+    let shared_imprint_hint = state
+        .batch
+        .refine_hero
+        .as_deref()
+        .filter(|id| *id == hero.id)
+        .and_then(|id| {
+            state
+                .batch
+                .shared_override_hint(id, batch::OverrideField::ImprintGrade)
+        });
+    let grade_btn = bonus_button_accent(
+        text(caption)
+            .size(12)
+            .font(title_font())
+            .color(imprint_color(selected.grade))
+            .into(),
+        BonusMenu::Imprint,
+        104,
+        shared_imprint_hint.is_some(),
+    );
+    let grade_control: Element<'static, Message> = if let Some(hint) = shared_imprint_hint {
+        tip(
+            grade_btn,
+            format!("{hint}\n直接选择将改为个人覆写并永久保存"),
+            tooltip::Position::Top,
         )
-    ]
-    .align_x(Center)
-    .into()
+    } else {
+        grade_btn
+    };
+    column![icon_control, grade_control].align_x(Center).into()
 }
 
 pub(super) fn bonus_menu(

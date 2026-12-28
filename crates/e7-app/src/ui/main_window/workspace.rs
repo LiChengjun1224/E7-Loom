@@ -20,6 +20,7 @@ fn tool(code: char, label: &'static str, message: Message) -> Element<'static, M
         text(label).size(12),
         tooltip::Position::Bottom,
     )
+    .delay(epic::TIP_ICON)
     .style(epic::well_style)
     .padding(7)
     .into()
@@ -120,14 +121,18 @@ impl ShopBotApp {
                 Message::ExportDiagnostics,
                 ButtonKind::Secondary
             )
+            .padding([7, 14])
             .on_press_maybe((!self.export_busy).then_some(Message::ExportDiagnostics))
         ]
-        .spacing(10);
+        .spacing(10)
+        .align_y(Center);
         if self.export_report.is_some() {
-            actions = actions.push(action_button(
+            actions = actions.push(action_button_sized(
                 "打开目录",
                 Message::OpenExport,
-                ButtonKind::Ghost,
+                ButtonKind::Info,
+                13.,
+                [7, 14],
             ));
         }
         let mut content = rows.push(separator()).push(actions);
@@ -135,6 +140,7 @@ impl ShopBotApp {
             content = content.push(text(&self.diagnostics_message).size(12).color(epic::MUTED));
         }
         let body = scrollable(content.padding([8, 4]))
+            .direction(epic::slim_scroll())
             .height(Length::Fill)
             .style(epic::scrollable_style);
         panel_frame("运行诊断", self.task_name().to_owned(), body.into())
@@ -367,6 +373,7 @@ impl ShopBotApp {
                 .into()
         } else {
             scrollable(Column::with_children(recent).spacing(9).padding([0, 4]))
+                .direction(epic::slim_scroll())
                 .style(epic::scrollable_style)
                 .height(Length::Fill)
                 .into()
@@ -734,6 +741,7 @@ impl ShopBotApp {
             device,
             separator(),
             scrollable(motion::slide(usize::from(self.forge_mode), settings))
+                .direction(epic::slim_scroll())
                 .style(epic::scrollable_style)
                 .height(Length::Fill),
             separator(),

@@ -131,10 +131,15 @@ fn copy_button(data: &Snapshot, catalog: &Catalog, index: usize) -> Element<'sta
             .padding(2)
             .on_press(message(Command::Select(index)))
             .style(|_, status| epic::list_item_style(false, status)),
-        text(hint).size(13),
+        container(
+            text(hint)
+                .size(13)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        )
+        .max_width(340),
         tooltip::Position::Top,
     )
-    .delay(Duration::from_millis(350))
+    .delay(epic::TIP_PREVIEW)
     .padding(7)
     .style(epic::well_style)
     .into()

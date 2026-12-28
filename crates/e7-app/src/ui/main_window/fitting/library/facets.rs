@@ -381,10 +381,15 @@ impl Facets<'_> {
                 let items: Vec<_> = self.filters[slot].iter().cloned().collect();
                 tooltip(
                     face,
-                    text(format!("已选：{}", items.join("、"))).size(12),
+                    container(
+                        text(format!("已选：{}", items.join("、")))
+                            .size(12)
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                    )
+                    .max_width(320),
                     tooltip::Position::Bottom,
                 )
-                .delay(Duration::from_millis(250))
+                .delay(epic::TIP_DETAIL)
                 .padding(6)
                 .style(epic::well_style)
                 .into()
@@ -529,8 +534,10 @@ impl Facets<'_> {
                     column![
                         option(&all),
                         scrollable(table)
+                            .direction(scrollable::Direction::Vertical(
+                                scrollable::Scrollbar::hidden(),
+                            ))
                             .height(Length::Shrink)
-                            .style(epic::scrollable_style)
                     ]
                     .spacing(1),
                 )

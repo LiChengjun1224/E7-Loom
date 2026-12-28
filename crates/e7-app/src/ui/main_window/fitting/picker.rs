@@ -13,6 +13,7 @@ pub enum Command {
     Clear,
     Scroll(f32),
     ToggleBatch,
+    ToggleSelectedOnly,
     PickHero(String),
     SelectAllVisible,
     ClearSelected,
@@ -26,6 +27,7 @@ pub(super) struct State {
     offset: f32,
     results: std::cell::OnceCell<Vec<(String, bool)>>,
     pub(super) batch: bool,
+    pub(super) only_selected: bool,
     pub(super) selected: Vec<String>,
 }
 
@@ -238,10 +240,10 @@ fn card(
         } else {
             return tooltip(
                 card,
-                text("未拥有该英雄，无法参与全队配装").size(12),
+                text("未拥有该英雄，无法参与批量配装").size(12),
                 tooltip::Position::Top,
             )
-            .delay(Duration::from_millis(300))
+            .delay(epic::TIP_DETAIL)
             .padding(6)
             .gap(4)
             .snap_within_viewport(true)
@@ -255,7 +257,7 @@ fn card(
 }
 
 impl ShopBotApp {
-    fn compute_picker_results(&self) -> Vec<(String, bool)> {
+    pub(super) fn compute_picker_results(&self) -> Vec<(String, bool)> {
         let Some(db) = self.fitting.catalog.as_ref() else {
             return Vec::new();
         };
@@ -263,6 +265,28 @@ impl ShopBotApp {
         let query = self.filter.to_lowercase();
         let terms: Vec<_> = query.split_whitespace().collect();
         let owned: std::collections::HashSet<_> = self.fitting.owned_ids().iter().collect();
+
+        // 从批量页「名单」打开时，默认只展示已选英雄，并严格按当前优先级序号排列。
+        if state.batch && state.only_selected {
+            return state
+                .selected
+                .iter()
+                .filter_map(|id| {
+                    let hero = db.heroes.get(id)?;
+                    if !state.matches(hero, &terms) {
+                        return None;
+                    }
+                    let lit = owned.contains(&hero.id);
+                    let all_stored =
+                        lit && library::hero_all_stored(self.fitting.inventory.as_deref(), hero);
+                    if !library::matches_hero_status(&state.filters[4], lit, all_stored) {
+                        return None;
+                    }
+                    Some((hero.id.clone(), lit))
+                })
+                .collect();
+        }
+
         let mut selected = None;
         let mut owned_matches = Vec::new();
         let mut others = Vec::new();
@@ -316,10 +340,18 @@ impl ShopBotApp {
                 let state = &mut self.fitting.picker;
                 state.open = None;
                 state.batch = !state.batch;
+                state.only_selected = false;
                 if !state.batch {
                     state.selected.clear();
                 }
-                return Task::none();
+            }
+            Command::ToggleSelectedOnly => {
+                let state = &mut self.fitting.picker;
+                if !state.batch {
+                    return Task::none();
+                }
+                state.open = None;
+                state.only_selected = !state.only_selected;
             }
             Command::PickHero(id) => {
                 let owned = self.fitting.owned_ids().contains(&id);
@@ -328,6 +360,17 @@ impl ShopBotApp {
                 if state.batch && owned {
                     if let Some(pos) = state.selected.iter().position(|item| item == &id) {
                         state.selected.remove(pos);
+                        if state.only_selected {
+                            if state.selected.is_empty() {
+                                state.only_selected = false;
+                            }
+                            state.results.take();
+                            state.offset = 0.;
+                            return iced::widget::operation::snap_to(
+                                LIST,
+                                iced::widget::operation::RelativeOffset::START,
+                            );
+                        }
                     } else {
                         state.selected.push(id);
                     }
@@ -353,6 +396,17 @@ impl ShopBotApp {
                     state
                         .selected
                         .retain(|id| !visible_owned.iter().any(|visible| visible == id));
+                    if state.only_selected {
+                        if state.selected.is_empty() {
+                            state.only_selected = false;
+                        }
+                        state.results.take();
+                        state.offset = 0.;
+                        return iced::widget::operation::snap_to(
+                            LIST,
+                            iced::widget::operation::RelativeOffset::START,
+                        );
+                    }
                 } else {
                     for id in visible_owned {
                         if !state.selected.contains(&id) {
@@ -366,29 +420,49 @@ impl ShopBotApp {
                 let state = &mut self.fitting.picker;
                 state.open = None;
                 state.selected.clear();
+                if state.only_selected {
+                    state.only_selected = false;
+                    state.results.take();
+                    state.offset = 0.;
+                    return iced::widget::operation::snap_to(
+                        LIST,
+                        iced::widget::operation::RelativeOffset::START,
+                    );
+                }
                 return Task::none();
             }
             Command::RunBatch => {
+                if self.fitting.running || self.fitting.opening {
+                    self.fitting
+                        .notify(Notice::Warning, "请等待当前配装计算完成后再调整名单");
+                    return Task::none();
+                }
                 if !self.fitting.picker.batch || self.fitting.picker.selected.is_empty() {
                     return Task::none();
                 }
                 let ids = std::mem::take(&mut self.fitting.picker.selected);
                 self.fitting.picker.batch = false;
+                self.fitting.picker.only_selected = false;
                 self.fitting.picker.open = None;
                 return self.gear_event(Event::RosterTeam(ids));
             }
             Command::Choose(slot, value) => {
                 let state = &mut self.fitting.picker;
                 library::toggle_choice(&mut state.filters[slot], value);
+                state.only_selected = false;
                 state.open = Some(slot);
             }
             Command::Search(query) => {
                 self.fitting.picker.open = None;
+                if query != self.filter {
+                    self.fitting.picker.only_selected = false;
+                }
                 self.filter = query;
             }
             Command::Clear => {
                 let state = &mut self.fitting.picker;
                 state.open = None;
+                state.only_selected = false;
                 self.filter.clear();
                 state.filters = Default::default();
             }
@@ -490,11 +564,13 @@ impl ShopBotApp {
         let content = facets.results(state.open, list.into());
 
         let title = if state.batch {
-            "全队自动配装"
+            "批量配装"
         } else {
             "选择英雄"
         };
-        let subtitle = if state.batch {
+        let subtitle = if state.batch && state.only_selected {
+            format!("当前显示已选 {} 位（按优先级排序）", heroes.len())
+        } else if state.batch {
             format!("已选 {} / {} 位", state.selected.len(), visible_owned_count)
         } else {
             format!("{} 位", heroes.len())
@@ -503,7 +579,7 @@ impl ShopBotApp {
             column![
                 text(title).font(title_font()).size(19).color(epic::TEXT),
                 motion::change(
-                    (state.batch, state.selected.len()),
+                    (state.batch, state.only_selected, state.selected.len()),
                     0,
                     text(subtitle).size(12).color(epic::MUTED)
                 ),
@@ -513,21 +589,33 @@ impl ShopBotApp {
         ]
         .spacing(10)
         .align_y(Center);
+        if state.batch && (!state.selected.is_empty() || state.only_selected) {
+            let only = state.only_selected;
+            let scope_btn = button(
+                text(format!("仅看已选 ({})", state.selected.len()))
+                    .size(13)
+                    .color(if only { epic::GOLD } else { epic::TEXT }),
+            )
+            .padding([7, 13])
+            .on_press(message(Command::ToggleSelectedOnly))
+            .style(move |_, status| epic::list_item_style(only, status));
+            heading = heading.push(scope_btn);
+        }
         let can_batch = self.fitting.inventory.is_some() && !self.fitting.running;
         let toggle_btn = action_button_sized(
             if state.batch {
                 "退出多选"
             } else {
-                "全队自动配装"
+                "批量配装"
             },
             message(Command::ToggleBatch),
             if state.batch {
-                ButtonKind::Primary
+                ButtonKind::Danger
             } else {
-                ButtonKind::Secondary
+                ButtonKind::Primary
             },
-            13.,
-            [6, 12],
+            14.,
+            [8, 16],
         )
         .on_press_maybe(can_batch.then(|| message(Command::ToggleBatch)));
         let toggle_widget: Element<'_, Message> = if !can_batch {
@@ -541,6 +629,7 @@ impl ShopBotApp {
                 .size(12),
                 tooltip::Position::Bottom,
             )
+            .delay(epic::TIP_DETAIL)
             .padding(6)
             .gap(4)
             .snap_within_viewport(true)
@@ -601,9 +690,9 @@ impl ShopBotApp {
                 "按勾选顺序优先分配"
             };
             let run_label = if state.selected.is_empty() {
-                "开始全队配装".to_owned()
+                "开始批量配装".to_owned()
             } else {
-                format!("全队配装 ({})", state.selected.len())
+                format!("批量配装 ({})", state.selected.len())
             };
             let mut run_btn = button(text(run_label).size(13).font(title_font()))
                 .padding([6, 16])
@@ -906,5 +995,48 @@ mod tests {
             assert_eq!(app.fitting.picker.open, None);
             assert_eq!(tag(&app), closed);
         }
+    }
+
+    #[test]
+    fn modifying_filters_clears_selected_only_in_batch_picker() {
+        let mut app = ShopBotApp::default();
+        app.fitting.catalog = Some(Arc::new(Catalog::embedded().unwrap()));
+        let doc = serde_json::json!({
+            "heroes": [
+                {"code": "c1001", "id": "u1", "artifact": "ef101"},
+                {"code": "c1002", "id": "u2"}
+            ],
+            "items": []
+        });
+        app.fitting.inventory = Inventory::from_export(
+            std::path::Path::new("selected-only.json"),
+            &serde_json::to_vec(&doc).unwrap(),
+            &doc,
+        )
+        .unwrap()
+        .map(Arc::new);
+        let _ = app.gear_event(Event::Heroes);
+        let _ = app.picker_event(Command::ToggleBatch);
+        let _ = app.picker_event(Command::PickHero("c1001".into()));
+        let _ = app.picker_event(Command::ToggleSelectedOnly);
+        assert!(app.fitting.picker.only_selected);
+
+        // No-op search keeps selected-only active; real search clears it.
+        let _ = app.picker_event(Command::Search(String::new()));
+        assert!(app.fitting.picker.only_selected);
+        let _ = app.picker_event(Command::Search("c1002".into()));
+        assert!(!app.fitting.picker.only_selected);
+
+        // Dropdown filter change clears selected-only.
+        let _ = app.picker_event(Command::ToggleSelectedOnly);
+        assert!(app.fitting.picker.only_selected);
+        let _ = app.picker_event(Command::Choose(0, "火焰".into()));
+        assert!(!app.fitting.picker.only_selected);
+
+        // Clearing filters also exits selected-only view.
+        let _ = app.picker_event(Command::ToggleSelectedOnly);
+        assert!(app.fitting.picker.only_selected);
+        let _ = app.picker_event(Command::Clear);
+        assert!(!app.fitting.picker.only_selected);
     }
 }

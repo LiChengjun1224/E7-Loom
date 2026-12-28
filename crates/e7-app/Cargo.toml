@@ -5,7 +5,7 @@ edition.workspace = true
 publish = false
 
 [[bin]]
-name = "e7-shop-bot"
+name = "E7-Loom"
 path = "src/main.rs"
 
 [dependencies]

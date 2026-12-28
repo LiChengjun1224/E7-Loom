@@ -11,7 +11,27 @@ pub(super) fn tip<'a>(
     hint: impl Into<String>,
     position: tooltip::Position,
 ) -> Element<'a, Message> {
-    tooltip(content, text(hint.into()).size(12), position)
+    tip_element_delayed(
+        content,
+        container(
+            text(hint.into())
+                .size(12)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        )
+        .max_width(340),
+        position,
+        epic::TIP_HELP,
+    )
+}
+
+pub(super) fn tip_element_delayed<'a>(
+    content: impl Into<Element<'a, Message>>,
+    hint: impl Into<Element<'a, Message>>,
+    position: tooltip::Position,
+    delay: Duration,
+) -> Element<'a, Message> {
+    tooltip(content, hint, position)
+        .delay(delay)
         .padding(6)
         .gap(4)
         .snap_within_viewport(true)

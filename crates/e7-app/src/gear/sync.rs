@@ -169,6 +169,17 @@ fn read_latest(files: Vec<PathBuf>, previous: Option<&Stamp>) -> Result<Option<U
     Err(reason)
 }
 
+/// 仅读取用户明确选择的本机偏好来源；不调用装备轮询、不记忆或切换数据源。
+pub(crate) fn fribbels_autosave() -> Option<PathBuf> {
+    default_files(&documents_dir()?).into_iter().find(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("autosave.json"))
+            && local_path(path)
+            && path.is_file()
+    })
+}
+
 fn default_files(documents: &Path) -> Vec<PathBuf> {
     let default_dir = documents.join("FribbelsOptimizerSaves");
     if !local_path(&default_dir) {

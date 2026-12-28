@@ -1,6 +1,6 @@
 //! 开发工具：对单张截图跑 OCR，输出每行文本与包围盒（JSON）。
 //!
-//! **这不是运行时组件**。主程序 `e7-shop-bot` 已经完全不含 OCR，
+//! **这不是运行时组件**。主程序 `E7-Loom` 已经完全不含 OCR，
 //! 价格改由内嵌数字模板读取（见 `e7-vision::digits`）。
 //!
 //! 保留它的唯一原因：`scripts/extract_digit_templates.py` 需要 OCR 充当

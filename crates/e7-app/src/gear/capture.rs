@@ -683,50 +683,59 @@ fn coverage_notes(doc: &Value) -> Vec<String> {
     notes
 }
 
-// 只从完整强化记录计算；转换行是替换，不是新一次强化。增量对照 Fribbels reforge.js。
-fn forecast(item: &Value, equip: &Value) -> Option<Value> {
-    let main = item["main"]["type"].as_str()?;
-    let target = match main {
-        "Attack" => 525,
-        "Health" => 2835,
-        "Defense" => 310,
-        "Speed" => 45,
-        "CriticalHitChancePercent" => 60,
-        "CriticalHitDamagePercent" => 70,
-        _ if main.ends_with("Percent") => 65,
-        _ => return None,
-    };
-    let mut out = json!({"mainType":main,"mainValue":target});
-    let mut rolls = HashMap::<&str, usize>::new();
-    for op in equip["op"].as_array()?.iter().skip(1) {
-        if op[2] == "c" {
-            continue;
-        }
-        if !op[2].is_null() {
-            return None;
-        }
-        *rolls.entry(attr_of(op[0].as_str()?)?.0).or_default() += 1;
+pub(super) fn is_reforgeable_code(code: &str) -> bool {
+    statics().reforgeable.contains(code)
+}
+
+/// Lv85 +15 可重铸装备重铸为 Lv90 后的主属性目标值（对照游戏数据与 Fribbels `reforge.js`）。
+pub(super) fn reforge_main_target(main_type: &str) -> Option<f64> {
+    match main_type {
+        "Attack" => Some(525.),
+        "Health" => Some(2835.),
+        "Defense" => Some(310.),
+        "Speed" => Some(45.),
+        "CriticalHitChancePercent" => Some(60.),
+        "CriticalHitDamagePercent" => Some(70.),
+        _ if main_type.ends_with("Percent") => Some(65.),
+        _ => None,
     }
-    if rolls.len() != 4 || rolls.values().sum::<usize>() != item["grade"].as_u64()? as usize + 4 {
+}
+
+/// Lv85 +15 可重铸装备按副属性总出现次数（`1..=6`，初始 1 次 + 强化次数）对应的重铸增量。
+/// 数值对照游戏机制与 Fribbels E7 Optimizer `reforge.js`。
+pub(super) fn reforge_substat_bonus(stat_type: &str, total_rolls: u8) -> Option<f64> {
+    if !(1..=6).contains(&total_rolls) {
         return None;
     }
+    let n = usize::from(total_rolls);
+    let bonus = match stat_type {
+        "Attack" => 11 * n,
+        "Health" => 56 * n,
+        "Defense" => 9 * n,
+        "Speed" => (n - 1).min(4),
+        "CriticalHitChancePercent" => n,
+        "CriticalHitDamagePercent" => [0, 1, 2, 3, 4, 6, 7][n],
+        _ if stat_type.ends_with("Percent") => [0, 1, 3, 4, 5, 7, 8][n],
+        _ => return None,
+    };
+    Some(bonus as f64)
+}
+
+// 从完整强化记录计算重铸预测；含唯一转换行时由 `op_substat_rolls` 按总次数反推原槽位次数。
+fn forecast(item: &Value, equip: &Value) -> Option<Value> {
+    let main = item["main"]["type"].as_str()?;
+    let target = reforge_main_target(main)?;
+    let grade = u8::try_from(item["grade"].as_u64()?).ok()?;
+    let rolls = op_substat_rolls(&equip["op"], main, grade, 15);
+    if rolls.len() != 4 || rolls.values().copied().sum::<u8>() != grade + 4 {
+        return None;
+    }
+    let mut out = json!({"mainType": main, "mainValue": target});
     for stat in item["substats"].as_array()? {
         let name = stat["type"].as_str()?;
         let n = *rolls.get(name)?;
-        if !(1..=6).contains(&n) {
-            return None;
-        }
-        let bonus = match name {
-            "Attack" => 11 * n,
-            "Health" => 56 * n,
-            "Defense" => 9 * n,
-            "Speed" => (n - 1).min(4),
-            "CriticalHitChancePercent" => n,
-            "CriticalHitDamagePercent" => [0, 1, 2, 3, 4, 6, 7][n],
-            _ if name.ends_with("Percent") => [0, 1, 3, 4, 5, 7, 8][n],
-            _ => return None,
-        };
-        out[name] = clean(stat["value"].as_f64()? + bonus as f64);
+        let bonus = reforge_substat_bonus(name, n)?;
+        out[name] = clean(stat["value"].as_f64()? + bonus);
     }
     Some(out)
 }
@@ -772,6 +781,75 @@ fn recover_piece(db: &Static, item: &Value) -> Option<Value> {
     recovered["gear"] = json!(slot);
     recovered["main"]["value"] = value;
     Some(recovered)
+}
+
+/// 从装备原始 `op` 记录计算各副属性总出现次数（初始 1 次 + 强化次数，范围 `1..=6`）。
+/// `u` 行仅为重铸增量不计入强化；若存在唯一 `c` 转换行且 `grade`/`enhance` 完整，
+/// 则按总次数 `(grade - 1) + enhance / 3` 反推原槽位次数。
+pub(super) fn op_substat_rolls(
+    op: &Value,
+    main_type: &str,
+    grade: u8,
+    enhance: u8,
+) -> HashMap<&'static str, u8> {
+    let mut rolls = HashMap::new();
+    let Some(rows) = op.as_array() else {
+        return rolls;
+    };
+    let mut normal: HashMap<&'static str, u8> = HashMap::new();
+    let mut converted: HashMap<&'static str, u8> = HashMap::new();
+    for row in rows.iter().skip(1) {
+        let Some(key) = row.get(0).and_then(Value::as_str) else {
+            return HashMap::new();
+        };
+        if key.starts_with("ek_") {
+            continue;
+        }
+        let Some((fribbels, _)) = attr_of(key) else {
+            return HashMap::new();
+        };
+        if fribbels == main_type {
+            continue;
+        }
+        let count = match row.get(2) {
+            None | Some(Value::Null) => normal.entry(fribbels).or_default(),
+            Some(Value::String(tag)) if tag == "u" => continue,
+            Some(Value::String(tag)) if tag == "c" => converted.entry(fribbels).or_default(),
+            _ => return HashMap::new(),
+        };
+        if *count >= 6 {
+            return HashMap::new();
+        }
+        *count += 1;
+    }
+    if (1..=5).contains(&grade) && enhance <= 15 {
+        let expected = (grade - 1) + (enhance / 3);
+        let normal_sum: u8 = normal.values().copied().sum();
+        if normal_sum > expected {
+            return HashMap::new();
+        }
+    }
+    for (&name, &count) in &normal {
+        if !converted.contains_key(name) && (1..=6).contains(&count) {
+            rolls.insert(name, count);
+        }
+    }
+    if converted.len() == 1
+        && (1..=5).contains(&grade)
+        && enhance <= 15
+        && let Some((&mod_name, &c_count)) = converted.iter().next()
+        && !normal.contains_key(mod_name)
+    {
+        let expected = (grade - 1) + (enhance / 3);
+        let other_sum: u8 = normal.values().copied().sum();
+        if let Some(inferred) = expected.checked_sub(other_sum)
+            && (1..=6).contains(&inferred)
+            && inferred >= c_count
+        {
+            rolls.insert(mod_name, inferred);
+        }
+    }
+    rolls
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -852,6 +930,12 @@ fn convert_piece(
         .filter(|row| row[2] == "c")
         .filter_map(|row| Some(attr_of(row[0].as_str()?)?.0))
         .collect();
+    let rolls = op_substat_rolls(
+        &equip["op"],
+        main_type,
+        u8::try_from(grade).unwrap_or(0),
+        enhance,
+    );
     item.insert(
         "substats".into(),
         Value::Array(
@@ -861,6 +945,9 @@ fn convert_piece(
                     let mut stat = json!({"type": name, "value": clean(*value)});
                     if modified.contains(name) {
                         stat["modified"] = Value::Bool(true);
+                    }
+                    if let Some(&count) = rolls.get(name) {
+                        stat["rolls"] = json!(count);
                     }
                     stat
                 })

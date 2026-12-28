@@ -2,10 +2,10 @@
   #define MyAppName "E7-Loom"
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.6"
+  #define MyAppVersion "0.1.7"
 #endif
 #ifndef MySourceDir
-  #define MySourceDir "..\release\e7-shop-bot-rs-portable"
+  #define MySourceDir "..\release\E7-Loom-portable"
 #endif
 #ifndef MyOutputDir
   #define MyOutputDir "..\release"
@@ -33,7 +33,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 LicenseFile={#MySourceDir}\LICENSE.txt
-UninstallDisplayIcon={app}\e7-shop-bot.exe
+UninstallDisplayIcon={app}\E7-Loom.exe
 #ifdef MyIconFile
 SetupIconFile={#MyIconFile}
 #endif
@@ -44,8 +44,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
+[InstallDelete]
+; 原位升级覆盖时清理旧版可执行文件，避免目录中残留双份主程序。
+Type: files; Name: "{app}\e7-shop-bot.exe"
+
 [Files]
-Source: "{#MySourceDir}\e7-shop-bot.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MySourceDir}\E7-Loom.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MySourceDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MySourceDir}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MySourceDir}\version.json"; DestDir: "{app}"; Flags: ignoreversion
@@ -53,9 +57,9 @@ Source: "{#MySourceDir}\DEPENDENCIES.json"; DestDir: "{app}"; Flags: ignoreversi
 Source: "{#MySourceDir}\SHA256SUMS.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\e7-shop-bot.exe"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\E7-Loom.exe"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\e7-shop-bot.exe"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\E7-Loom.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\e7-shop-bot.exe"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\E7-Loom.exe"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

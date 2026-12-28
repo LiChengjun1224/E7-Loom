@@ -11,6 +11,10 @@ pub(super) use facets::{
     matches_hero, matches_hero_status, storage_portrait, toggle_choice, unowned_portrait,
     visible_rows,
 };
+use gear::prefs::fribbels::{
+    FieldStatus as PrefFieldStatus, Filter as PrefFilter, Policy as PrefPolicy,
+    Preview as PrefPreview,
+};
 use gear::vault::{self, Entry, Plan, PlanRole, Snapshot};
 use iced::widget::column;
 use plans::*;
@@ -72,6 +76,7 @@ fn tile(data: &Snapshot, catalog: &Catalog, tab: usize, index: usize) -> Element
             if let Some(picture) = picture {
                 badges = badges.push(
                     tooltip(picture, text(caption).size(12), tooltip::Position::Top)
+                        .delay(epic::TIP_ICON)
                         .padding(4)
                         .style(epic::well_style),
                 );
@@ -269,6 +274,18 @@ fn ghost_plan_tile(
 
 #[derive(Debug, Clone)]
 pub enum Command {
+    ImportPrefs,
+    ChoosePrefsFile,
+    PrefsReady(Result<Option<Arc<PrefPreview>>, String>),
+    TogglePref(usize),
+    SelectPrefRow(usize),
+    TogglePrefField(usize, usize),
+    SetPrefFilter(PrefFilter),
+    SetPrefPolicy(PrefPolicy),
+    ToggleAllPrefs,
+    ResetPrefsSelection,
+    ApplyPrefs,
+    CancelPrefs,
     Browse,
     Preview(PathBuf),
     Manage,
@@ -299,6 +316,7 @@ pub enum Command {
     AskDeletePlan(Option<usize>),
     DeletePlan(usize),
     Instance(String, String),
+    ToggleReforgePreview(String),
 }
 
 #[derive(Clone, Debug)]
@@ -323,6 +341,7 @@ pub enum Loaded {
 pub(super) struct State {
     pub(super) entries: Vec<Entry>,
     manager: Option<Page>,
+    prefs_preview: Option<PrefPreview>,
     pub(super) initialized: bool,
     remove: Option<String>,
     pub(super) active: Option<Arc<Snapshot>>,
@@ -343,6 +362,8 @@ pub(super) struct State {
     confirm_delete_plan: Option<usize>,
     // 图鉴详情里选中的号机；换英雄或刷新数据时回到第一台。
     hero_instance: Option<String>,
+    // 详情弹窗里临时切换重铸后预览的装备 ID（仅弹窗内预览，默认空，关闭或切换时清空）。
+    reforge_preview: std::collections::HashSet<String>,
     motion: Vec<CardMotion>,
     // 与 matches 同步失效，连删时只保留最新网格的键，所有补位帧共享。
     motion_keys: OnceCell<Vec<CardKey>>,
@@ -442,13 +463,19 @@ impl State {
         self.invalidate_matches();
     }
 
+    pub(in crate::ui::main_window) fn has_prefs_preview(&self) -> bool {
+        self.prefs_preview.is_some()
+    }
+
     fn reset_view(&mut self) -> Task<Message> {
+        self.prefs_preview = None;
         self.invalidate_matches();
         self.query.clear();
         self.filters = Default::default();
         self.open_facet = None;
         self.selected = None;
         self.hero_instance = None;
+        self.reforge_preview.clear();
         self.reset_grid()
     }
 
@@ -460,6 +487,7 @@ impl State {
     }
 
     pub(super) fn reset_transient(&mut self) {
+        self.prefs_preview = None;
         self.invalidate_matches();
         self.clear_motion();
         self.error.clear();
@@ -468,6 +496,7 @@ impl State {
         self.confirm_delete_plan = None;
         self.remove = None;
         self.hero_instance = None;
+        self.reforge_preview.clear();
     }
 
     fn reset_grid(&mut self) -> Task<Message> {
@@ -741,6 +770,14 @@ impl Fitting {
         self.source_error.clear();
         self.changes.clear();
         self.picker.invalidate();
+        if !self
+            .inventory
+            .as_ref()
+            .zip(inventory.as_ref())
+            .is_some_and(|(old, current)| old.same_loadout(current))
+        {
+            self.batch = Default::default();
+        }
         self.inventory = inventory;
         self.external_heroes.take();
         self.source = Some(Source::library());
@@ -749,9 +786,11 @@ impl Fitting {
             Some(data) => format!("资源库 · {}", data.entry.name),
             None => "未选择数据源".into(),
         };
+        self.migrate_active_scope();
     }
 
     fn use_library_source(&mut self) {
+        let previous_scope = self.pref_scope();
         let unchanged = self
             .inventory
             .as_ref()
@@ -764,20 +803,34 @@ impl Fitting {
             .is_some_and(|(old, current)| Arc::ptr_eq(old, current) || old.same_loadout(current));
         self.bind_library_source();
         if unchanged {
+            if previous_scope != self.pref_scope() {
+                self.load_pref_for_current();
+            }
             return;
         }
         self.hero.clear();
         self.instance = None;
         self.focus_imported_hero();
-        self.reset();
+        self.reset_confirm = false;
+        self.load_pref_for_current();
+        self.invalidate();
     }
 
     pub(super) fn managing_sources(&self) -> bool {
         self.library.manager.is_some() && self.library.preview.is_none()
     }
 
+    pub(in crate::ui::main_window) fn can_dismiss_prefs_preview(&self) -> bool {
+        self.library.has_prefs_preview() && !self.library.busy
+    }
+
+    pub(in crate::ui::main_window) fn cancel_prefs_preview(&mut self) {
+        self.library.prefs_preview = None;
+    }
+
     pub(in crate::ui::main_window) fn close_source_manager(&mut self) {
         self.library.manager = None;
+        self.library.prefs_preview = None;
     }
 
     pub(super) fn sync_mcp_inventory(&mut self) {
@@ -796,6 +849,7 @@ impl ShopBotApp {
     pub(in crate::ui::main_window) fn close_library_facets(&mut self) {
         self.fitting.library.open_facet = None;
         self.fitting.library.confirm_delete_plan = None;
+        self.fitting.library.reforge_preview.clear();
         if !self.fitting.library.busy {
             self.fitting.library.remove = None;
         }
@@ -821,6 +875,14 @@ impl ShopBotApp {
     }
 
     pub(super) fn library_event(&mut self, command: Command) -> Task<Message> {
+        if matches!(command, Command::InstallRoster | Command::CollectRoster)
+            && self.fitting.batch.active
+            && (self.fitting.batch.needs_solve() || self.fitting.running || self.fitting.opening)
+        {
+            self.fitting
+                .notify(Notice::Warning, "请等待最新批量配装生成后再应用");
+            return Task::none();
+        }
         if matches!(
             command,
             Command::Install
@@ -851,7 +913,10 @@ impl ShopBotApp {
         let library = &mut state.library;
         let mut plan = None;
         if (library.busy || state.opening && !matches!(command, Command::Refresh))
-            && !matches!(command, Command::Ready(_) | Command::Scroll(_))
+            && !matches!(
+                command,
+                Command::Ready(_) | Command::PrefsReady(_) | Command::Scroll(_)
+            )
         {
             return Task::none();
         }
@@ -862,7 +927,200 @@ impl ShopBotApp {
             {
                 return Task::none();
             }
+            Command::ImportPrefs | Command::ChoosePrefsFile => {
+                let automatic = matches!(command, Command::ImportPrefs);
+                if state.library.manager.is_none()
+                    || state.library.preview.is_some()
+                    || (automatic && state.library.prefs_preview.is_some())
+                {
+                    return Task::none();
+                }
+                if state.running
+                    || state.opening
+                    || state.importing_capture()
+                    || state.cloud_stage != cloud::Stage::Idle
+                {
+                    state.notify(Notice::Warning, "请等待当前操作完成后再导入偏好");
+                    return Task::none();
+                }
+                let Some(inventory) = state.inventory.clone() else {
+                    state.notify(Notice::Warning, "请先选择目标装备档案");
+                    return Task::none();
+                };
+                let Some(catalog) = state.catalog.clone() else {
+                    state.notify(Notice::Warning, "英雄库正在加载，请稍后再试");
+                    return Task::none();
+                };
+                if let Some(e) = state.prefs.load_error.clone() {
+                    state.notify(Notice::Failure, e);
+                    return Task::none();
+                }
+                state.library.busy = true;
+                state.library.error.clear();
+                let scope = state.pref_scope();
+                let base = state.prefs.snapshot();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let read = |path: PathBuf| {
+                                PrefPreview::read(
+                                    &path,
+                                    &catalog,
+                                    &inventory,
+                                    scope.clone(),
+                                    base.clone(),
+                                )
+                                .map(Arc::new)
+                            };
+                            if automatic {
+                                if let Some(path) = gear::sync::fribbels_autosave() {
+                                    match read(path) {
+                                        Ok(preview) => Ok(Some(preview)),
+                                        Err(local_error) => match gear::browse_json() {
+                                            Some(path) => read(path).map(Some),
+                                            None => Err(format!("{local_error}，未选择其他文件")),
+                                        },
+                                    }
+                                } else {
+                                    gear::browse_json().map(read).transpose()
+                                }
+                            } else {
+                                gear::browse_json().map(read).transpose()
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("读取偏好任务异常，请重试".into()))
+                    },
+                    |result| message(Command::PrefsReady(result)),
+                );
+            }
+            Command::PrefsReady(result) => {
+                library.busy = false;
+                if library.manager.is_some() && library.preview.is_none() {
+                    match result {
+                        Ok(Some(preview)) => {
+                            let scope = state.pref_scope();
+                            let matches_current = state
+                                .inventory
+                                .as_deref()
+                                .is_some_and(|inv| inv.key() == preview.inventory_key)
+                                && preview.scope == scope;
+                            if matches_current {
+                                state.library.prefs_preview = Some(Arc::unwrap_or_clone(preview));
+                            } else {
+                                state.notify(Notice::Warning, "当前装备档案已变化，请重新导入偏好");
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => state.notify(Notice::Failure, error),
+                    }
+                }
+                return Task::none();
+            }
+            Command::TogglePref(i) => {
+                if let Some(preview) = library.prefs_preview.as_mut()
+                    && let Some(row) = preview.rows.get_mut(i)
+                    && row.has_actionable()
+                {
+                    row.selected = !row.selected;
+                    preview.active = i;
+                }
+                return Task::none();
+            }
+            Command::SelectPrefRow(i) => {
+                if let Some(preview) = library.prefs_preview.as_mut()
+                    && i < preview.rows.len()
+                {
+                    preview.active = i;
+                }
+                return Task::none();
+            }
+            Command::TogglePrefField(row_idx, field_idx) => {
+                if let Some(preview) = library.prefs_preview.as_mut() {
+                    if let Err(err) = preview.toggle_field(row_idx, field_idx) {
+                        state.notify(Notice::Warning, err);
+                    } else {
+                        preview.active = row_idx;
+                    }
+                }
+                return Task::none();
+            }
+            Command::SetPrefFilter(filter) => {
+                if let Some(preview) = library.prefs_preview.as_mut() {
+                    preview.filter = filter;
+                    preview.ensure_active_visible();
+                }
+                return Task::none();
+            }
+            Command::SetPrefPolicy(policy) => {
+                if let Some(preview) = library.prefs_preview.as_mut() {
+                    preview.set_policy(policy);
+                }
+                return Task::none();
+            }
+            Command::ToggleAllPrefs => {
+                if let Some(preview) = library.prefs_preview.as_mut() {
+                    preview.toggle_all_visible();
+                }
+                return Task::none();
+            }
+            Command::ResetPrefsSelection => {
+                if let Some(preview) = library.prefs_preview.as_mut() {
+                    preview.reset_selection();
+                }
+                return Task::none();
+            }
+            Command::CancelPrefs => {
+                library.prefs_preview = None;
+                return Task::none();
+            }
+            Command::ApplyPrefs => {
+                if library.manager.is_none()
+                    || state.running
+                    || state.opening
+                    || state.importing_capture()
+                    || state.cloud_stage != cloud::Stage::Idle
+                {
+                    state.notify(Notice::Warning, "请等待当前操作完成后再补录");
+                    return Task::none();
+                }
+                let (Some(preview), Some(inv)) = (&state.library.prefs_preview, &state.inventory)
+                else {
+                    return Task::none();
+                };
+                let scope = state.pref_scope();
+                let (heroes, fields) = preview.counts();
+                let refresh = state.current().is_some_and(|h| {
+                    preview.affects(&state.pref_key(&h.id, h.instance.as_deref()))
+                });
+                let batch_changed = state
+                    .batch
+                    .order
+                    .iter()
+                    .any(|id| preview.affects(&state.pref_key(id, None)));
+                match preview.apply(&mut state.prefs, &scope, inv.key()) {
+                    Err(e) => state.notify(Notice::Failure, e),
+                    Ok(false) => state.notify(Notice::Warning, "没有待补录的偏好"),
+                    Ok(true) => {
+                        state.library.prefs_preview = None;
+                        state.batch.undo_stack.clear();
+                        if refresh {
+                            state.load_pref_for_current();
+                            state.invalidate();
+                        }
+                        if batch_changed {
+                            state.batch.dirty = true;
+                        }
+                        state.notify(
+                            Notice::Success,
+                            format!("已补录 {heroes} 位英雄的 {fields} 项配装偏好"),
+                        );
+                    }
+                }
+                return Task::none();
+            }
             Command::Manage => {
+                library.prefs_preview = None;
                 library.remove = None;
                 library.open_facet = None;
                 if let Some(page) = library.manager.take() {
@@ -918,6 +1176,10 @@ impl ShopBotApp {
                 return Task::none();
             }
             Command::Confirm if library.preview.is_none() => return Task::none(),
+            Command::Preview(_) | Command::Browse if library.prefs_preview.is_some() => {
+                state.notify(Notice::Warning, "请先完成或取消当前偏好导入");
+                return Task::none();
+            }
             Command::Preview(_) | Command::Browse if library.preview.is_some() => {
                 state.notify(Notice::Warning, "请先确认或取消当前导入预览");
                 return Task::none();
@@ -967,6 +1229,16 @@ impl ShopBotApp {
                             Arc::make_mut(&mut data).refresh_atlas(catalog);
                         }
                         library.preview = Some(data);
+                        if self.page != Page::Library {
+                            self.panel = None;
+                            self.page = Page::Library;
+                            push_notice(
+                                &mut state.notices,
+                                &mut state.notice_seq,
+                                Notice::Warning,
+                                "已打开文件预览，请确认入库或取消",
+                            );
+                        }
                     }
                     Ok(Some(Loaded::Saved {
                         entries,
@@ -1099,6 +1371,12 @@ impl ShopBotApp {
                 };
                 return Task::none();
             }
+            Command::ToggleReforgePreview(id) => {
+                if !library.reforge_preview.remove(&id) {
+                    library.reforge_preview.insert(id);
+                }
+                return Task::none();
+            }
             Command::Tab(_)
             | Command::SortArtifacts
             | Command::Filter(_)
@@ -1108,6 +1386,7 @@ impl ShopBotApp {
                 library.selected = None;
                 library.confirm_delete_plan = None;
                 library.hero_instance = None;
+                library.reforge_preview.clear();
                 library.open_facet = None;
                 match command {
                     Command::Tab(tab) => {
@@ -1145,7 +1424,13 @@ impl ShopBotApp {
                 return library.reset_grid();
             }
             Command::CollectRoster => {
-                if state.running || state.opening || library.preview.is_some() {
+                if state.running || state.opening {
+                    return Task::none();
+                }
+                if library.preview.is_some() {
+                    self.panel = None;
+                    self.page = Page::Library;
+                    state.notify(Notice::Warning, "请先点击右上角「确认入库」保存当前文件");
                     return Task::none();
                 }
                 let Some(inventory) = &state.inventory else {
@@ -1213,6 +1498,7 @@ impl ShopBotApp {
                 }) {
                     state.bind_library_source();
                 }
+                state.exit_batch_for_single_hero();
                 state.reset_conditions();
                 let requested_instance = instance.clone();
                 state.hero = hero;
@@ -1223,6 +1509,8 @@ impl ShopBotApp {
                     });
                 if let Some(goal) = goal {
                     state.load_goal(goal);
+                } else {
+                    state.load_pref_for_current();
                 }
                 state.invalidate();
                 if restore {
@@ -1308,10 +1596,18 @@ impl ShopBotApp {
                 "确认入库"
             };
             return row![
-                action_button("取消", message(Command::Cancel), ButtonKind::Ghost),
+                action_button("取消", message(Command::Cancel), ButtonKind::Danger),
                 action_button(confirm, message(Command::Confirm), ButtonKind::Primary)
             ]
             .spacing(10)
+            .into();
+        }
+        if state.prefs_preview.is_some() {
+            return action_button(
+                "返回数据源管理",
+                message(Command::CancelPrefs),
+                ButtonKind::Secondary,
+            )
             .into();
         }
         action_button(
@@ -1502,9 +1798,15 @@ impl ShopBotApp {
                 };
                 tooltip(
                     text(label).size(12).color(epic::MUTED),
-                    text(reason).size(12),
+                    container(
+                        text(reason)
+                            .size(12)
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                    )
+                    .max_width(340),
                     tooltip::Position::Bottom,
                 )
+                .delay(epic::TIP_DETAIL)
                 .padding(6)
                 .style(epic::well_style)
                 .into()

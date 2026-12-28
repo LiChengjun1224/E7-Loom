@@ -24,6 +24,12 @@ pub struct Request {
     /// 未参与本次配装的其他英雄装备保持不动（除非同时开启 `include_equipped`）。
     #[serde(default)]
     pub pool_selected: bool,
+    /// 保留已锁定英雄的方案，跳过重算并从其余英雄候选池中排除其六件装备。
+    #[serde(skip)]
+    pub locked_plans: std::collections::BTreeMap<String, Build>,
+    /// 为 true 时直接遵守 `goals` 中每位英雄独立的 `strict` / `include_equipped` / `assume_reforge`。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub respect_goal_flags: bool,
 }
 
 impl Default for Request {
@@ -36,11 +42,13 @@ impl Default for Request {
             strict: true,
             include_equipped: false,
             pool_selected: false,
+            locked_plans: Default::default(),
+            respect_goal_flags: false,
         }
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Assignment {
     pub hero: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,7 +57,7 @@ pub struct Assignment {
     pub plan: Build,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Report {
     pub assigned: Vec<Assignment>,
     pub skipped: Vec<(String, String)>,
@@ -149,6 +157,66 @@ fn set_reserved(
     }
 }
 
+#[derive(Clone)]
+struct Candidate {
+    plan: std::sync::Arc<Build>,
+    slots: [usize; 6],
+    value: f64,
+    waste: f64,
+}
+
+impl Candidate {
+    fn compare(a: &Self, b: &Self) -> std::cmp::Ordering {
+        b.value
+            .total_cmp(&a.value)
+            .then_with(|| a.waste.total_cmp(&b.waste))
+    }
+
+    fn improves(&self, current: &Self) -> bool {
+        self.value > current.value + 1e-4
+            || (self.value >= current.value - 1e-9 && self.waste + 1e-4 < current.waste)
+    }
+}
+
+type CandidatePool = std::rc::Rc<[Candidate]>;
+
+type PoolCache = HashMap<Box<[bool]>, CandidatePool>;
+
+fn prefetch(
+    cache: &mut [PoolCache],
+    pending: HashSet<(usize, Vec<bool>)>,
+    workers: usize,
+    solve: &(impl Fn(usize, &[bool]) -> Vec<Candidate> + Sync),
+) {
+    if pending.is_empty() {
+        return;
+    }
+    if pending.len() == 1 || workers <= 1 {
+        for (idx, mask) in pending {
+            let output = solve(idx, &mask);
+            cache[idx].insert(mask.into_boxed_slice(), CandidatePool::from(output));
+        }
+        return;
+    }
+    let mut jobs: Vec<_> = pending
+        .into_iter()
+        .map(|(idx, mask)| (idx, mask, Vec::new()))
+        .collect();
+    let chunk = jobs.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        for batch in jobs.chunks_mut(chunk) {
+            scope.spawn(move || {
+                for (idx, mask, output) in batch {
+                    *output = solve(*idx, mask);
+                }
+            });
+        }
+    });
+    for (idx, mask, output) in jobs {
+        cache[idx].insert(mask.into_boxed_slice(), CandidatePool::from(output));
+    }
+}
+
 impl Request {
     pub fn run(&self, catalog: &Catalog, inventory: &Inventory) -> Result<Report, String> {
         let available = match self.scope {
@@ -191,35 +259,49 @@ impl Request {
             skipped: Vec::new(),
             simulation: self.scope == Scope::Catalog,
         };
-        let pooled_mode = self.pool_selected && !self.include_equipped;
-        let mut targets: Vec<(Hero, Goal, Option<usize>)> = Vec::with_capacity(order.len());
+        let pooled_mode = self.pool_selected && (self.respect_goal_flags || !self.include_equipped);
+        let mut targets: Vec<(Hero, Goal, usize)> = Vec::with_capacity(order.len());
+        let mut locked_flags = vec![false; order.len()];
         for (pos, id) in order.iter().enumerate() {
             let mut hero = catalog.heroes[id].clone();
             if let Some(instance) = self.instances.get(id) {
                 hero.instance = Some(instance.clone());
             }
             let mut goal = self.goals.get(id).cloned().unwrap_or_default();
-            goal.strict = self.strict || goal.strict;
-            if pooled_mode {
-                // 混合池模式：已将参与英雄的装备清空归属，仅允许使用无归属件（未佩戴 + 参与英雄卸下件）。
-                goal.include_equipped = false;
-                goal.only_current = false;
+            if self.respect_goal_flags {
+                if pooled_mode {
+                    goal.only_current = false;
+                } else {
+                    goal.only_current = !goal.include_equipped;
+                }
             } else {
-                goal.include_equipped = self.include_equipped;
-                goal.only_current = !self.include_equipped;
+                goal.strict = self.strict || goal.strict;
+                if pooled_mode {
+                    // 混合池模式：已将参与英雄的装备清空归属，仅允许使用无归属件（未佩戴 + 参与英雄卸下件）。
+                    goal.include_equipped = false;
+                    goal.only_current = false;
+                } else {
+                    goal.include_equipped = self.include_equipped;
+                    goal.only_current = !self.include_equipped;
+                }
             }
+            locked_flags[pos] = self.locked_plans.contains_key(id);
             let tier = if self.scope != Scope::Listed && pos < self.priority.len() {
                 0usize
             } else {
                 1usize
             };
-            targets.push((hero, goal, Some(tier)));
+            targets.push((hero, goal, tier));
         }
 
         let count = targets.len();
         let mut skip_reasons: Vec<Option<String>> = vec![None; count];
         let mut eligible = vec![true; count];
         for (index, (hero, goal, _)) in targets.iter().enumerate() {
+            if locked_flags[index] {
+                eligible[index] = false;
+                continue;
+            }
             if inventory
                 .worn
                 .iter()
@@ -236,7 +318,34 @@ impl Request {
             }
         }
 
-        // 若启用混合池，仅把本次具备求解资格的英雄现有装备视作卸下，不碰跳过或无解英雄的装备。
+        let indices: HashMap<&str, usize> = inventory
+            .items
+            .iter()
+            .enumerate()
+            .map(|(index, piece)| (piece.id.as_str(), index))
+            .collect();
+        if indices.len() != inventory.items.len() {
+            return Err("库存中存在重复装备编号，请检查导入数据".into());
+        }
+        let mut initial_reserved = vec![false; inventory.items.len()];
+        for (hero, _, _) in &targets {
+            let Some(plan) = self.locked_plans.get(&hero.id) else {
+                continue;
+            };
+            let slots = map_indices(plan, &indices)
+                .ok_or_else(|| format!("{} 的锁定装备已失效，请解锁后重算", hero.name))?;
+            for (slot, index) in slots.into_iter().enumerate() {
+                if initial_reserved[index] || inventory.items[index].slot != slot {
+                    return Err(format!(
+                        "{} 的锁定装备重复或部位不符，请解锁后重算",
+                        hero.name
+                    ));
+                }
+                initial_reserved[index] = true;
+            }
+        }
+
+        // 若启用混合池，仅把本次具备求解资格的英雄现有装备视作卸下，不碰锁定、跳过或无解英雄的装备。
         let mut target_owned_items: Vec<Vec<usize>> = vec![Vec::new(); count];
         let pooled_inventory = if pooled_mode {
             let mut cloned = inventory.clone();
@@ -245,7 +354,7 @@ impl Request {
                 .map(|(hero, _, _)| Worn::for_hero(&inventory.worn, hero))
                 .collect();
             for (item_idx, piece) in cloned.items.iter_mut().enumerate() {
-                if !piece.owner.is_empty() {
+                if !piece.owner.is_empty() && !initial_reserved[item_idx] {
                     let mut cleared = false;
                     for (t_idx, ((hero, _, _), record)) in
                         targets.iter().zip(&worn_records).enumerate()
@@ -265,39 +374,55 @@ impl Request {
             None
         };
         let working = pooled_inventory.as_ref().unwrap_or(inventory);
-        let indices: HashMap<&str, usize> = working
-            .items
-            .iter()
-            .enumerate()
-            .map(|(index, piece)| (piece.id.as_str(), index))
-            .collect();
-
         // 统一目标函数：指定伤害技能时以该技能预估伤害为优化目标，否则以有效分 score 为目标。
+        // 使用原始未清空归属的 inventory 解析实测面板校验，避免混合池模式下误判缺少当前穿戴。
         let formulas: Vec<Option<battle::Formula<'_>>> = targets
             .iter()
             .map(|(hero, goal, _)| {
                 goal.damage_skill
-                    .and_then(|n| goal.formula(working, hero, n))
+                    .and_then(|n| goal.formula(inventory, hero, n))
             })
             .collect();
         let objective = |index: usize, plan: &Build| -> f64 {
             formulas[index].map_or(plan.score, |formula| formula.estimate(plan))
         };
 
-        type Candidate = (Build, [usize; 6], f64);
+        let original: Vec<_> = working.items.iter().collect();
+        let preview = targets
+            .iter()
+            .enumerate()
+            .any(|(i, (_, goal, _))| eligible[i] && goal.assume_reforge)
+            .then(|| solver::ReforgePreview::new(working));
+        let projected = preview.as_ref().map(|preview| preview.items(working));
+        // 候选在探测、让位和联合搜索中共享，最终仅复制仍被缓存引用的入选方案。
         let solve_for = |idx: usize, goal: &Goal, reserved: &[bool]| {
-            let plans = solver::solve_available(working, &targets[idx].0, goal, reserved)?;
-            let mapped: Vec<Candidate> = plans
+            let hero = &targets[idx].0;
+            let items = if goal.assume_reforge {
+                projected.as_ref().unwrap_or(&original)
+            } else {
+                &original
+            };
+            let plans = solver::solve_with_items(working, items, hero, goal, reserved)?;
+            let useful = goal.effective_attributes(hero);
+            let mut mapped: Vec<Candidate> = plans
                 .into_iter()
                 .filter_map(|plan| {
                     let slots = map_indices(&plan, &indices)?;
                     let value = objective(idx, &plan);
-                    Some((plan, slots, value))
+                    let waste = plan.wasted_points(&useful, slots.map(|i| items[i]));
+                    Some(Candidate {
+                        plan: std::sync::Arc::new(plan),
+                        slots,
+                        value,
+                        waste,
+                    })
                 })
                 .collect();
             if mapped.is_empty() {
                 return Err("无可用方案".to_owned());
             }
+            // 求解器还会保留不同套装档位，批量截取前按本次实际目标重排。
+            mapped.sort_by(Candidate::compare);
             Ok(mapped)
         };
 
@@ -317,7 +442,7 @@ impl Request {
                 if eligible[index] {
                     let mut goal = targets[index].1.clone();
                     goal.plan_limit = goal.plan_limit.clamp(24, 36);
-                    *result = Some(solve_for(index, &goal, &[]));
+                    *result = Some(solve_for(index, &goal, &initial_reserved));
                 }
             }
         };
@@ -336,12 +461,8 @@ impl Request {
             let Some(result) = result else { continue };
             match result {
                 Ok(mapped) => {
-                    let peak = mapped
-                        .iter()
-                        .map(|(_, _, value)| *value)
-                        .fold(0.0_f64, f64::max);
-                    peaks[index] = peak.max(1e-6);
-                    for (rank, (_, slots, _)) in mapped.iter().take(8).enumerate() {
+                    peaks[index] = mapped[0].value.abs().max(1e-6);
+                    for (rank, Candidate { slots, .. }) in mapped.iter().take(8).enumerate() {
                         let weight = 1.0 / (rank as f64 + 1.0);
                         for &item in slots {
                             demand[item] += weight;
@@ -359,10 +480,7 @@ impl Request {
         let weights: Vec<f64> = (0..count)
             .map(|index| 1.0 + 0.03 * (1.0 - index as f64 / count.max(1) as f64))
             .collect();
-        let tiers: Vec<usize> = targets
-            .iter()
-            .map(|(_, _, tier)| tier.unwrap_or(1))
-            .collect();
+        let tiers: Vec<usize> = targets.iter().map(|(_, _, tier)| *tier).collect();
 
         // 构造顺序：优先层级靠前优先；同层级在混合池或大规模全队下按紧约束/稀缺度优先（MRV），
         // 避免高自由度英雄抢走稀缺套装或高门槛散件导致后续英雄无解。
@@ -375,7 +493,7 @@ impl Request {
         };
         let top_contention = |i: usize| -> f64 {
             candidates[i][0]
-                .1
+                .slots
                 .iter()
                 .map(|&item| demand[item])
                 .sum::<f64>()
@@ -389,16 +507,10 @@ impl Request {
                             .cmp(&has_hard_constraints(&targets[a].1))
                     })
                     .then_with(|| {
-                        let tight_a = candidates[a].len() < 12;
-                        let tight_b = candidates[b].len() < 12;
-                        tight_b.cmp(&tight_a)
-                    })
-                    .then_with(|| {
-                        if candidates[a].len() < 12 && candidates[b].len() < 12 {
-                            candidates[a].len().cmp(&candidates[b].len())
-                        } else {
-                            std::cmp::Ordering::Equal
-                        }
+                        candidates[a]
+                            .len()
+                            .min(12)
+                            .cmp(&candidates[b].len().min(12))
                     })
                     .then_with(|| top_contention(b).total_cmp(&top_contention(a)))
                     .then_with(|| a.cmp(&b))
@@ -408,11 +520,11 @@ impl Request {
         }
 
         // 阶段 2：竞争感知贪心分配 + 单步让位救援（Augmenting Reassignment）。
-        // 混合池中阶段 1 无解的英雄保留其原穿戴装备，防止被其他英雄剥走。
-        let mut reserved = vec![false; working.items.len()];
+        // 先保留锁定英雄所占用的六件装备；混合池中阶段 1 无解的英雄也保留其原穿戴装备。
+        let mut reserved = initial_reserved.clone();
         if pooled_mode {
             for index in 0..count {
-                if candidates[index].is_empty() {
+                if eligible[index] && candidates[index].is_empty() {
                     for &item_idx in &target_owned_items[index] {
                         reserved[item_idx] = true;
                     }
@@ -421,31 +533,33 @@ impl Request {
         }
         let mut owner_of: Vec<Option<usize>> = vec![None; working.items.len()];
         let mut chosen: Vec<Option<Candidate>> = vec![None; count];
-        let mut remaining_demand = demand.clone();
+        let mut remaining_demand = demand;
 
         let pick_best = |target: usize,
                          pool: &[Candidate],
                          reserved: &[bool],
                          rem_demand: &[f64]|
          -> Option<Candidate> {
-            let mut best_free: Option<f64> = None;
-            for (_, slots, value) in pool {
-                if disjoint_from(slots, reserved) {
-                    best_free = Some(best_free.map_or(*value, |v| v.max(*value)));
-                }
-            }
-            let best_free_val = best_free?;
-            let floor = best_free_val * 0.90;
+            let best_free_val = pool
+                .iter()
+                .find(|entry| disjoint_from(&entry.slots, reserved))?
+                .value;
+            let floor = best_free_val - best_free_val.abs() * 0.10;
             let mut winner: Option<&Candidate> = None;
             let mut winner_util = f64::NEG_INFINITY;
             for entry in pool {
-                if !disjoint_from(&entry.1, reserved) || entry.2 < floor {
+                if entry.value < floor {
+                    break;
+                }
+                if !disjoint_from(&entry.slots, reserved) {
                     continue;
                 }
-                let norm = entry.2 / peaks[target];
-                let contention: f64 = entry.1.iter().map(|&item| rem_demand[item]).sum();
+                let norm = entry.value / peaks[target];
+                let contention: f64 = entry.slots.iter().map(|&item| rem_demand[item]).sum();
                 let util = weights[target] * norm - 0.015 * contention;
-                if util > winner_util {
+                if util > winner_util
+                    || (util == winner_util && winner.is_some_and(|old| entry.waste < old.waste))
+                {
                     winner_util = util;
                     winner = Some(entry);
                 }
@@ -453,9 +567,11 @@ impl Request {
             winner.cloned()
         };
 
+        // 占用表完全相同时，直接复用探测或首次分配已找到的候选。
+        let mut cache: Vec<PoolCache> = vec![HashMap::new(); count];
         for &target in &active {
             // 移除自身对剩余竞争度的贡献。
-            for (rank, (_, slots, _)) in candidates[target].iter().take(8).enumerate() {
+            for (rank, Candidate { slots, .. }) in candidates[target].iter().take(8).enumerate() {
                 let weight = 1.0 / (rank as f64 + 1.0);
                 for &item in slots {
                     remaining_demand[item] = (remaining_demand[item] - weight).max(0.0);
@@ -465,7 +581,7 @@ impl Request {
             if let Some(selected) =
                 pick_best(target, &candidates[target], &reserved, &remaining_demand)
             {
-                set_reserved(&selected.1, &mut reserved, &mut owner_of, Some(target));
+                set_reserved(&selected.slots, &mut reserved, &mut owner_of, Some(target));
                 chosen[target] = Some(selected);
                 continue;
             }
@@ -473,9 +589,11 @@ impl Request {
             // 缓存候选全撞件，基于当前剩余池实时重算。
             match solve_for(target, &targets[target].1, &reserved) {
                 Ok(mapped) => {
-                    if let Some(selected) = pick_best(target, &mapped, &reserved, &remaining_demand)
+                    let plans = CandidatePool::from(mapped);
+                    cache[target].insert(reserved.clone().into_boxed_slice(), plans.clone());
+                    if let Some(selected) = pick_best(target, &plans, &reserved, &remaining_demand)
                     {
-                        set_reserved(&selected.1, &mut reserved, &mut owner_of, Some(target));
+                        set_reserved(&selected.slots, &mut reserved, &mut owner_of, Some(target));
                         chosen[target] = Some(selected);
                         continue;
                     }
@@ -484,7 +602,8 @@ impl Request {
                 Err(reason) => {
                     // 尝试单步让位救援：找到挡住当前英雄的单一已分配同层英雄，先放当前英雄再重算对方。
                     let mut rescued = false;
-                    for (cand_plan, cand_slots, cand_val) in candidates[target].iter().take(8) {
+                    for candidate in candidates[target].iter().take(8) {
+                        let cand_slots = &candidate.slots;
                         let mut blocker: Option<usize> = None;
                         let mut single = true;
                         for &item in cand_slots {
@@ -512,21 +631,31 @@ impl Request {
                         let Some(old_holder) = chosen[holder].take() else {
                             continue;
                         };
-                        set_reserved(&old_holder.1, &mut reserved, &mut owner_of, None);
+                        set_reserved(&old_holder.slots, &mut reserved, &mut owner_of, None);
                         set_reserved(cand_slots, &mut reserved, &mut owner_of, Some(target));
                         let retry = solve_for(holder, &targets[holder].1, &reserved)
                             .ok()
                             .and_then(|plans| plans.into_iter().next());
                         if let Some(new_holder) = retry {
-                            set_reserved(&new_holder.1, &mut reserved, &mut owner_of, Some(holder));
+                            set_reserved(
+                                &new_holder.slots,
+                                &mut reserved,
+                                &mut owner_of,
+                                Some(holder),
+                            );
                             chosen[holder] = Some(new_holder);
-                            chosen[target] = Some((cand_plan.clone(), *cand_slots, *cand_val));
+                            chosen[target] = Some(candidate.clone());
                             rescued = true;
                             break;
                         }
                         // 回滚尝试。
                         set_reserved(cand_slots, &mut reserved, &mut owner_of, None);
-                        set_reserved(&old_holder.1, &mut reserved, &mut owner_of, Some(holder));
+                        set_reserved(
+                            &old_holder.slots,
+                            &mut reserved,
+                            &mut owner_of,
+                            Some(holder),
+                        );
                         chosen[holder] = Some(old_holder);
                     }
                     if !rescued {
@@ -545,23 +674,18 @@ impl Request {
                     candidates[i]
                         .iter()
                         .take(10)
-                        .flat_map(|(_, slots, _)| slots.iter().copied())
+                        .flat_map(|Candidate { slots, .. }| slots.iter().copied())
                         .collect()
                 })
                 .collect();
 
-            // 缓存只活在本次联合搜索中。英雄下标固定了目标与实例，完整占用表区分每次换装。
-            let mut cache = HashMap::new();
-            let mut live_pool = |idx: usize, reserved: &[bool]| {
-                let key = (idx, Box::<[bool]>::from(reserved));
-                let plans = cache.entry(key).or_insert_with(|| {
-                    let mut goal = targets[idx].1.clone();
-                    goal.plan_limit = PLAN_LIMIT_MIN;
-                    std::rc::Rc::<[Candidate]>::from(
-                        solve_for(idx, &goal, reserved).unwrap_or_default(),
-                    )
-                });
-                std::rc::Rc::clone(plans)
+            let solve_live = |idx: usize, reserved: &[bool]| {
+                if reserved == initial_reserved {
+                    return candidates[idx].clone();
+                }
+                let mut goal = targets[idx].1.clone();
+                goal.plan_limit = PLAN_LIMIT_MIN;
+                solve_for(idx, &goal, reserved).unwrap_or_default()
             };
             for _round in 0..3 {
                 let mut improved = false;
@@ -571,21 +695,23 @@ impl Request {
                     let Some(cur) = chosen[i].take() else {
                         continue;
                     };
-                    if cur.2 >= peaks[i] * 0.999 {
+                    // 已达到探测到的最优组合时，本轮释放自身不会扩大初始装备池。
+                    if candidates[i]
+                        .first()
+                        .is_some_and(|top| top.slots == cur.slots)
+                    {
                         chosen[i] = Some(cur);
                         continue;
                     }
-                    set_reserved(&cur.1, &mut reserved, &mut owner_of, None);
+                    set_reserved(&cur.slots, &mut reserved, &mut owner_of, None);
                     let mut best = cur;
-                    if let Some(better) = candidates[i]
-                        .iter()
-                        .filter(|(_, s, v)| *v > best.2 + 1e-4 && disjoint_from(s, &reserved))
-                        .max_by(|a, b| a.2.total_cmp(&b.2))
-                    {
+                    if let Some(better) = candidates[i].iter().find(|entry| {
+                        entry.improves(&best) && disjoint_from(&entry.slots, &reserved)
+                    }) {
                         best = better.clone();
                         improved = true;
                     }
-                    set_reserved(&best.1, &mut reserved, &mut owner_of, Some(i));
+                    set_reserved(&best.slots, &mut reserved, &mut owner_of, Some(i));
                     chosen[i] = Some(best);
                 }
 
@@ -593,17 +719,17 @@ impl Request {
                 let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
                 for pos_a in 0..assigned_indices.len() {
                     let i = assigned_indices[pos_a];
-                    let ratio_i = chosen[i].as_ref().unwrap().2 / peaks[i];
+                    let ratio_i = chosen[i].as_ref().unwrap().value / peaks[i];
                     for &j in &assigned_indices[pos_a + 1..] {
                         if tiers[i] != tiers[j] {
                             continue;
                         }
-                        let ratio_j = chosen[j].as_ref().unwrap().2 / peaks[j];
+                        let ratio_j = chosen[j].as_ref().unwrap().value / peaks[j];
                         if ratio_i >= 0.995 && ratio_j >= 0.995 {
                             continue;
                         }
-                        let cur_i = &chosen[i].as_ref().unwrap().1;
-                        let cur_j = &chosen[j].as_ref().unwrap().1;
+                        let cur_i = &chosen[i].as_ref().unwrap().slots;
+                        let cur_j = &chosen[j].as_ref().unwrap().slots;
                         let contends = cur_j.iter().any(|item| top_items[i].contains(item))
                             || cur_i.iter().any(|item| top_items[j].contains(item))
                             || top_items[i].iter().any(|item| top_items[j].contains(item));
@@ -616,94 +742,200 @@ impl Request {
                 pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
                 pairs.truncate(24);
 
-                for (i, j, _) in pairs {
-                    let Some(old_i) = chosen[i].take() else {
-                        continue;
-                    };
-                    let Some(old_j) = chosen[j].take() else {
-                        chosen[i] = Some(old_i);
-                        continue;
-                    };
-                    let cur_obj =
-                        weights[i] * (old_i.2 / peaks[i]) + weights[j] * (old_j.2 / peaks[j]);
-                    set_reserved(&old_i.1, &mut reserved, &mut owner_of, None);
-                    set_reserved(&old_j.1, &mut reserved, &mut owner_of, None);
-
-                    let mut collect_pool = |idx: usize, current: &Candidate| {
-                        let mut pool: Vec<_> = candidates[idx]
-                            .iter()
-                            .filter(|(_, s, _)| disjoint_from(s, &reserved))
-                            .take(10)
-                            .cloned()
-                            .collect();
-                        if pool.len() < 4 {
-                            for plan in live_pool(idx, &reserved).iter() {
-                                if !pool.iter().any(|entry| entry.1 == plan.1) {
-                                    pool.push(plan.clone());
+                // 同组并行试算，按原顺序决定是否换装。前一对换装后完整占用键不再
+                // 匹配的候选会重新计算。第二轮使用第一轮实际最优解预取，不猜测首选。
+                for group in pairs.chunks(workers) {
+                    if group.len() > 1 {
+                        let mut pending = HashSet::new();
+                        let mut inputs = Vec::new();
+                        for &(i, j, _) in group {
+                            let mut free = reserved.clone();
+                            for idx in [i, j] {
+                                for &slot in &chosen[idx].as_ref().unwrap().slots {
+                                    free[slot] = false;
                                 }
                             }
-                        }
-                        pool.sort_by(|a, b| b.2.total_cmp(&a.2));
-                        pool.truncate(10);
-                        if !pool.iter().any(|entry| entry.1 == current.1) {
-                            pool.push(current.clone());
-                        }
-                        pool
-                    };
-                    let pool_i = collect_pool(i, &old_i);
-                    let pool_j = collect_pool(j, &old_j);
-
-                    let mut best_obj = cur_obj;
-                    let mut best_pair = None;
-                    let mut consider = |a: &Candidate, b: &Candidate| {
-                        let obj = weights[i] * (a.2 / peaks[i]) + weights[j] * (b.2 / peaks[j]);
-                        if obj > best_obj + 1e-4 && disjoint_pair(&a.1, &b.1) {
-                            best_obj = obj;
-                            best_pair = Some((a.clone(), b.clone()));
-                        }
-                    };
-                    for a in &pool_i {
-                        for b in &pool_j {
-                            consider(a, b);
-                        }
-                    }
-
-                    // 分别固定一方最优方案，另一方在剩余装备中重算；两次均比较同一团队目标。
-                    for (fixed, other, top) in [(i, j, &pool_i[0]), (j, i, &pool_j[0])] {
-                        set_reserved(&top.1, &mut reserved, &mut owner_of, Some(fixed));
-                        for alternative in live_pool(other, &reserved).iter() {
-                            if fixed == i {
-                                consider(top, alternative);
-                            } else {
-                                consider(alternative, top);
+                            for (idx, other) in [(i, j), (j, i)] {
+                                let mut available = candidates[idx]
+                                    .iter()
+                                    .filter(|c| disjoint_from(&c.slots, &free));
+                                let top = available.next();
+                                let refresh = available.nth(2).is_none();
+                                if refresh && !cache[idx].contains_key(free.as_slice()) {
+                                    pending.insert((idx, free.clone()));
+                                }
+                                inputs.push((idx, other, free.clone(), top, refresh));
                             }
                         }
-                        set_reserved(&top.1, &mut reserved, &mut owner_of, None);
+                        prefetch(&mut cache, pending, workers, &solve_live);
+                        let mut pending = HashSet::new();
+                        for (idx, other, mut mask, top, refresh) in inputs {
+                            let live = if refresh {
+                                cache[idx][mask.as_slice()].first()
+                            } else {
+                                None
+                            };
+                            let best = top
+                                .into_iter()
+                                .chain(live)
+                                .min_by(|a, b| Candidate::compare(a, b))
+                                .unwrap_or_else(|| chosen[idx].as_ref().unwrap());
+                            for &slot in &best.slots {
+                                mask[slot] = true;
+                            }
+                            if !cache[other].contains_key(mask.as_slice()) {
+                                pending.insert((other, mask));
+                            }
+                        }
+                        prefetch(&mut cache, pending, workers, &solve_live);
                     }
-                    if let Some((new_i, new_j)) = best_pair {
-                        set_reserved(&new_i.1, &mut reserved, &mut owner_of, Some(i));
-                        set_reserved(&new_j.1, &mut reserved, &mut owner_of, Some(j));
-                        chosen[i] = Some(new_i);
-                        chosen[j] = Some(new_j);
-                        improved = true;
-                    } else {
-                        set_reserved(&old_i.1, &mut reserved, &mut owner_of, Some(i));
-                        set_reserved(&old_j.1, &mut reserved, &mut owner_of, Some(j));
-                        chosen[i] = Some(old_i);
-                        chosen[j] = Some(old_j);
+                    let mut live_pool = |idx: usize, mask: &[bool]| {
+                        if let Some(plans) = cache[idx].get(mask) {
+                            return plans.clone();
+                        }
+                        let plans = CandidatePool::from(solve_live(idx, mask));
+                        cache[idx].insert(mask.into(), plans.clone());
+                        plans
+                    };
+                    for &(i, j, _) in group {
+                        let Some(old_i) = chosen[i].take() else {
+                            continue;
+                        };
+                        let Some(old_j) = chosen[j].take() else {
+                            chosen[i] = Some(old_i);
+                            continue;
+                        };
+                        let cur_obj = weights[i] * (old_i.value / peaks[i])
+                            + weights[j] * (old_j.value / peaks[j]);
+                        set_reserved(&old_i.slots, &mut reserved, &mut owner_of, None);
+                        set_reserved(&old_j.slots, &mut reserved, &mut owner_of, None);
+
+                        let mut collect_pool = |idx: usize, current: &Candidate| {
+                            let mut pool: Vec<_> = candidates[idx]
+                                .iter()
+                                .filter(|entry| disjoint_from(&entry.slots, &reserved))
+                                .take(10)
+                                .cloned()
+                                .collect();
+                            if pool.len() < 4 {
+                                for plan in live_pool(idx, &reserved).iter() {
+                                    if !pool.iter().any(|entry| entry.slots == plan.slots) {
+                                        pool.push(plan.clone());
+                                    }
+                                }
+                            }
+                            pool.sort_by(Candidate::compare);
+                            pool.truncate(10);
+                            if !pool.iter().any(|entry| entry.slots == current.slots) {
+                                pool.push(current.clone());
+                            }
+                            pool
+                        };
+                        let pool_i = collect_pool(i, &old_i);
+                        let pool_j = collect_pool(j, &old_j);
+
+                        let mut best_obj = cur_obj;
+                        let mut best_waste = old_i.waste + old_j.waste;
+                        let mut best_pair = None;
+                        let mut consider = |a: &Candidate, b: &Candidate| {
+                            let obj = weights[i] * (a.value / peaks[i])
+                                + weights[j] * (b.value / peaks[j]);
+                            let waste = a.waste + b.waste;
+                            if (obj > best_obj + 1e-4
+                                || (obj >= best_obj - 1e-9 && waste + 1e-4 < best_waste))
+                                && disjoint_pair(&a.slots, &b.slots)
+                            {
+                                best_waste = waste;
+                                best_obj = obj;
+                                best_pair = Some((a.clone(), b.clone()));
+                            }
+                        };
+                        for a in &pool_i {
+                            for b in &pool_j {
+                                consider(a, b);
+                            }
+                        }
+
+                        // 分别固定一方最优方案，另一方在剩余装备中重算；两次均比较同一团队目标。
+                        for (fixed, other, top) in [(i, j, &pool_i[0]), (j, i, &pool_j[0])] {
+                            set_reserved(&top.slots, &mut reserved, &mut owner_of, Some(fixed));
+                            for alternative in live_pool(other, &reserved).iter() {
+                                if fixed == i {
+                                    consider(top, alternative);
+                                } else {
+                                    consider(alternative, top);
+                                }
+                            }
+                            set_reserved(&top.slots, &mut reserved, &mut owner_of, None);
+                        }
+                        if let Some((new_i, new_j)) = best_pair {
+                            set_reserved(&new_i.slots, &mut reserved, &mut owner_of, Some(i));
+                            set_reserved(&new_j.slots, &mut reserved, &mut owner_of, Some(j));
+                            chosen[i] = Some(new_i);
+                            chosen[j] = Some(new_j);
+                            improved = true;
+                        } else {
+                            set_reserved(&old_i.slots, &mut reserved, &mut owner_of, Some(i));
+                            set_reserved(&old_j.slots, &mut reserved, &mut owner_of, Some(j));
+                            chosen[i] = Some(old_i);
+                            chosen[j] = Some(old_j);
+                        }
                     }
                 }
-
                 if !improved {
                     break;
                 }
             }
         }
 
+        drop(cache);
+        drop(candidates);
+        // 收尾时固定其余五件逐槽精搜，补回束搜索剪掉的散件。只接受目标不降、
+        // 浪费不增的替换；不拿走其他人的装备，沿用原求解器的所有硬约束。
+        for &idx in &assigned_indices {
+            let current = chosen[idx].as_mut().unwrap();
+            if !current.plan.approximate {
+                continue;
+            }
+            let mut goal = targets[idx].1.clone();
+            goal.plan_limit = PLAN_LIMIT_MIN;
+            let mut mask = vec![true; working.items.len()];
+            for slot in 0..6 {
+                for (i, piece) in working.items.iter().enumerate() {
+                    mask[i] = piece.slot != slot || reserved[i];
+                }
+                for &i in &current.slots {
+                    mask[i] = false;
+                }
+                let Ok(options) = solve_for(idx, &goal, &mask) else {
+                    continue;
+                };
+                if let Some(mut next) = options.into_iter().find(|entry| {
+                    entry.improves(current)
+                        && entry.waste <= current.waste
+                        && entry.plan.combination() == current.plan.combination()
+                }) {
+                    reserved[current.slots[slot]] = false;
+                    reserved[next.slots[slot]] = true;
+                    std::sync::Arc::make_mut(&mut next.plan).approximate = true;
+                    *current = next;
+                }
+            }
+        }
         // 按原始请求顺序输出分配结果，并在混合池模式下还原每件装备的原始归属供预览对比。
         for index in 0..count {
             let (hero, goal, _) = &targets[index];
-            if let Some((mut plan, slots, _)) = chosen[index].take() {
+            if locked_flags[index]
+                && let Some(locked_plan) = self.locked_plans.get(&hero.id)
+            {
+                report.assigned.push(Assignment {
+                    hero: hero.id.clone(),
+                    instance: hero.instance.clone(),
+                    goal: goal.clone(),
+                    plan: locked_plan.clone(),
+                });
+            } else if let Some(Candidate { plan, slots, .. }) = chosen[index].take() {
+                let mut plan = std::sync::Arc::unwrap_or_clone(plan);
                 if pooled_mode {
                     for (piece, orig) in plan.pieces.iter_mut().zip(slots) {
                         piece.owner.clone_from(&inventory.items[orig].owner);
@@ -720,5 +952,265 @@ impl Request {
             }
         }
         Ok(report)
+    }
+}
+
+/// 在批量配装的精调弹层内，排除其余在批英雄（及锁定结果）已占用的装备，单独为目标英雄重新求解最优方案。
+pub fn solve_single_in_batch(
+    inventory: &Inventory,
+    hero: &Hero,
+    goal: &Goal,
+    batch_heroes: &[Hero],
+    reserved_ids: &HashSet<String>,
+    pool_selected: bool,
+) -> Result<Build, String> {
+    if inventory
+        .worn
+        .iter()
+        .filter(|entry| entry.matches(hero))
+        .take(2)
+        .count()
+        > 1
+    {
+        return Err("存在多个同名实例".into());
+    }
+    let pooled = if pool_selected {
+        let mut cloned = inventory.clone();
+        let mut poolable: Vec<(&Hero, Option<&Worn>)> = Vec::with_capacity(batch_heroes.len() + 1);
+        poolable.push((hero, Worn::for_hero(&inventory.worn, hero)));
+        for h in batch_heroes {
+            if h.id == hero.id && h.instance == hero.instance {
+                continue;
+            }
+            if inventory
+                .worn
+                .iter()
+                .filter(|entry| entry.matches(h))
+                .take(2)
+                .count()
+                <= 1
+            {
+                poolable.push((h, Worn::for_hero(&inventory.worn, h)));
+            }
+        }
+        for piece in &mut cloned.items {
+            if !piece.owner.is_empty()
+                && !reserved_ids.contains(&piece.id)
+                && poolable
+                    .iter()
+                    .any(|(h, rec)| solver::owned_by(piece, h, *rec))
+            {
+                piece.owner.clear();
+            }
+        }
+        Some(cloned)
+    } else {
+        None
+    };
+    let working = pooled.as_ref().unwrap_or(inventory);
+    let reserved: Vec<bool> = working
+        .items
+        .iter()
+        .map(|piece| reserved_ids.contains(&piece.id))
+        .collect();
+    let mut effective_goal = goal.clone();
+    effective_goal.only_current = !pool_selected && !effective_goal.include_equipped;
+    let plans = solver::solve_available(working, hero, &effective_goal, &reserved)?;
+    if plans.is_empty() {
+        return Err("无可用方案".into());
+    }
+    // 与 Request::run 保持一致的排序契约：按目标值降序、浪费点数升序挑选最优方案。
+    let formula = effective_goal
+        .damage_skill
+        .and_then(|n| effective_goal.formula(inventory, hero, n));
+    let useful = effective_goal.effective_attributes(hero);
+    let indices: HashMap<&str, usize> = working
+        .items
+        .iter()
+        .enumerate()
+        .map(|(idx, piece)| (piece.id.as_str(), idx))
+        .collect();
+    let preview = effective_goal
+        .assume_reforge
+        .then(|| solver::ReforgePreview::new(working));
+    let projected = preview.as_ref().map(|p| p.items(working));
+    let original: Vec<_> = working.items.iter().collect();
+    let items = projected.as_ref().unwrap_or(&original);
+    let mut best: Option<(Build, f64, f64)> = None;
+    for plan in plans {
+        let value = formula.map_or(plan.score, |f| f.estimate(&plan));
+        let waste = map_indices(&plan, &indices).map_or(f64::INFINITY, |slots| {
+            plan.wasted_points(&useful, slots.map(|i| items[i]))
+        });
+        let better = best.as_ref().is_none_or(|(_, bv, bw)| {
+            value
+                .total_cmp(bv)
+                .reverse()
+                .then_with(|| waste.total_cmp(bw))
+                .is_lt()
+        });
+        if better {
+            best = Some((plan, value, waste));
+        }
+    }
+    let Some((mut plan, _, _)) = best else {
+        return Err("无可用方案".into());
+    };
+    if pool_selected {
+        let orig_owners: HashMap<&str, &str> = inventory
+            .items
+            .iter()
+            .map(|p| (p.id.as_str(), p.owner.as_str()))
+            .collect();
+        for piece in &mut plan.pieces {
+            if let Some(&owner) = orig_owners.get(piece.id.as_str()) {
+                piece.owner = owner.to_owned();
+            }
+        }
+    }
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 通过 E7_BENCH_INVENTORY 显式提供本地快照，不回写配置或装备。
+    #[test]
+    #[ignore = "需要本地库存快照"]
+    fn real_inventory_benchmark() {
+        use std::time::Instant;
+        let path = std::path::PathBuf::from(std::env::var_os("E7_BENCH_INVENTORY").unwrap());
+        let inventory = Inventory::load(&path).unwrap();
+        let catalog = Catalog::embedded().unwrap();
+        let prefs = prefs::HeroPrefStore::load_from(path.with_file_name("hero-prefs.json"));
+        let mut ids = imported(&catalog, &inventory);
+        ids.retain(|id| {
+            let hero = &catalog.heroes[id];
+            let record = Worn::for_hero(&inventory.worn, hero);
+            Worn::instances(&inventory.worn, hero).count() == 1
+                && inventory
+                    .items
+                    .iter()
+                    .filter(|p| solver::owned_by(p, hero, record))
+                    .take(6)
+                    .count()
+                    == 6
+        });
+        ids.sort();
+        let sizes = std::env::var("E7_BENCH_SIZES").unwrap_or_else(|_| "4,12".into());
+        let repeats = std::env::var("E7_BENCH_RUNS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(3usize);
+        eprintln!(
+            "items={} equipped={} threads={:?}",
+            inventory.items.len(),
+            ids.len(),
+            std::thread::available_parallelism()
+        );
+        for n in sizes.split(',').map(|n| n.parse::<usize>().unwrap()) {
+            assert!(n > 0 && ids.len() >= n);
+            let mut request = Request {
+                scope: Scope::Listed,
+                pool_selected: true,
+                respect_goal_flags: true,
+                strict: false,
+                priority: ids[..n].to_vec(),
+                ..Default::default()
+            };
+            for id in &request.priority {
+                let key = prefs::HeroPrefStore::key(inventory.key(), id, None);
+                let mut goal = prefs.get(&key).cloned().unwrap_or_default().to_goal(0);
+                if std::env::var_os("E7_BENCH_BORROW").is_some() {
+                    goal.include_equipped = true;
+                    goal.assume_reforge = true;
+                }
+                request.goals.insert(id.clone(), goal);
+            }
+            let mut previous = None;
+            assert!(repeats > 0);
+            for _ in 0..repeats {
+                let start = Instant::now();
+                let report = request.run(&catalog, &inventory).unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(report.assigned.len() + report.skipped.len(), n);
+                let mut used = HashSet::new();
+                let mut waste = 0.;
+                let mut scores = Vec::new();
+                let mut owners = HashSet::new();
+                for a in &report.assigned {
+                    assert!(owners.insert(&a.hero) && request.priority.contains(&a.hero));
+                    let hero = &catalog.heroes[&a.hero];
+                    let plan = &a.plan;
+                    assert_eq!(plan.pieces.len(), 6);
+                    for attr in 0..9 {
+                        let raw = plan.stats[attr] + plan.overflow.amount(attr);
+                        assert!(raw + 1e-4 >= a.goal.minimum[attr]);
+                        assert!(a.goal.maximum[attr].is_none_or(|max| raw <= max + 1e-4));
+                    }
+                    for (slot, piece) in plan.pieces.iter().enumerate() {
+                        assert_eq!(slot, piece.slot);
+                        assert!(used.insert(&piece.id));
+                    }
+                    let projected: Vec<_> = plan
+                        .pieces
+                        .iter()
+                        .map(|p| {
+                            if a.goal.assume_reforge {
+                                p.reforged_preview()
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    waste += plan.wasted_points(
+                        &a.goal.effective_attributes(hero),
+                        std::array::from_fn(|i| projected[i].as_ref().unwrap_or(&plan.pieces[i])),
+                    );
+                    scores.push(plan.score);
+                }
+                eprintln!(
+                    "n={n} ms={:.2} assigned={} score={:.3} waste={waste:.3} individual={scores:.2?}",
+                    elapsed.as_secs_f64() * 1000.,
+                    scores.len(),
+                    scores.iter().sum::<f64>()
+                );
+                let snapshot = serde_json::to_vec(&report).unwrap();
+                if let Some(prior) = previous.replace(snapshot) {
+                    assert!(previous.as_ref() == Some(&prior));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equal_objectives_prefer_less_waste_without_trading_damage() {
+        let plan = std::sync::Arc::new(Build {
+            accessories: Default::default(),
+            imprint: None,
+            stats: [0.; 9],
+            overflow: Default::default(),
+            score: 0.,
+            score_detail: String::new(),
+            sets: vec![],
+            pieces: vec![],
+            approximate: false,
+        });
+        let candidate = |value, waste| Candidate {
+            plan: plan.clone(),
+            slots: [0; 6],
+            value,
+            waste,
+        };
+        let mut choices = [
+            candidate(100., 20.),
+            candidate(99., 0.),
+            candidate(100., 4.),
+        ];
+        choices.sort_by(Candidate::compare);
+        assert_eq!(choices[0].waste, 4.);
+        assert!(choices[0].improves(&choices[1]));
+        assert!(!choices[2].improves(&choices[0]));
     }
 }

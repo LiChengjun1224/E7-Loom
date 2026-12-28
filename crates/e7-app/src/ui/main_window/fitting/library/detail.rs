@@ -75,9 +75,9 @@ impl ShopBotApp {
                 can_equip,
                 state.hero_instance.as_deref(),
             ),
-            1 => gear_detail(data, catalog, index),
+            1 => gear_detail(data, catalog, index, &state.reforge_preview),
             2 => artifact_detail(data, catalog, index),
-            _ => plan_detail(data, catalog, index),
+            _ => plan_detail(data, catalog, index, &state.reforge_preview),
         };
         let detail = motion::change((index, &state.hero_instance), 0, detail);
         let mut right = column![detail].spacing(10).width(Length::Fill);
@@ -111,7 +111,7 @@ impl ShopBotApp {
                     .push(action_button(
                         "取消",
                         message(Command::AskDeletePlan(None)),
-                        ButtonKind::Ghost,
+                        ButtonKind::Secondary,
                     ))
                     .push(action_button(
                         "确认删除",
@@ -305,13 +305,14 @@ fn hero_detail(
     let equipped = gear::skills::exclusive(&hero, data.inventory.as_deref());
     let columns = row![]
         .extend((1..=3).map(|slot| skills::detail(&hero, slot, equipped)))
-        .spacing(18)
-        .padding(iced::Padding::new(0.).right(12));
+        .spacing(18);
     column![
         heading,
         separator(),
         scrollable(columns)
-            .direction(slim_scroll())
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::hidden(),
+            ))
             .height(Length::Fill)
     ]
     .spacing(10)
@@ -319,7 +320,12 @@ fn hero_detail(
     .into()
 }
 
-fn plan_detail(data: &Snapshot, catalog: &Catalog, index: usize) -> Element<'static, Message> {
+fn plan_detail(
+    data: &Snapshot,
+    catalog: &Catalog,
+    index: usize,
+    reforge_preview: &std::collections::HashSet<String>,
+) -> Element<'static, Message> {
     let plan = &data.plans[index];
     let record = description(data, catalog, 3, index);
     let unit = catalog.heroes.get(&plan.hero).cloned().map(|mut hero| {
@@ -336,7 +342,7 @@ fn plan_detail(data: &Snapshot, catalog: &Catalog, index: usize) -> Element<'sta
             .size(22)
             .font(title_font())
             .line_height(1.15)
-            .wrapping(iced::widget::text::Wrapping::Word)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
     ]
     .spacing(4);
     if let Some(hero) = hero {
@@ -372,6 +378,7 @@ fn plan_detail(data: &Snapshot, catalog: &Catalog, index: usize) -> Element<'sta
 
     let mut accessories: Option<Element<'static, Message>> = None;
     let mut imprint: Option<Imprint> = None;
+    let mut resolved_goal: Option<Goal> = None;
     if let (Some(hero), Some(inventory)) = (hero, inventory) {
         let goal = plan
             .goal
@@ -383,20 +390,12 @@ fn plan_detail(data: &Snapshot, catalog: &Catalog, index: usize) -> Element<'sta
             has_exclusive.then(|| plan_exclusive_card(hero, inventory, resolved.as_ref())),
         ));
         imprint = goal.selected_imprint(hero, Some(inventory));
+        resolved_goal = Some(goal);
     }
     if let Some(hero) = hero {
         left = left.push(plan_imprint_row(imprint));
         left = left.push(plan_skill_row(hero, inventory));
     }
-    if let Some(panel) = plan.stats {
-        left = left.push(plan_stat_list(panel, plan.overflow));
-    }
-    let accessories = accessories.unwrap_or_else(|| {
-        accessory_pair(
-            accessory_card("神器", None, "未佩戴".into(), None, Vec::new()),
-            has_exclusive.then(exclusive_placeholder),
-        )
-    });
     let pieces: [Option<&gear::Piece>; 6] = std::array::from_fn(|slot| {
         let position = data.indices.get(&plan.pieces[slot])?;
         data.inventory
@@ -404,6 +403,45 @@ fn plan_detail(data: &Snapshot, catalog: &Catalog, index: usize) -> Element<'sta
             .items
             .get(*position)
             .filter(|piece| piece.slot == slot)
+    });
+    let any_reforged = pieces
+        .iter()
+        .flatten()
+        .any(|piece| piece.can_reforge_preview() && reforge_preview.contains(&piece.id));
+    let preview_pieces: Vec<gear::Piece> = if any_reforged {
+        pieces
+            .iter()
+            .flatten()
+            .map(|piece| {
+                if reforge_preview.contains(&piece.id)
+                    && let Some(projected) = piece.reforged_preview()
+                {
+                    projected
+                } else {
+                    (*piece).clone()
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (panel_stats, panel_overflow) = if any_reforged
+        && plan.stats.is_some()
+        && let (Some(hero), Some(goal)) = (hero, resolved_goal.as_ref())
+        && let Ok((stats, overflow)) = goal.preview_panel(hero, inventory, &preview_pieces)
+    {
+        (Some(stats), overflow)
+    } else {
+        (plan.stats, plan.overflow)
+    };
+    if let Some(panel) = panel_stats {
+        left = left.push(plan_stat_list(panel, panel_overflow));
+    }
+    let accessories = accessories.unwrap_or_else(|| {
+        accessory_pair(
+            accessory_card("神器", None, "未佩戴".into(), None, Vec::new()),
+            has_exclusive.then(exclusive_placeholder),
+        )
     });
     let mut sets = row![text("生效套装").size(13).color(epic::MUTED)]
         .spacing(6)
@@ -418,16 +456,23 @@ fn plan_detail(data: &Snapshot, catalog: &Catalog, index: usize) -> Element<'sta
             .push(text(SETS[set].1).size(13));
     }
     if pieces.iter().all(Option::is_some) {
-        let total = pieces
-            .iter()
-            .flatten()
-            .map(|piece| piece.equipment_score())
-            .sum::<u32>();
+        let total: u32 = if any_reforged {
+            preview_pieces
+                .iter()
+                .map(gear::Piece::equipment_score)
+                .sum()
+        } else {
+            pieces
+                .iter()
+                .flatten()
+                .map(|piece| piece.equipment_score())
+                .sum()
+        };
         sets = sets.push(Space::new().width(Length::Fill)).push(
             text(format!("均分 {:.1}", f64::from(total) / 6.))
                 .size(14)
                 .font(title_font())
-                .color(AMBER),
+                .color(if any_reforged { epic::GOLD } else { AMBER }),
         );
     }
     let mut equipment = column![accessories, separator(), sets]
@@ -435,7 +480,20 @@ fn plan_detail(data: &Snapshot, catalog: &Catalog, index: usize) -> Element<'sta
         .width(Length::Fill);
     let cell = |slot: usize| -> Element<'static, Message> {
         match pieces[slot] {
-            Some(piece) => piece_card(piece, data.inventory.as_deref(), catalog, false),
+            Some(piece) => {
+                let can_reforge = piece.can_reforge_preview();
+                let active = can_reforge && reforge_preview.contains(&piece.id);
+                let toggle =
+                    can_reforge.then(|| message(Command::ToggleReforgePreview(piece.id.clone())));
+                piece_card_interactive(
+                    piece,
+                    data.inventory.as_deref(),
+                    catalog,
+                    false,
+                    active,
+                    toggle,
+                )
+            }
             None => container(text(format!("{} · 未佩戴", SLOTS[slot])).color(epic::MUTED))
                 .center(Length::Fill)
                 .into(),
@@ -702,6 +760,7 @@ pub(super) fn plan_stat_list(
         let line: Element<'static, Message> = if matches!(index, 4 | 5 | 8) && excess > 0. {
             let hint = panel_hint(index, stats[index], excess);
             tooltip(line, text(hint).size(12), tooltip::Position::Top)
+                .delay(epic::TIP_DETAIL)
                 .padding(6)
                 .style(epic::well_style)
                 .into()
@@ -713,10 +772,22 @@ pub(super) fn plan_stat_list(
     list.into()
 }
 
-fn gear_detail(data: &Snapshot, catalog: &Catalog, index: usize) -> Element<'static, Message> {
+fn gear_detail(
+    data: &Snapshot,
+    catalog: &Catalog,
+    index: usize,
+    reforge_preview: &std::collections::HashSet<String>,
+) -> Element<'static, Message> {
     let inventory = data.inventory.as_ref().unwrap();
     let piece = &inventory.items[index];
     let record = description(data, catalog, 1, index);
+    let projected = if piece.reforge.is_some() && reforge_preview.contains(&piece.id) {
+        piece.reforged_preview()
+    } else {
+        None
+    };
+    let shown = projected.as_ref().unwrap_or(piece);
+    let previewing = projected.is_some();
     let owner = Worn::wearer(&inventory.worn, catalog, piece);
     let (quality, quality_color) = match piece.grade {
         5 => ("传说", epic::RED),
@@ -725,6 +796,53 @@ fn gear_detail(data: &Snapshot, catalog: &Catalog, index: usize) -> Element<'sta
         2 => ("精良", epic::GREEN),
         _ => ("普通", epic::TEXT),
     };
+    let score_display: Element<'static, Message> = if piece.can_reforge_preview() {
+        let label = text(format!("{} 分 ↑", shown.equipment_score()))
+            .size(18)
+            .font(title_font())
+            .color(if previewing { epic::GOLD } else { AMBER });
+        reforge_score(
+            piece,
+            previewing,
+            button(label)
+                .padding([2, 6])
+                .on_press(message(Command::ToggleReforgePreview(piece.id.clone())))
+                .style(move |_, status| {
+                    let hovered =
+                        matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: if previewing {
+                            Some(
+                                epic::GOLD
+                                    .scale_alpha(if hovered { 0.22 } else { 0.14 })
+                                    .into(),
+                            )
+                        } else if hovered {
+                            Some(epic::SURFACE_HI.into())
+                        } else {
+                            None
+                        },
+                        border: iced::Border {
+                            width: if previewing || hovered { 1. } else { 0. },
+                            color: if previewing {
+                                epic::GOLD.scale_alpha(0.6)
+                            } else {
+                                AMBER.scale_alpha(0.45)
+                            },
+                            radius: 6.into(),
+                        },
+                        text_color: if previewing { epic::GOLD } else { AMBER },
+                        ..Default::default()
+                    }
+                }),
+        )
+    } else {
+        text(record.value.clone())
+            .size(19)
+            .font(title_font())
+            .color(epic::GOLD)
+            .into()
+    };
     let header = row![
         record.image(58),
         column![
@@ -732,9 +850,9 @@ fn gear_detail(data: &Snapshot, catalog: &Catalog, index: usize) -> Element<'sta
             row![
                 icon(20 + piece.set, 16),
                 text(SETS[piece.set].1).size(12).color(epic::MUTED),
-                text(format!("Lv.{}", piece.level))
+                text(format!("Lv.{}", shown.level))
                     .size(12)
-                    .color(epic::MUTED),
+                    .color(if previewing { epic::GOLD } else { epic::MUTED }),
                 text(format!("+{}", piece.enhance)).size(12).color(AMBER)
             ]
             .align_y(Center)
@@ -751,19 +869,29 @@ fn gear_detail(data: &Snapshot, catalog: &Catalog, index: usize) -> Element<'sta
         ]
         .spacing(2)
         .width(Length::Fill),
-        text(record.value)
-            .size(19)
-            .font(title_font())
-            .color(epic::GOLD)
+        score_display
     ]
     .spacing(9)
     .align_y(Center);
-    let mut info = column![header, separator(), gear_stat(&piece.main, piece.mods, 0)].spacing(7);
-    for (pair_index, pair) in piece.subs.chunks(2).enumerate() {
+    let main_boosted = previewing && shown.main.amount > piece.main.amount + 1e-4;
+    let mut info = column![
+        header,
+        separator(),
+        gear_stat(&shown.main, piece.mods, 0, main_boosted)
+    ]
+    .spacing(7);
+    for (pair_index, pair) in shown.subs.chunks(2).enumerate() {
         let mut line = row![].spacing(14);
         for (offset, stat) in pair.iter().enumerate() {
-            let row = pair_index * 2 + offset + 1;
-            line = line.push(container(gear_stat(stat, piece.mods, row)).width(Length::Fill));
+            let sub_idx = pair_index * 2 + offset;
+            let row = sub_idx + 1;
+            let boosted = previewing
+                && piece
+                    .subs
+                    .get(sub_idx)
+                    .is_some_and(|orig| stat.amount > orig.amount + 1e-4);
+            line =
+                line.push(container(gear_stat(stat, piece.mods, row, boosted)).width(Length::Fill));
         }
         info = info.push(line);
     }
@@ -790,15 +918,25 @@ fn gear_detail(data: &Snapshot, catalog: &Catalog, index: usize) -> Element<'sta
             .push(text(format!("#{}", piece.id)).size(12).color(epic::SUBTLE))
             .width(Length::Fill),
     )
-    .direction(scrollable::Direction::Vertical(slim_scrollbar()))
-    .style(epic::scrollable_style)
+    .direction(scrollable::Direction::Vertical(
+        scrollable::Scrollbar::hidden(),
+    ))
     .height(Length::Shrink)
     .into()
 }
 
-fn gear_stat(stat: &gear::GearStat, mods: u8, row: usize) -> Element<'static, Message> {
+fn gear_stat(
+    stat: &gear::GearStat,
+    mods: u8,
+    row: usize,
+    boosted: bool,
+) -> Element<'static, Message> {
     let main = row == 0;
-    let normal = if main { epic::GOLD } else { epic::TEXT };
+    let normal = if main || boosted {
+        epic::GOLD
+    } else {
+        epic::TEXT
+    };
 
     row![
         stat_icon(stat.index, if main { 19 } else { 16 }),
@@ -871,10 +1009,7 @@ fn artifact_detail(data: &Snapshot, catalog: &Catalog, index: usize) -> Element<
         );
     }
     labels = labels.push(text("佩戴者").size(13).color(epic::MUTED));
-    let mut rows = column![]
-        .spacing(5)
-        .width(Length::Fill)
-        .padding(iced::Padding::new(0.).right(12));
+    let mut rows = column![].spacing(5).width(Length::Fill);
     for (i, copy) in copies.into_iter().enumerate() {
         if i > 0 {
             rows = rows.push(separator());
@@ -929,10 +1064,11 @@ fn artifact_detail(data: &Snapshot, catalog: &Catalog, index: usize) -> Element<
     column![
         header,
         separator(),
-        container(labels).padding(iced::Padding::new(0.).left(6.).right(18.)),
+        container(labels).padding(iced::Padding::new(0.).left(6.).right(6.)),
         scrollable(rows)
-            .direction(slim_scroll())
-            .style(epic::scrollable_style)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::hidden(),
+            ))
             .height(Length::Fill)
     ]
     .spacing(10)

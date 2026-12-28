@@ -374,7 +374,7 @@ fn tag_picker_fits_small_window_and_last_preference_is_clickable() {
     }
     let help = panel.child(0).child(0).child(2).bounds();
     let mut scratch = Vec::new();
-    let mut mouse = |pos: iced::Point| {
+    let mut mouse = |pos: iced::Point, delay: Option<Duration>| {
         control.as_widget_mut().update(
             &mut tree,
             &iced::Event::Mouse(Mouse::CursorMoved { position: pos }),
@@ -385,13 +385,27 @@ fn tag_picker_fits_small_window_and_last_preference_is_clickable() {
             &mut Shell::new(&mut scratch),
             &viewport,
         );
+        if let Some(d) = delay {
+            std::thread::sleep(d + Duration::from_millis(25));
+            control.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Window(window::Event::RedrawRequested(Instant::now())),
+                panel,
+                Cursor::Available(pos),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut scratch),
+                &viewport,
+            );
+        }
         control
             .as_widget_mut()
             .overlay(&mut tree, panel, &renderer, &viewport, iced::Vector::ZERO)
             .is_some()
     };
-    assert!(mouse(help.center()));
-    assert!(!mouse(last.center()));
+    assert!(!mouse(help.center(), None));
+    assert!(mouse(help.center(), Some(epic::TIP_PREVIEW)));
+    assert!(!mouse(last.center(), Some(epic::TIP_PREVIEW)));
     assert!(
         last.height >= 22.
             && last.y + last.height <= size.height
@@ -429,7 +443,7 @@ fn icon_popup_anchors_selects_and_closes() {
     renderer.reset(viewport);
     let builds = std::cell::Cell::new(0);
     let mut control = Element::new(Popup::new(
-        popup_trigger(None, "+0".to_owned(), 12, 64.0),
+        popup_trigger(None, "+0".to_owned(), 12, 64.0, false),
         || {
             builds.set(builds.get() + 1);
             popup_panel(self::column![
@@ -1140,19 +1154,21 @@ fn range_panel_fits_compact_and_regular_layout_offscreen() {
                 assert!(scroll.size().height >= 60., "{:?}", scroll.size());
                 let settings = &scroll.children()[0];
                 assert_eq!(settings.children()[0].children().len(), 4); // 图标 + 斐妮 S1 + 烧魂 + 排序
-                let defense = settings.children()[4].children();
+                assert_eq!(settings.children()[1].size().height, 1.); // 技能标题与内容区之间的分割线
+                let groups = settings.children()[2].children()[0].children();
+                let values = groups[4].children();
+                assert_eq!(values.len(), 3);
+                assert_eq!(values[2].children().len(), 2);
+                let defense = values[1].children();
                 assert_eq!(defense.len(), 3);
-                assert_eq!(
-                    defense[0].bounds().x,
-                    settings.children()[3].children()[1].bounds().x
-                );
+                assert_eq!(defense[0].bounds().x, groups[2].children()[1].bounds().x);
                 assert!(
                     defense
                         .iter()
                         .all(|col| (col.size().width - defense[0].size().width).abs() < 1.)
                 );
-                for (index, rows) in [(1, 4), (3, 2)] {
-                    let pairs = settings.children()[index].children()[1].children();
+                for (index, rows) in [(0, 4), (2, 2)] {
+                    let pairs = groups[index].children()[1].children();
                     assert_eq!(pairs.len(), rows);
                     for pair in pairs {
                         assert_eq!(pair.children().len(), 2);
@@ -1205,12 +1221,12 @@ fn nil_adjustments_align_with_target_effects() {
             &layout::Limits::new(Size::ZERO, Size::new(width, 478.)),
         );
         let settings = layout.children()[3].children()[1].children()[2].children()[0].children();
-        // 专属机制块已置顶在 title 下方（index 1），与自身/目标标签对齐。
-        let mechanism = settings[1].children();
-        assert_eq!(mechanism.len(), 2);
+        // 标题下方为分割线（index 1），专属机制块置顶在 index 2，与自身/目标标签对齐。
+        let mechanism = settings[2].children()[0].children();
+        assert_eq!(mechanism[0].bounds().x, mechanism[2].bounds().x);
         assert_eq!(
-            mechanism[1].bounds().x,
-            settings[2].children()[1].bounds().x
+            settings[3].children()[0].children()[0].bounds().x,
+            settings[3].children()[0].children()[2].bounds().x
         );
     }
 }
@@ -1869,7 +1885,7 @@ fn header_help_leads_auto_and_new_link_follows_existing_links() {
         .child(1)
         .bounds();
     let mut scratch = Vec::new();
-    let mut mouse = |pos: iced::Point| {
+    let mut mouse = |pos: iced::Point, delay: Option<Duration>| {
         control.as_widget_mut().update(
             &mut tree,
             &iced::Event::Mouse(Mouse::CursorMoved { position: pos }),
@@ -1880,16 +1896,33 @@ fn header_help_leads_auto_and_new_link_follows_existing_links() {
             &mut Shell::new(&mut scratch),
             &viewport,
         );
+        if let Some(d) = delay {
+            std::thread::sleep(d + Duration::from_millis(25));
+            control.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Window(window::Event::RedrawRequested(Instant::now())),
+                panel,
+                Cursor::Available(pos),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut scratch),
+                &viewport,
+            );
+        }
         control
             .as_widget_mut()
             .overlay(&mut tree, panel, &renderer, &viewport, iced::Vector::ZERO)
             .is_some()
     };
     assert!(
-        mouse(chip.center()),
+        !mouse(chip.center(), None),
+        "link chip should wait for delay before revealing details"
+    );
+    assert!(
+        mouse(chip.center(), Some(epic::TIP_DETAIL)),
         "link chip should reveal its details on hover"
     );
-    assert!(!mouse(panel.bounds().center()));
+    assert!(!mouse(panel.bounds().center(), Some(epic::TIP_DETAIL)));
 }
 
 #[test]
@@ -2750,6 +2783,14 @@ fn tinted_conversion_icon_renders_in_theme_green() {
         suggest: None,
         delta: 0.,
         remaining: 0.,
+        targets: vec![gear::ConversionTarget {
+            key: 5,
+            range: (4, 7),
+            core: true,
+        }],
+        enhances: Some(0),
+        score_delta: -0.7,
+        loss: gear::ConversionLoss::Low,
     };
     let mut card = draw_piece_card(piece, None, &db, None, false, Some(&hint), artwork);
     let mut tree = Tree::new(card.as_widget());
@@ -3128,7 +3169,7 @@ fn ux_confirm_dialogs_and_quick_controls_behave_predictably() {
     let viewport = iced::Rectangle::with_size(size);
     renderer.reset(viewport);
     let mut control = Element::new(Popup::new(
-        popup_trigger(None, "+0".to_owned(), 12, 64.0),
+        popup_trigger(None, "+0".to_owned(), 12, 64.0, false),
         || {
             popup_panel(self::column![
                 button(text("+30").size(12)).on_press(action(Event::ArtifactLevel(30)))
@@ -3279,6 +3320,23 @@ fn required_and_excluded_set_row_do_not_overlap_and_update_button_is_single_line
             items[1].bounds().width,
             items[3].bounds().width
         );
+        let controls_row = node.children().last().unwrap();
+        let ctrl_items = controls_row.children();
+        assert_eq!(ctrl_items.len(), 6);
+        for pair in ctrl_items.windows(2) {
+            assert!(
+                pair[0].bounds().x + pair[0].bounds().width <= pair[1].bounds().x + 0.5,
+                "width={width}: controls overlap between {:?} and {:?}",
+                pair[0].bounds(),
+                pair[1].bounds()
+            );
+        }
+        let last_ctrl = ctrl_items.last().unwrap().bounds();
+        assert!(
+            last_ctrl.x + last_ctrl.width <= width + 0.5,
+            "width={width}: controls overflow right edge {:?}",
+            last_ctrl
+        );
     }
 
     let mut page = app.gear_page();
@@ -3300,4 +3358,513 @@ fn required_and_excluded_set_row_do_not_overlap_and_update_button_is_single_line
         "检查更新按钮宽度异常：{:?}",
         update_btn.bounds()
     );
+}
+
+#[test]
+fn reforge_toggle_and_piece_score_preview_link_with_conversion_hints() {
+    let mut app = ShopBotApp::default();
+    let db = Catalog::embedded().unwrap();
+    let hero = db.heroes["c1001"].clone();
+    assert!(app.fitting.goal().assume_reforge);
+    app.fitting.catalog = Some(Arc::new(db));
+    app.fitting.hero = hero.id.clone();
+
+    let path = std::env::temp_dir().join(format!("reforge-preview-{}.json", std::process::id()));
+    let items = vec![
+        serde_json::json!({
+            "gear": "Weapon",
+            "ingameId": "w-85",
+            "set": "SpeedSet",
+            "level": 85,
+            "grade": 5,
+            "enhance": 15,
+            "reforgeable": 1,
+            "main": {"type": "Attack", "value": 500},
+            "substats": [
+                {"type": "CriticalHitChancePercent", "value": 10, "rolls": 3},
+                {"type": "Speed", "value": 10, "rolls": 3},
+                {"type": "AttackPercent", "value": 12, "rolls": 2},
+                {"type": "CriticalHitDamagePercent", "value": 6, "rolls": 1}
+            ]
+        }),
+        serde_json::json!({
+            "gear": "Helmet",
+            "ingameId": "h-90",
+            "set": "SpeedSet",
+            "level": 90,
+            "grade": 5,
+            "enhance": 15,
+            "main": {"type": "Health", "value": 2835},
+            "substats": [
+                {"type": "CriticalHitChancePercent", "value": 15},
+                {"type": "Speed", "value": 10},
+                {"type": "AttackPercent", "value": 15},
+                {"type": "CriticalHitDamagePercent", "value": 15}
+            ]
+        }),
+        serde_json::json!({
+            "gear": "Armor",
+            "ingameId": "a-90",
+            "set": "SpeedSet",
+            "level": 90,
+            "grade": 5,
+            "enhance": 15,
+            "main": {"type": "Defense", "value": 310},
+            "substats": [
+                {"type": "CriticalHitChancePercent", "value": 15},
+                {"type": "Speed", "value": 10},
+                {"type": "HealthPercent", "value": 15},
+                {"type": "CriticalHitDamagePercent", "value": 15}
+            ]
+        }),
+        serde_json::json!({
+            "gear": "Necklace",
+            "ingameId": "n-90",
+            "set": "SpeedSet",
+            "level": 90,
+            "grade": 5,
+            "enhance": 15,
+            "main": {"type": "CriticalHitDamagePercent", "value": 70},
+            "substats": [
+                {"type": "CriticalHitChancePercent", "value": 15},
+                {"type": "Speed", "value": 10},
+                {"type": "AttackPercent", "value": 15},
+                {"type": "Attack", "value": 35}
+            ]
+        }),
+        serde_json::json!({
+            "gear": "Ring",
+            "ingameId": "r-90",
+            "set": "CriticalSet",
+            "level": 90,
+            "grade": 5,
+            "enhance": 15,
+            "main": {"type": "AttackPercent", "value": 65},
+            "substats": [
+                {"type": "CriticalHitChancePercent", "value": 14},
+                {"type": "Speed", "value": 10},
+                {"type": "CriticalHitDamagePercent", "value": 15},
+                {"type": "HealthPercent", "value": 10}
+            ]
+        }),
+        serde_json::json!({
+            "gear": "Boots",
+            "ingameId": "b-90",
+            "set": "CriticalSet",
+            "level": 90,
+            "grade": 5,
+            "enhance": 15,
+            "main": {"type": "Speed", "value": 45},
+            "substats": [
+                {"type": "CriticalHitChancePercent", "value": 2},
+                {"type": "AttackPercent", "value": 15},
+                {"type": "CriticalHitDamagePercent", "value": 15},
+                {"type": "HealthPercent", "value": 10}
+            ]
+        }),
+    ];
+    std::fs::write(
+        &path,
+        serde_json::json!({"heroes": [], "items": items}).to_string(),
+    )
+    .unwrap();
+    let inventory = Arc::new(Inventory::load(&path).unwrap());
+    let _ = std::fs::remove_file(&path);
+    app.fitting.inventory = Some(inventory.clone());
+
+    let raw_goal = Goal {
+        assume_reforge: false,
+        ..Default::default()
+    };
+    let base_build = gear::solve(&inventory, &hero, &raw_goal).unwrap()[0].clone();
+    assert!(app.fitting.reforge_active(&base_build.pieces[0]));
+    let preview_on = app.fitting.preview_build(&base_build, &hero);
+    assert_eq!(preview_on.pieces[0].level, 90);
+    assert!((preview_on.stats[3] - base_build.stats[3] - 2.).abs() < 1e-4);
+
+    let _ = app.gear_event(Event::ToggleReforgePreview("w-85".into()));
+    assert!(!app.fitting.reforge_active(&base_build.pieces[0]));
+    let preview_off = app.fitting.preview_build(&base_build, &hero);
+    assert_eq!(preview_off.pieces[0].level, 85);
+    assert!((preview_off.stats[3] - base_build.stats[3]).abs() < 1e-4);
+
+    let _ = app.gear_event(Event::AssumeReforge(false));
+    assert!(!app.fitting.goal().assume_reforge);
+    assert!(!app.fitting.reforge_active(&base_build.pieces[0]));
+    let _ = app.gear_event(Event::ToggleReforgePreview("w-85".into()));
+    assert!(app.fitting.reforge_active(&base_build.pieces[0]));
+
+    // 悬停提示结构精简清晰：标题 + 推荐目标区间 + 预计亏损。
+    let text = conversion_hint_text(
+        &gear::ConversionHint {
+            sub: 3,
+            kind: gear::ConversionKind::Purify,
+            suggest: None,
+            delta: 0.,
+            remaining: 0.,
+            targets: vec![gear::ConversionTarget {
+                key: 5,
+                range: (5, 8),
+                core: true,
+            }],
+            enhances: Some(0),
+            score_delta: -0.6,
+            loss: gear::ConversionLoss::Low,
+        },
+        false,
+    );
+    assert_eq!(
+        text,
+        "净化转换 · 0次强化\n推荐：暴伤 5-8%\n预计：轻度亏损 -0.6 分"
+    );
+
+    // 离屏验证重铸预览开启/关闭时的装备卡片（含可点分数）和整页在窄屏/默认/宽屏下无重叠、无换行溢出。
+    use iced::advanced::{layout, widget::Tree};
+    app.fitting.plans = Arc::new(vec![base_build.clone()]);
+    let renderer = test_renderer();
+    let db_ref = app.fitting.catalog.as_ref().unwrap();
+    for previewing in [true, false] {
+        let mut card = cards::draw_piece_card_with_reforge(
+            &base_build.pieces[0],
+            Some(&inventory),
+            db_ref,
+            None,
+            false,
+            None,
+            previewing,
+            Some(action(Event::ToggleReforgePreview("w-85".into()))),
+            artwork,
+        );
+        let mut tree = Tree::new(card.as_widget());
+        let node = card.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(220., 116.)),
+        );
+        let row_children = node.children()[0].children();
+        assert_eq!(row_children.len(), 2);
+        let face_bounds = row_children[0].bounds();
+        let detail_bounds = row_children[1].bounds();
+        assert!(
+            face_bounds.x + face_bounds.width <= detail_bounds.x + 0.5,
+            "previewing={previewing}: face {face_bounds:?} overlaps details {detail_bounds:?}"
+        );
+        assert!(
+            face_bounds.height <= 116.5 && detail_bounds.height <= 116.5,
+            "previewing={previewing}: card overflows height face={face_bounds:?} detail={detail_bounds:?}"
+        );
+    }
+    for size in [
+        Size::new(960., 680.),
+        Size::new(1080., 700.),
+        Size::new(1220., 760.),
+        Size::new(1440., 900.),
+    ] {
+        let mut view = app.gear_layout(size);
+        let mut tree = Tree::new(view.as_widget());
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        let upper = &node.children()[0].children()[0];
+        let upper_children = upper.children();
+        assert_eq!(upper_children.len(), 5, "size={size:?}");
+        for pair in upper_children.windows(2) {
+            assert!(
+                pair[0].bounds().x + pair[0].bounds().width <= pair[1].bounds().x + 0.5,
+                "size={size:?}: upper panes overlap {:?} vs {:?}",
+                pair[0].bounds(),
+                pair[1].bounds()
+            );
+        }
+        let cond_box = upper_children[4].bounds();
+        assert!(
+            cond_box.x + cond_box.width <= size.width + 0.5,
+            "size={size:?}: conditions pane overflows right edge {cond_box:?}"
+        );
+        let cond_col = &upper_children[4].children()[0];
+        let ctrl_row = cond_col.children().last().unwrap();
+        assert!(
+            ctrl_row.bounds().height <= 30.5,
+            "size={size:?}: controls row wrapped vertically: {:?}",
+            ctrl_row.bounds()
+        );
+        let last_btn = ctrl_row.children().last().unwrap().bounds();
+        assert!(
+            last_btn.x + last_btn.width <= cond_box.x + cond_box.width + 0.5,
+            "size={size:?}: controls row overflows conditions box: {last_btn:?} vs {cond_box:?}"
+        );
+    }
+}
+
+#[test]
+fn mechanic_panel_keeps_layout_when_values_change() {
+    use iced::advanced::{layout, widget::Tree};
+    use range::Edit;
+    platform::install_cjk_font();
+    let renderer = test_renderer();
+    let mut app = ShopBotApp::default();
+    app.fitting.catalog = Some(Arc::new(Catalog::embedded().unwrap()));
+    app.fitting.range.edit(Edit::Show(true));
+    for (id, slot, edit) in [
+        ("c2050", 3, Edit::TargetDebuffs("10".into())),
+        ("c1192", 3, Edit::Stacks(5)),
+        ("c1193", 2, Edit::Stacks(10)),
+        ("c1189", 1, Edit::PoisonMist("20".into())),
+        ("c3158", 3, Edit::SelfLostHp("70".into())),
+        ("c5089", 3, Edit::TargetStat("99999".into())),
+        ("c1161", 3, Edit::TargetStat("1000".into())),
+        ("c1072", 3, Edit::TargetDebuffs("7".into())),
+        ("c1004", 1, Edit::Focus(2)),
+        ("c1009", 3, Edit::SecondaryTarget),
+        ("c5110", 1, Edit::AlternateAttack),
+    ] {
+        app.fitting.hero = id.into();
+        for width in [338., 460.] {
+            app.fitting.range.edit(Edit::ResetFight);
+            app.fitting.range.edit(Edit::Inspect(slot));
+            let bounds = [false, true].map(|changed| {
+                if changed {
+                    app.fitting.range.edit(edit.clone());
+                }
+                let mut panel = app.gear_conditions(width < 400.);
+                let mut tree = Tree::new(panel.as_widget());
+                let root = panel.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(width, 478.)),
+                );
+                let settings =
+                    root.children()[3].children()[1].children()[2].children()[0].children();
+                let block = settings[2].children()[0].children();
+                assert!(block.len() >= 3, "{id}");
+                settings[2].bounds()
+            });
+            assert_eq!(bounds[0], bounds[1], "{id} {width}");
+        }
+    }
+}
+
+#[test]
+fn shared_range_controls_expand_and_reset_independently() {
+    use iced::advanced::{layout, widget::Tree};
+    use range::Edit;
+    platform::install_cjk_font();
+    let renderer = test_renderer();
+    let mut app = ShopBotApp::default();
+    app.fitting.catalog = Some(Arc::new(Catalog::embedded().unwrap()));
+    app.fitting.hero = "c1170".into();
+    let r = &mut app.fitting.range;
+    r.edit(Edit::Show(true));
+    for target in [false, true] {
+        assert!(!r.edit(Edit::ExpandEffects(target)));
+    }
+    for i in [15, 19, 23, 24, 25] {
+        assert!(r.edit(Edit::Toggle(i)));
+    }
+    r.edit(Edit::Defense("1750".into()));
+    r.edit(Edit::Reduction("20".into()));
+    r.edit(Edit::Resist("15".into()));
+    assert_eq!(range::effect_info(19).1, "effect/stic_protect");
+    for width in [338., 460.] {
+        for selected in 0..3 {
+            assert!(!app.fitting.range.edit(Edit::SelectValue(selected)));
+            let mut panel = app.gear_conditions(width < 400.);
+            let mut tree = Tree::new(panel.as_widget());
+            let node = panel.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, 478.)),
+            );
+            let settings = node.children()[3].children()[1].children()[2].children()[0].children();
+            let groups = settings[2].children()[0].children();
+            for i in [0, 2] {
+                let rows = groups[i].children()[1].children();
+                assert_eq!(rows.len(), 6);
+                for row in rows {
+                    assert_eq!(row.children().len(), 2);
+                    for control in row.children() {
+                        assert_eq!(control.size().height, 26.);
+                        let content = control.children()[0].children();
+                        assert_eq!(content.len(), 2);
+                        assert!(content[1].size().height <= 20.);
+                    }
+                }
+            }
+            let bar = groups[4].children()[2].children();
+            assert_eq!(bar[1].children().len(), 4);
+            assert!(bar[1].bounds().x + bar[1].size().width <= groups[4].size().width + 1.);
+        }
+    }
+    let r = &mut app.fitting.range;
+    r.edit(Edit::ExpandEffects(true));
+    r.edit(Edit::ClearEffects(false));
+    let g = app.fitting.goal();
+    assert!(
+        !g.battle.crit_up
+            && g.battle.target_shield
+            && g.battle.taunted
+            && g.battle.sleeping
+            && g.battle.stunned
+    );
+    assert_eq!(g.target_defense, Some(1750));
+    app.fitting.range.edit(Edit::ResetValues);
+    let g = app.fitting.goal();
+    assert_eq!(
+        (g.target_defense, g.battle.reduction, g.battle.pen_resist),
+        (None, 0, 0)
+    );
+    assert!(g.battle.target_shield);
+    app.fitting.range.edit(Edit::ClearEffects(true));
+    assert!(!app.fitting.range.has_custom_fight());
+}
+
+#[test]
+fn render_effect_panel_offscreen() {
+    use iced::advanced::{Layout, Renderer as _, layout, widget::Tree};
+    use range::Edit;
+    platform::install_cjk_font();
+    let render = |mut panel: Element<'_, Message>, name: &str| {
+        let mut renderer = test_renderer();
+        let mut tree = Tree::new(panel.as_widget());
+        let node = panel.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(338., 800.)),
+        );
+        let size = node.size();
+        let viewport = iced::Rectangle::with_size(size);
+        let mut messages = Vec::new();
+        panel.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Window(iced::window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            )),
+            Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut iced::advanced::Shell::new(&mut messages),
+            &viewport,
+        );
+        renderer.reset(viewport);
+        panel.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &Theme::Dark,
+            &Default::default(),
+            Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        let width = size.width as u32;
+        let height = size.height.ceil() as u32;
+        let pixels = renderer.screenshot(Size::new(width, height), 1., epic::BG);
+        let image = ::image::RgbaImage::from_raw(width, height, pixels).unwrap();
+        if let Some(dir) = std::env::var_os("E7_EFFECT_RENDER_DIR") {
+            image
+                .save(std::path::PathBuf::from(dir).join(format!("{name}.png")))
+                .unwrap();
+        }
+        assert_eq!(width, 338);
+        assert!(image.pixels().any(|p| p.0 == [0x17, 0x3b, 0x36, 255]));
+        image
+    };
+    let db = Catalog::embedded().unwrap();
+    let hero = &db.heroes["c1023"];
+    let mut range = range::Range::default();
+    for i in [0, 6, 8, 10] {
+        range.edit(Edit::Toggle(i));
+    }
+    range.edit(Edit::Reduction("15".into()));
+    range.edit(Edit::Resist("30".into()));
+    for (expanded, selected) in [(false, 1), (true, 2)] {
+        if expanded {
+            for target in [true, false] {
+                range.edit(Edit::ExpandEffects(target));
+            }
+        }
+        range.edit(Edit::SelectValue(selected));
+        let image = render(range.effect_panel(hero), &format!("effects-{selected}"));
+        assert!(image.pixels().any(|p| p.0 == [0x45, 0x28, 0x29, 255]));
+    }
+    let mut app = ShopBotApp::default();
+    for (id, edit) in [
+        ("c2050", Edit::TargetDebuffs("6".into())),
+        ("c1192", Edit::Toggle(19)),
+        ("c1161", Edit::TargetStat("2500".into())),
+    ] {
+        app.fitting.range.edit(Edit::ResetFight);
+        app.fitting.range.edit(Edit::Stacks(3));
+        app.fitting.range.edit(edit);
+        let items = app.fitting.mechanic_controls(
+            &db.heroes[id],
+            3,
+            [3500., 12000., 1000., 200., 100., 250., 0., 0., 0.],
+            None,
+            0.,
+            0.,
+        );
+        render(range::mechanism_panel(items), id);
+    }
+}
+
+#[test]
+fn hint_body_wraps_long_unbroken_filename_without_overflowing() {
+    use iced::advanced::{Layout, Renderer as _, layout, widget::Tree};
+    use iced::mouse::Cursor;
+    let size = Size::new(500., 160.);
+    let viewport = iced::Rectangle::with_size(size);
+    let mut renderer = test_renderer();
+    let long = "装备 2555 · 英雄 308\n9b94a13f51245e791d35434a76077cbd12b93ffb6c4825ab41b2261263e56a99.json · 文件保存于 4 分钟前";
+    let mut card: Element<'_, Message> = container(hint_body("资源库 · 当前数据源", long))
+        .padding(9)
+        .style(epic::well_style)
+        .into();
+    let mut tree = Tree::new(card.as_widget());
+    let node =
+        card.as_widget_mut()
+            .layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+    let bounds = node.bounds();
+    assert!(
+        bounds.width <= 300.5,
+        "hint card must stay within max_width + padding, got {}",
+        bounds.width
+    );
+    renderer.reset(viewport);
+    card.as_widget().draw(
+        &tree,
+        &mut renderer,
+        &epic::app_theme(),
+        &Default::default(),
+        Layout::new(&node),
+        Cursor::Unavailable,
+        &viewport,
+    );
+    let px = renderer.screenshot(
+        Size::new(size.width as u32, size.height as u32),
+        1.,
+        iced::Color::BLACK,
+    );
+    if let Some(dir) = std::env::var_os("E7_UI_RENDER_DIR") {
+        let out = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&out).unwrap();
+        ::image::RgbaImage::from_raw(size.width as u32, size.height as u32, px.clone())
+            .unwrap()
+            .save(out.join("hint-wrap.png"))
+            .unwrap();
+    }
+    let w = size.width as usize;
+    let right_edge = (bounds.x + bounds.width).ceil() as usize + 2;
+    for y in 0..size.height as usize {
+        for x in right_edge..w {
+            let idx = (y * w + x) * 4;
+            assert_eq!(
+                &px[idx..idx + 4],
+                &[0, 0, 0, 255],
+                "glyph overflowed past tooltip border at ({x}, {y})"
+            );
+        }
+    }
 }

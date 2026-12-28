@@ -82,16 +82,16 @@ fn press_rebounds_once_without_hover_animation() {
     let now = Instant::now();
     let bounds = Rectangle::with_size(Size::new(120., 160.));
     let mut state = State::new(Effect::Button);
-    assert!(!state.feedback(&frame(now), true, true, false, false));
+    assert!(!state.feedback(&frame(now), true, true, false));
     let press = Event::Mouse(Mouse::ButtonPressed(Button::Left));
     let release = Event::Mouse(Mouse::ButtonReleased(Button::Left));
-    assert!(state.feedback(&press, true, true, false, true));
+    assert!(state.feedback(&press, true, true, true));
     assert!(state.advance(now));
     assert!(!state.advance(now + Duration::from_millis(72)));
     let down = state.pose(bounds).unwrap();
     assert_eq!(down.offset, Vector::ZERO);
     assert!((0.97..1.).contains(&down.scale));
-    assert!(state.feedback(&release, true, true, false, true));
+    assert!(state.feedback(&release, true, true, true));
     let start = now + Duration::from_millis(80);
     assert!(state.advance(start));
     assert_eq!(state.pose(bounds).unwrap().scale, down.scale);
@@ -160,8 +160,8 @@ fn controls_redraw_only_during_visible_transitions_and_keep_clicks() {
 
     let mut input = input(widget::text_input("", "").on_input(Message::FilterPanel));
     let mut tree = Tree::new(input.as_widget());
-    update(&mut input, &mut tree, &renderer, press, over, viewport);
-    assert_eq!(tree.state.downcast_ref::<State>().to, 1.);
+    let (redraw, _) = update(&mut input, &mut tree, &renderer, press, over, viewport);
+    assert_eq!(redraw, Wait);
 
     let mut control = toggle(
         false,

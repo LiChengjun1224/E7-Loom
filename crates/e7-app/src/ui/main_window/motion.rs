@@ -83,7 +83,7 @@ pub(super) fn backdrop<'a>(dismiss: Option<Message>) -> Element<'a, Message> {
 }
 
 pub(super) fn input<'a>(field: widget::TextInput<'a, Message>) -> Element<'a, Message> {
-    Effect::Input.wrap(field)
+    field.into()
 }
 
 pub(super) fn slider<'a>(control: widget::Slider<'a, u8, Message>) -> Element<'a, Message> {
@@ -154,7 +154,6 @@ enum Effect {
     Menu(u64),
     Shade(bool),
     Button,
-    Input,
     Slider,
     Hint(tooltip::Position, bool),
     Progress(f32),
@@ -183,7 +182,7 @@ impl Effect {
             Self::Shade(false) => 116.,
             Self::Button if target > 0. => 72.,
             Self::Button => 246.,
-            Self::Slider | Self::Input => 140.,
+            Self::Slider => 140.,
             Self::Hint(..) => 118.,
             Self::Progress(_) => 210.,
             Self::Positioned(..) => 0.,
@@ -361,23 +360,8 @@ impl State {
         }
     }
 
-    fn feedback(
-        &mut self,
-        event: &Event,
-        over: bool,
-        enabled: bool,
-        focused: bool,
-        captured: bool,
-    ) -> bool {
+    fn feedback(&mut self, event: &Event, over: bool, enabled: bool, captured: bool) -> bool {
         let target = match self.effect {
-            Effect::Input if focused => 1.,
-            Effect::Input => {
-                if over && enabled {
-                    0.3
-                } else {
-                    0.
-                }
-            }
             Effect::Button => match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
                 | Event::Touch(iced::touch::Event::FingerPressed { .. })
@@ -493,17 +477,6 @@ impl State {
                 let mut bar = layout.bounds();
                 bar.width *= value;
                 (bar, epic::GOLD, bar.height / 2.)
-            }
-            Effect::Input if value > 0. => {
-                let area = layout.bounds();
-                let width = ((area.width - 12.) * value.min(1.)).max(0.);
-                let bar = Rectangle {
-                    x: area.center_x() - width / 2.,
-                    y: area.y + area.height - 2.,
-                    width,
-                    height: 2.,
-                };
-                (bar, epic::GOLD.scale_alpha(0.76 * value.min(1.)), 1.)
             }
             Effect::Shade(_) if value > 0. => (
                 layout.bounds(),
@@ -639,6 +612,9 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                     self.timeline = None;
                 }
             } else if state.advance(*now) && bounds.intersects(viewport) {
+                if matches!(state.effect, Effect::Hint(..)) {
+                    shell.invalidate_layout();
+                }
                 shell.request_redraw();
             }
         }
@@ -663,7 +639,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
         {
             return;
         }
-        if matches!(self.effect, Effect::Button | Effect::Input | Effect::Slider) {
+        if matches!(self.effect, Effect::Button | Effect::Slider) {
             let over = cursor.is_over(bounds) && cursor.is_over(viewport);
             let enabled = over
                 && !matches!(
@@ -672,18 +648,10 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                         | mouse::Interaction::Idle
                         | mouse::Interaction::NotAllowed
                 );
-            let focused = self.effect == Effect::Input
-                && child
-                    .state
-                    .downcast_ref::<widget::text_input::State<
-                        <Renderer as iced::advanced::text::Renderer>::Paragraph,
-                    >>()
-                    .is_focused();
             if state.feedback(
                 event,
                 over,
                 enabled,
-                focused,
                 !already_captured && shell.is_event_captured(),
             ) {
                 shell.request_redraw();
@@ -703,6 +671,7 @@ impl<M> Widget<M, Theme, Renderer> for Motion<'_, M> {
                 if state.to > 0. || state.value() > 0. {
                     state.hint_dismissed = true;
                     state.start(state.value().max(0.65), 0.);
+                    shell.invalidate_layout();
                     shell.request_redraw();
                 }
             } else if shell.is_layout_invalid() && !state.hint_dismissed {

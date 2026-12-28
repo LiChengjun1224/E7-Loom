@@ -1,4 +1,4 @@
-# E7-Loom（Orbis · 第七史诗助手）
+# E7-Loom
 
 [![CI](https://github.com/LiChengjun1224/E7-Loom/actions/workflows/ci.yml/badge.svg)](https://github.com/LiChengjun1224/E7-Loom/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/LiChengjun1224/E7-Loom)](https://github.com/LiChengjun1224/E7-Loom/releases/latest)
@@ -11,7 +11,7 @@
 前往 **[Releases 最新版本](https://github.com/LiChengjun1224/E7-Loom/releases/latest)** 按需下载（均附 `.sha256` 校验文件），无需安装 Python 或其他运行时：
 
 - **安装版（推荐）**：`E7-Loom-*-windows-x64-setup.exe` —— 一键安装，带开始菜单 / 桌面快捷方式与卸载项（免管理员权限）。
-- **便携版**：`E7-Loom-*-windows-x64.zip` —— 解压后双击 `e7-shop-bot.exe` 直接运行。
+- **便携版**：`E7-Loom-*-windows-x64.zip` —— 解压后双击 `E7-Loom.exe` 直接运行。
 
 ---
 
@@ -24,7 +24,7 @@
 - **零配置自动推荐**：内置 395 名英雄的基础面板、满强化常驻被动与技能倍率，结合百里图鉴、STOVE 全球服穿戴统计与 Fribbels / Epic7DB 社区高分样本，一键给出配装方向与套装偏好。
 - **双暴 / 溢出精细评分**：按各英雄合格标准点计算（如常规输出 `100% / 350%`，扎哈克、智武 `50% / 350%` 等），自动识别必暴与不可暴击机制；夹攻率、暴击率、暴伤溢出统一折减有效分，悬停即可查看加减分明细。
 - **伤害试算与重排**：同屏对比三技能的期望 / 暴击 / 强击 / 普通 / 闪避伤害，支持烧魂、抗穿、破甲、减伤模拟，并可直接按指定技能伤害重排方案。
-- **全队自动配装 & 方案管理**：支持借装、纯净模式（自动过滤无效副词条）、主配装 / 备选方案管理、一键撤销上次穿戴，以及多英雄统一分配未锁定装备。
+- **全队批量配装工作区、个人偏好持久化 & 重铸预览**：内置主页批量配装工作区（拖拽 / 序号调优优先级、共同条件与逐英雄精调、锁定方案、多步撤销）；按账号持久化保存各英雄配装设置，并支持在 **「数据源管理」** 一键 **「导入 Fribbels 偏好」** 预览补录；支持借装、纯净模式、默认开启的「重铸」配装开关与单件 Lv90 重铸预览、按角色定位推荐的副属性转换与亏损估算。
 - **本地 MCP 接入**：右上角开启 **「Magpie MCP」** 后，可通过 stdio（`gear mcp`）将当前装备档共享给 AI Agent 辅助配装，所有推荐均需界面确认才会保存。
 
 ### 使用步骤
@@ -78,14 +78,14 @@
 ## 常用命令行
 
 ```powershell
-e7-shop-bot doctor [--forge]              # 检查游戏窗口、权限与识别
-e7-shop-bot list-windows                  # 列出可见窗口句柄
-e7-shop-bot run --fake --max-refreshes 5  # 纯模拟运行
-e7-shop-bot run --window <句柄> --dry-run # 真实画面空跑（不点击）
-e7-shop-bot run --window <句柄> --live    # 显式启用真实点击
-e7-shop-bot gear heroes                   # 查看内置英雄与套装表
-e7-shop-bot gear solve gear.txt c1001     # 命令行求解配装
-e7-shop-bot gear mcp                      # 启动本地 MCP 服务（stdio）
+E7-Loom doctor [--forge]              # 检查游戏窗口、权限与识别
+E7-Loom list-windows                  # 列出可见窗口句柄
+E7-Loom run --fake --max-refreshes 5  # 纯模拟运行
+E7-Loom run --window <句柄> --dry-run # 真实画面空跑（不点击）
+E7-Loom run --window <句柄> --live    # 显式启用真实点击
+E7-Loom gear heroes                   # 查看内置英雄与套装表
+E7-Loom gear solve gear.txt c1001     # 命令行求解配装
+E7-Loom gear mcp                      # 启动本地 MCP 服务（stdio）
 ```
 
 ## 从源码构建

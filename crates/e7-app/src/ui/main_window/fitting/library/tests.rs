@@ -2528,3 +2528,301 @@ fn dismissing_cloud_modal_keeps_source_manager_open() {
     let _ = app.update(Message::SelectPage(Page::Gear));
     assert!(!app.fitting.managing_sources());
 }
+
+#[test]
+fn fribbels_confirmation_only_updates_personal_preferences() {
+    let (mut app, root, _) = motion_fixture(1);
+    let state = &mut app.fitting;
+    state.library.manager = Some(Page::Gear);
+    state.source = Some(Source::library());
+    let active = state.library.active.clone().unwrap();
+    state.inventory = active.inventory.clone();
+    let inv = state.inventory.clone().unwrap();
+    let source = root.join("autosave.json");
+    let bytes=serde_json::to_vec(&json!({"heroes":[{"code":"c1001","optimizationRequest":{"inputSpdMinLimit":222}},{"code":"c1002","optimizationRequest":{"inputDefMinLimit":1400}}]})).unwrap();
+    std::fs::write(&source, &bytes).unwrap();
+    let prefs_path = root.join("hero-prefs.json");
+    state.prefs = gear::prefs::HeroPrefStore::load_from(prefs_path.clone());
+    state.hero = "c1001".into();
+    state.sync_instance(None);
+    let preview = Arc::new(
+        PrefPreview::read(
+            &source,
+            state.catalog.as_deref().unwrap(),
+            &inv,
+            state.pref_scope(),
+            state.prefs.snapshot(),
+        )
+        .unwrap(),
+    );
+    let _ = app.library_event(Command::PrefsReady(Ok(Some(preview.clone()))));
+    let _ = app.library_event(Command::CancelPrefs);
+    assert!(!prefs_path.exists());
+    let _ = app.library_event(Command::PrefsReady(Ok(Some(preview))));
+    let _ = app.library_event(Command::TogglePref(1));
+    let _ = app.library_event(Command::ApplyPrefs);
+    assert_eq!(app.fitting.inputs[3], "222");
+    assert_eq!(app.fitting.hero_pref("c1002", None).minimum[2], 0.);
+    assert!(prefs_path.is_file());
+    assert!(Arc::ptr_eq(
+        &active,
+        app.fitting.library.active.as_ref().unwrap()
+    ));
+    assert!(Arc::ptr_eq(&inv, app.fitting.inventory.as_ref().unwrap()));
+    assert_eq!(std::fs::read(&source).unwrap(), bytes);
+
+    // Esc (Message::Dismiss) 可在资源库偏好预览态下取消预览；过期档案预览会被 PrefsReady 拒绝。
+    let stale_preview = Arc::new(
+        PrefPreview::read(
+            &source,
+            app.fitting.catalog.as_deref().unwrap(),
+            &inv,
+            "different-scope".into(),
+            app.fitting.prefs.snapshot(),
+        )
+        .unwrap(),
+    );
+    app.page = Page::Library;
+    let _ = app.library_event(Command::PrefsReady(Ok(Some(stale_preview))));
+    assert!(!app.fitting.can_dismiss_prefs_preview());
+
+    let fresh_preview = Arc::new(
+        PrefPreview::read(
+            &source,
+            app.fitting.catalog.as_deref().unwrap(),
+            &inv,
+            app.fitting.pref_scope(),
+            app.fitting.prefs.snapshot(),
+        )
+        .unwrap(),
+    );
+    let _ = app.library_event(Command::PrefsReady(Ok(Some(fresh_preview))));
+    assert!(app.fitting.can_dismiss_prefs_preview());
+    let _ = app.update(Message::Dismiss);
+    assert!(!app.fitting.can_dismiss_prefs_preview());
+
+    // 批量模式激活时，补录单人当前英雄偏好（invalidate）不能清空 state.roster。
+    app.fitting.batch.active = true;
+    app.fitting.batch.order = vec!["c1002".into()];
+    let c1002 = app.fitting.catalog.as_ref().unwrap().heroes["c1002"].clone();
+    if let Ok(plans) = gear::solve(&inv, &c1002, &Goal::default())
+        && let Some(plan) = plans.into_iter().next()
+    {
+        app.fitting
+            .batch
+            .results
+            .insert("c1002".into(), Arc::new(plan));
+        app.fitting.sync_batch_to_roster();
+        assert!(app.fitting.roster.is_some());
+        let source2 = root.join("autosave2.json");
+        std::fs::write(
+            &source2,
+            serde_json::to_vec(&json!({"heroes":[{"code":"c1001","optimizationRequest":{"inputAtkMinLimit":3200}}]})).unwrap(),
+        )
+        .unwrap();
+        let preview2 = Arc::new(
+            PrefPreview::read(
+                &source2,
+                app.fitting.catalog.as_deref().unwrap(),
+                &inv,
+                app.fitting.pref_scope(),
+                app.fitting.prefs.snapshot(),
+            )
+            .unwrap(),
+        );
+        let _ = app.library_event(Command::PrefsReady(Ok(Some(preview2))));
+        let _ = app.library_event(Command::ApplyPrefs);
+        assert!(
+            app.fitting.roster.is_some(),
+            "applying prefs for a non-batch hero must keep active batch roster intact"
+        );
+    }
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pref_preview_filters_conflict_toggle_and_renders_offscreen() {
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::{Layout, Renderer as _, layout, widget::Tree};
+    use iced::mouse::Cursor;
+
+    platform::install_cjk_font();
+    let (mut app, root, _) = motion_fixture(1);
+    let state = &mut app.fitting;
+    state.library.manager = Some(Page::Gear);
+    state.source = Some(Source::library());
+    let active = state.library.active.clone().unwrap();
+    state.inventory = active.inventory.clone();
+    let inv = state.inventory.clone().unwrap();
+
+    // 预置 c1001 本地偏好，制造冲突 + 相同 + 补入混合场景
+    let prefs_path = root.join("hero-prefs.json");
+    let mut store = gear::prefs::HeroPrefStore::load_from(prefs_path);
+    let mut local = gear::prefs::HeroPref::default();
+    local.minimum[0] = 3500.;
+    local.minimum[4] = 100.;
+    local.include_equipped = false;
+    let key_c1001 = gear::prefs::HeroPrefStore::key(&state.pref_scope(), "c1001", None);
+    store.set(key_c1001, local).unwrap();
+    state.prefs = store;
+
+    let source = root.join("autosave.json");
+    let doc = json!({
+        "heroes": [
+            {
+                "code": "c1001",
+                "optimizationRequest": {
+                    "inputAtkMinLimit": 3800,
+                    "inputSpdMinLimit": 210,
+                    "inputCrMinLimit": 100,
+                    "inputSets": [["SpeedSet"], ["CriticalSet"]],
+                    "inputNecklaceStat": ["CriticalHitDamagePercent"],
+                    "inputBootsStat": ["Speed"],
+                    "inputAllowEquippedItems": true,
+                    "inputSpdPriority": 3
+                }
+            },
+            {
+                "code": "c1002",
+                "optimizationRequest": {
+                    "inputDefMinLimit": 1400,
+                    "inputHpMinLimit": 14000
+                }
+            },
+            {
+                "code": "c1003",
+                "optimizationRequest": {
+                    "inputSpdMinLimit": 240,
+                    "inputSets": [["SpeedSet"], ["HealthSet", "HitSet"]]
+                }
+            },
+            {
+                "name": "不存在的英雄XYZ",
+                "optimizationRequest": {
+                    "inputSpdMinLimit": 200
+                }
+            }
+        ]
+    });
+    std::fs::write(&source, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let preview = Arc::new(
+        PrefPreview::read(
+            &source,
+            state.catalog.as_deref().unwrap(),
+            &inv,
+            state.pref_scope(),
+            state.prefs.snapshot(),
+        )
+        .unwrap(),
+    );
+    let _ = app.library_event(Command::PrefsReady(Ok(Some(preview))));
+    assert_eq!(
+        app.fitting
+            .library
+            .prefs_preview
+            .as_ref()
+            .unwrap()
+            .filter_counts(),
+        [4, 3, 1, 1]
+    );
+
+    // 默认 KeepLocal：仅补空缺，不覆盖攻击下限 3500 与借装 false
+    let _ = app.library_event(Command::TogglePrefField(0, 0)); // 攻击下限切为覆盖
+    let p = app.fitting.library.prefs_preview.as_ref().unwrap();
+    assert_eq!(p.rows[0].conflict_count(), 2);
+    assert!(p.rows[0].fields[0].overwrite);
+    assert!(
+        !p.rows[0]
+            .fields
+            .iter()
+            .find(|f| f.label == "允许借装")
+            .unwrap()
+            .overwrite
+    );
+
+    // 筛选 & 策略切换 & 重置
+    let _ = app.library_event(Command::SetPrefFilter(PrefFilter::NeedsReview));
+    assert_eq!(
+        app.fitting
+            .library
+            .prefs_preview
+            .as_ref()
+            .unwrap()
+            .visible_indices(),
+        vec![0]
+    );
+    let _ = app.library_event(Command::SetPrefPolicy(PrefPolicy::OverwriteConflicts));
+    assert!(
+        app.fitting.library.prefs_preview.as_ref().unwrap().rows[0]
+            .fields
+            .iter()
+            .filter(|f| f.status == PrefFieldStatus::Conflict)
+            .all(|f| f.overwrite)
+    );
+    let _ = app.library_event(Command::ResetPrefsSelection);
+    let p = app.fitting.library.prefs_preview.as_ref().unwrap();
+    assert_eq!(p.filter, PrefFilter::All);
+    assert_eq!(p.policy, PrefPolicy::KeepLocal);
+    assert!(
+        p.rows[0]
+            .fields
+            .iter()
+            .filter(|f| f.status == PrefFieldStatus::Conflict)
+            .all(|f| !f.overwrite)
+    );
+
+    if let Some(dir) = std::env::var_os("E7_UI_RENDER_DIR") {
+        let out_dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let size = Size::new(1120., 680.);
+        let vp = iced::Rectangle::with_size(size);
+        let mut renderer = crate::ui::main_window::tests::test_renderer();
+        let render = |name: &str, inner: Element<'_, Message>, r: &mut iced::Renderer| {
+            let mut el: Element<'_, Message> = container(inner)
+                .padding(16)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(epic::root_style)
+                .into();
+            let mut tree = Tree::new(el.as_widget());
+            let node =
+                el.as_widget_mut()
+                    .layout(&mut tree, r, &layout::Limits::new(Size::ZERO, size));
+            el.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
+                Layout::new(&node),
+                Cursor::Unavailable,
+                r,
+                &mut iced::advanced::clipboard::Null,
+                &mut iced::advanced::Shell::new(&mut Vec::new()),
+                &vp,
+            );
+            r.reset(vp);
+            el.as_widget().draw(
+                &tree,
+                r,
+                &epic::app_theme(),
+                &Default::default(),
+                Layout::new(&node),
+                Cursor::Unavailable,
+                &vp,
+            );
+            let px = r.screenshot(
+                Size::new(size.width as u32, size.height as u32),
+                1.,
+                epic::BG,
+            );
+            ::image::RgbaImage::from_raw(size.width as u32, size.height as u32, px)
+                .unwrap()
+                .save(out_dir.join(format!("{name}.png")))
+                .unwrap();
+        };
+        render("pref-preview", app.source_manager(), &mut renderer);
+        let _ = app.library_event(Command::CancelPrefs);
+        render("source-manager", app.source_manager(), &mut renderer);
+    }
+
+    std::fs::remove_dir_all(root).unwrap();
+}

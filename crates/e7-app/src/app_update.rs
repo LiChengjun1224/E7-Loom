@@ -961,9 +961,11 @@ pub fn launch_installer(installer: &Path) -> Result<(), String> {
     const SCRIPT: &str = "Wait-Process -Id ([int]$env:E7_UPD_PID) -ErrorAction SilentlyContinue; \
 $a = @('/SILENT','/CLOSEAPPLICATIONS','/SUPPRESSMSGBOXES','/NORESTART',('/DIR=\"' + $env:E7_UPD_DIR + '\"')); \
 $p = Start-Process -FilePath $env:E7_UPD_SETUP -ArgumentList $a -Wait -PassThru; \
-if ($p.ExitCode -eq 0 -and (Test-Path -LiteralPath $env:E7_UPD_EXE)) { \
+if ($p.ExitCode -eq 0) { \
+$launch = if (Test-Path -LiteralPath $env:E7_UPD_EXE) { $env:E7_UPD_EXE } else { Join-Path $env:E7_UPD_DIR 'E7-Loom.exe' }; \
+if (Test-Path -LiteralPath $launch) { \
 Remove-Item -LiteralPath $env:E7_UPD_SETUP -Force -ErrorAction SilentlyContinue; \
-Start-Process -FilePath $env:E7_UPD_EXE }";
+Start-Process -FilePath $launch } }";
 
     let mut command = Command::new(ps);
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
@@ -1114,10 +1116,10 @@ Content-Length: 25180550\r\n";
         fs::create_dir_all(&portable).unwrap();
         fs::create_dir_all(&installed).unwrap();
 
-        fs::write(portable.join("e7-shop-bot.exe"), b"").unwrap();
+        fs::write(portable.join("E7-Loom.exe"), b"").unwrap();
         assert_eq!(detect_install_kind_in(&portable), InstallKind::Portable);
 
-        fs::write(installed.join("e7-shop-bot.exe"), b"").unwrap();
+        fs::write(installed.join("E7-Loom.exe"), b"").unwrap();
         fs::write(installed.join("unins000.exe"), b"").unwrap();
         assert_eq!(detect_install_kind_in(&installed), InstallKind::Portable);
         fs::write(installed.join("unins000.dat"), b"").unwrap();

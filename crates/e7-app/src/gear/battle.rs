@@ -22,8 +22,18 @@ pub struct Battle {
     pub stacks: Option<u8>,
     pub target_stat: Option<u32>,
     pub target_hp: Option<u32>,
+    pub crit_up: bool,
+    pub penetration_up: bool,
+    pub hit_up: bool,
+    pub blind: bool,
+    pub crit_resist_up: bool,
+    pub penetration_resist_up: bool,
+    pub evasion_up: bool,
+    pub stealth: bool,
     pub target_shield: bool,
     pub target_low_hp: bool,
+    pub secondary_target: bool,
+    pub alternate_attack: bool,
     pub target_element: bool,
     pub taunted: bool,
     pub full_spirit: bool,
@@ -45,6 +55,18 @@ pub struct Battle {
 /// 技能专属可调机制：同时驱动伤害公式与界面控件，确保显示与结算完全一致。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mechanic {
+    HighestStatPen {
+        label: &'static str,
+        pen: f64,
+    },
+    DebuffPen,
+    LowHpAttack,
+    FocusHp,
+    AlternateAttack {
+        label: &'static str,
+        effect: &'static str,
+    },
+    FocusAttack,
     /// 自身已损生命% → 伤害加成（例如凯隆 S3: 0.40）。
     SelfLostHpRate {
         factor: f64,
@@ -52,9 +74,13 @@ pub enum Mechanic {
         replace: bool,
     },
     /// 自身当前生命%（100 - 自身已损生命%）→ 伤害加成（绮世 S3: 0.35）。
-    SelfCurrentHpRate { factor: f64 },
+    SelfCurrentHpRate {
+        factor: f64,
+    },
     /// 自身已损生命值（max_hp × 已损%）→ bonusAtt.flat（克劳乌 / 律荷 S3）。
-    SelfLostHpFlat { factor: f64 },
+    SelfLostHpFlat {
+        factor: f64,
+    },
     /// 目标已损生命% → 伤害加成（赛兹 S1/S2/S3、璐璐卡 S1 等）。
     TargetLostHpRate {
         factor: f64,
@@ -62,13 +88,22 @@ pub enum Mechanic {
         already_applied: bool,
     },
     /// 目标弱化效果数量 → 每层增伤（巴尔 S2、暗法 S3 等）。
-    TargetDebuffs { per: f64 },
+    TargetDebuffs {
+        per: f64,
+    },
     /// 敌方存活人数（1–4）→ `per × (4 - count)`（查尔斯 S3、尤娜 S3、起源拉斯 S3 等）。
-    TargetCount { per: f64 },
+    TargetCount {
+        per: f64,
+    },
     /// 专注点数（0–5）→ 每点增伤（菲奥雷托 S3）。
-    Focus { per: f64 },
+    Focus {
+        per: f64,
+    },
     /// 伤口比例%（0–50）→ 伤害加成（斐妮 S3 自身伤口、一轮孤月维尔萝娜 S3 目标伤口）。
-    Injury { factor: f64, self_side: bool },
+    Injury {
+        factor: f64,
+        self_side: bool,
+    },
     /// 技能叠层（0–max）→ 每层增伤（小春/爱德华/休塔尔克/暗法骑 S3、苏琳 S3 出血）。
     Stacks {
         per: f64,
@@ -91,7 +126,9 @@ pub enum Mechanic {
         label: &'static str,
     },
     /// 目标当前生命%（100 - 目标已损生命%）→ 替换伤害加成（ae-GISELLE S1）。
-    TargetCurrentHpRate { factor: f64 },
+    TargetCurrentHpRate {
+        factor: f64,
+    },
     /// 自身固有/专属状态开关（心理阴影、多重结界、血气、战神、庞大之力、狂气等）。
     SelfState {
         label: &'static str,
@@ -100,7 +137,10 @@ pub enum Mechanic {
         atk: f64,
     },
     /// 目标特定状态开关（克萝爱魔法钉等）。
-    TargetState { label: &'static str, bonus: f64 },
+    TargetState {
+        label: &'static str,
+        bonus: f64,
+    },
     /// 专注/斗志已满（赫尔赛蒂 S3、执行官维德瑞 S3）。
     FullResource {
         label: &'static str,
@@ -108,21 +148,40 @@ pub enum Mechanic {
         rate: f64,
     },
     /// 梅铃 S2 热情叠层（0–2）。
-    Passion { max: u8 },
+    Passion {
+        max: u8,
+    },
     /// 蕾诺娅 S2 镇魂子弹（0–10）。
-    RequiemBullets { max: u8 },
+    RequiemBullets {
+        max: u8,
+    },
     /// 自身生命值低于阈值% → 穿透提升（雅蜜琪 / 传承雅蜜琪 S3）。
-    SelfLowHpPen { threshold: u8, pen: f64 },
+    SelfLowHpPen {
+        threshold: u8,
+        pen: f64,
+    },
     /// 目标拥有护盾 → 增伤（亚露嘉 S3 / 操作员赛珂兰特 S2）或穿透（小春 S3）。
-    TargetShield { bonus: f64, pen: f64 },
+    TargetShield {
+        bonus: f64,
+        pen: f64,
+    },
     /// 目标生命低于 30% → 增伤（战斗型玛雅 S3）。
-    TargetLowHp { bonus: f64 },
+    TargetLowHp {
+        bonus: f64,
+    },
     /// 目标为特定属性 → 增伤（年轻的女王夏绿蒂 S3 暗 / 旁观者和英 S3 光）。
-    TargetElement { bonus: f64, label: &'static str },
+    TargetElement {
+        bonus: f64,
+        label: &'static str,
+    },
     /// 目标处于睡眠 → 增伤（贤者巴尔 S3）。
-    TargetSleep { bonus: f64 },
+    TargetSleep {
+        bonus: f64,
+    },
     /// 目标处于挑衅 → 增伤（达拉士 S3）。
-    TargetTaunt { bonus: f64 },
+    TargetTaunt {
+        bonus: f64,
+    },
     /// 自身与目标属性差 → 穿透或增伤（和英、司令官帕贝尔、悟空、艾尔巴伦、佩里斯、夜宴莉莉亚斯、最强模特璐璐卡、奥乐缇、花园丽迪卡）。
     StatDiff {
         stat: usize,
@@ -141,21 +200,94 @@ mod mechanics;
 mod tests;
 
 use mechanics::{apply_mechanics, apply_stat_buffs};
-pub use mechanics::{default_debuff_count, effective_stats, mechanics};
+pub use mechanics::{
+    debuff_pen, default_debuff_count, effective_stats, mechanics, uses_current_hp,
+};
 
-pub const EFFECT_COUNT: usize = 12;
+// 索引 12–14 留给技能前置状态，不改变旧配置的 flags 位含义。
+pub const EFFECT_COUNT: usize = 27;
+pub const SELF_EFFECTS: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 15, 16, 17, 18];
+pub const TARGET_EFFECTS: [usize; 12] = [8, 9, 10, 11, 19, 20, 21, 22, 23, 24, 25, 26];
 fn read_flags<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
     // 旧版保存过临时暴击与抗暴开关，位 12 仅供技能前置效果使用。
     Ok(u16::deserialize(d)? & !0x7000)
 }
 impl Battle {
-    // 参照 E7Calc target.ts，抗穿分别作用于各来源，不能直接加到防御率上。
-    fn armor_factor(self, skill: f64, set: bool) -> f64 {
-        let retained = 1. - f64::from(self.pen_resist.min(100)) / 100.;
-        (1. - skill.clamp(0., 1.) * retained) * (1. - if set { 0.15 * retained } else { 0. })
+    // 各穿透来源独立受抗穿影响，再相乘计算剩余防御。
+    fn armor_factor(self, skill: f64, set: bool, single: bool) -> f64 {
+        let resist =
+            (f64::from(self.pen_resist) + 50. * f64::from(self.penetration_resist_up)).min(100.);
+        let retained = 1. - resist / 100.;
+        let buff = if !self.penetration_up {
+            0.
+        } else if single {
+            0.5
+        } else {
+            0.25
+        };
+        (1. - skill.clamp(0., 1.) * retained)
+            * (1. - if set && single { 0.15 * retained } else { 0. })
+            * (1. - buff * retained)
+    }
+    fn miss_chance(self) -> f64 {
+        let evasion = f64::from(self.evasion_up && !self.sleeping) * 0.5;
+        (evasion + 0.5 * f64::from(self.blind) - 0.5 * f64::from(self.hit_up)).clamp(0., 1.)
+    }
+    pub fn has_self_buff(self) -> bool {
+        [0, 1, 3, 4, 5, 6].iter().any(|&i| self.has(i))
+            || self.crit_up
+            || self.penetration_up
+            || self.hit_up
+    }
+    pub fn has_target_buff(self) -> bool {
+        self.has(9)
+            || self.has(11)
+            || self.target_shield
+            || self.crit_resist_up
+            || self.penetration_resist_up
+            || self.evasion_up
+            || self.stealth
+    }
+    pub fn sanitize_effects(&mut self, id: &str) {
+        if id == "c2181" && self.alternate {
+            self.clear_effects(&TARGET_EFFECTS);
+            self.clear_effects(&SELF_EFFECTS[8..]);
+            self.flags &= 1 << 7;
+        } else if id == "c2128" {
+            self.flags &= !0x7f;
+            self.clear_effects(&SELF_EFFECTS[8..]);
+        }
+    }
+    pub fn clear_effects(&mut self, ids: &[usize]) {
+        for &i in ids {
+            if self.has(i) {
+                self.toggle(i);
+            }
+        }
+    }
+    fn extra(&mut self, i: usize) -> Option<&mut bool> {
+        Some(match i {
+            15 => &mut self.crit_up,
+            16 => &mut self.penetration_up,
+            17 => &mut self.hit_up,
+            18 => &mut self.blind,
+            19 => &mut self.target_shield,
+            20 => &mut self.crit_resist_up,
+            21 => &mut self.penetration_resist_up,
+            22 => &mut self.evasion_up,
+            23 => &mut self.taunted,
+            24 => &mut self.stunned,
+            25 => &mut self.sleeping,
+            26 => &mut self.stealth,
+            _ => return None,
+        })
     }
     pub fn toggle(&mut self, i: usize) {
-        if i >= EFFECT_COUNT {
+        if let Some(value) = self.extra(i) {
+            *value = !*value;
+            return;
+        }
+        if i >= 12 {
             return;
         }
         self.flags ^= 1 << i;
@@ -163,8 +295,12 @@ impl Battle {
             self.flags &= !(1 << (1 - i));
         }
     }
-    pub fn has(self, i: usize) -> bool {
-        self.flags & (1 << i) != 0
+    pub fn has(mut self, i: usize) -> bool {
+        if i < 15 {
+            self.flags & (1 << i) != 0
+        } else {
+            self.extra(i).is_some_and(|on| *on)
+        }
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -660,12 +796,7 @@ impl Goal {
             template: true,
             ..self.battle
         };
-        if hero.id == "c2181" && b.alternate {
-            b.flags &= 1 << 7;
-        }
-        if hero.id == "c2128" {
-            b.flags &= !0x7f;
-        }
+        b.sanitize_effects(&hero.id);
         let source = entry(hero, n)?;
         let slot = b.base as usize;
         let burn = usize::from(b.soulburn && source.burned[slot].is_some());
@@ -674,15 +805,15 @@ impl Goal {
         } else {
             source.normal[slot]
         };
-        let buff = (b.has(9) || b.has(11))
+        let buff = b
+            .has_target_buff()
             .then_some(source.vs_buff[burn][slot])
             .flatten();
-        let debuff = (b.has(8) || b.has(10))
+        let debuff = (b.target_debuffs.unwrap_or_else(|| default_debuff_count(b)) > 0)
             .then_some(source.vs_debuff[burn][slot])
             .flatten();
         // 快剑只在自身已有增益时替换普攻，不能用它自己施加的攻击提升触发。
-        let quick_sword =
-            source.quick_sword[slot].filter(|_| [0, 1, 3, 4, 5, 6].iter().any(|&i| b.has(i)));
+        let quick_sword = source.quick_sword[slot].filter(|_| b.has_self_buff());
         let mut hit = forms::resolve(
             hero,
             n,
@@ -989,9 +1120,13 @@ impl Formula<'_> {
             apply_mechanics(&self.hero.id, self.n, b, s, &mut h);
         }
         let defense = self.defense as f64 * (1. - 0.7 * on(8) + 0.6 * on(9) + 0.3 * on(11));
-        let armor = defense * b.armor_factor(h.pen, penetrate && h.single);
-        let debuff = b.has(8) || b.has(10);
+        let armor = defense * b.armor_factor(h.pen, penetrate, h.single);
+        let debuff = b.target_debuffs.unwrap_or_else(|| default_debuff_count(b)) > 0;
         let amp = 1. + 0.1 * torrents as f64 + if rage && debuff { 0.3 } else { 0. };
+        let reduction = b
+            .reduction
+            .max(if b.stealth && !h.single { 50 } else { 0 })
+            .min(100);
         let raw = (s[0] * h.rate + h.bonus.apply(s))
             * 1.871
             * h.power
@@ -999,7 +1134,7 @@ impl Formula<'_> {
             * amp
             * (1. + 0.1 * on(7))
             * (1. + 0.15 * on(10))
-            * (1. - b.reduction.min(100) as f64 / 100.)
+            * (1. - f64::from(reduction) / 100.)
             / (1. + armor / 300.);
         // 伤害计算面板不计入额外伤害/固定伤害；公式与提升条件在悬停「技能倍率」中说明。
         if b.hit == 4 {
@@ -1019,18 +1154,26 @@ impl Formula<'_> {
         } else {
             normal
         };
-        if !self.crit() {
-            return if b.hit == 0 { noncrit.round() } else { normal };
-        }
-
+        let critical = self.crit();
         let crit = (raw * ((s[5] + 70. * on(6)).min(350.) / 100. + h.cd)).round();
         if b.hit == 1 {
-            return crit;
+            return if critical { crit } else { normal };
         }
-        let chance = self
-            .hero
-            .skill_crit_chance(self.n, s[4] + 15. * on(7))
-            .min(100.);
-        (noncrit + (crit - noncrit) * chance / 100.).round()
+        // 显式命中结果不受概率折算；仅期望先判未命中，再判暴击和强击。
+        let chance = if !critical {
+            0.
+        } else if self.hero.skill_crit_chance(self.n, 0.) >= 100. {
+            1.
+        } else {
+            let resist = 50. * f64::from(b.crit_resist_up) - 100. * f64::from(b.sleeping);
+            (self
+                .hero
+                .skill_crit_chance(self.n, s[4] + 15. * on(7) + 50. * f64::from(b.crit_up))
+                - resist)
+                .clamp(0., 100.)
+                / 100.
+        };
+        let landed = noncrit + (crit - noncrit) * chance;
+        (landed + ((raw * 0.75).round() - landed) * b.miss_chance()).round()
     }
 }

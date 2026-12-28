@@ -5,7 +5,7 @@ use e7_core::runner::{AutomationRunner, RunnerEvent, StatsDelta};
 use e7_core::stats::RunStats;
 
 const USAGE: &str = "\
-用法: e7-shop-bot <命令> [选项]
+用法: E7-Loom <命令> [选项]
 
 命令:
   gear           heroes | update [APK] | capture <pcap>|pull | cloud sync | solve <gear.txt> <英雄ID> [目标JSON]
@@ -62,7 +62,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("version") | Some("--version") | Some("-V") => {
-            println!("e7-shop-bot {}", env!("CARGO_PKG_VERSION"));
+            println!("E7-Loom {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Some(cmd) => Err(format!("未知命令: {cmd}\n{USAGE}")),
@@ -387,7 +387,7 @@ fn load_image(path: &str) -> Result<image::RgbImage, String> {
 
 fn cmd_scan(args: &[String]) -> Result<(), String> {
     if args.len() != 2 {
-        return Err("用法: e7-shop-bot scan <png路径>".into());
+        return Err("用法: E7-Loom scan <png路径>".into());
     }
     let image = load_image(&args[1])?;
 
@@ -453,8 +453,7 @@ fn cmd_scan(args: &[String]) -> Result<(), String> {
 fn cmd_capture(args: &[String]) -> Result<(), String> {
     if !(3..=5).contains(&args.len()) {
         return Err(
-            "用法: e7-shop-bot capture <句柄> <out.png> [--backend screen_share|print_window]"
-                .into(),
+            "用法: E7-Loom capture <句柄> <out.png> [--backend screen_share|print_window]".into(),
         );
     }
     let handle: u64 = args[1]
@@ -473,8 +472,7 @@ fn cmd_capture(args: &[String]) -> Result<(), String> {
             .ok_or_else(|| format!("--backend 只接受 screen_share 或 print_window: {}", args[4]))?;
     } else if args.len() == 4 {
         return Err(
-            "用法: e7-shop-bot capture <句柄> <out.png> [--backend screen_share|print_window]"
-                .into(),
+            "用法: E7-Loom capture <句柄> <out.png> [--backend screen_share|print_window]".into(),
         );
     }
 
@@ -502,7 +500,7 @@ fn cmd_capture(args: &[String]) -> Result<(), String> {
 /// 读不出来时 `price` 为 `null` —— 本工具宁可说"读不出来"，也不会猜一个价格。
 fn cmd_price(args: &[String]) -> Result<(), String> {
     if args.len() != 2 {
-        return Err("用法: e7-shop-bot price <png路径>".into());
+        return Err("用法: E7-Loom price <png路径>".into());
     }
     let image = load_image(&args[1])?;
     let verify = e7_vision::DialogVerify::embedded()?;
@@ -532,7 +530,7 @@ fn cmd_price(args: &[String]) -> Result<(), String> {
 /// 也是性能基准——校验链是真实运行里的热路径。
 fn cmd_verify(args: &[String]) -> Result<(), String> {
     if args.len() != 2 {
-        return Err("用法: e7-shop-bot verify <png路径>".into());
+        return Err("用法: E7-Loom verify <png路径>".into());
     }
     let image = load_image(&args[1])?;
 
@@ -663,8 +661,7 @@ fn cmd_calibrate(args: &[String]) -> Result<(), String> {
     let mut config = crate::app::load_config();
     let Some(handle) = handle.or(config.window.handle) else {
         return Err(
-            "需要窗口句柄：`e7-shop-bot calibrate --window <句柄>`（先用 list-windows 查询）"
-                .into(),
+            "需要窗口句柄：`E7-Loom calibrate --window <句柄>`（先用 list-windows 查询）".into(),
         );
     };
 
@@ -743,7 +740,7 @@ fn cmd_calibrate(args: &[String]) -> Result<(), String> {
 fn cmd_export_failures(args: &[String]) -> Result<(), String> {
     if !(2..=3).contains(&args.len()) {
         return Err(
-            "用法: e7-shop-bot export-failures <输出目录> [failures源目录]\n\
+            "用法: E7-Loom export-failures <输出目录> [failures源目录]\n\
                     （源目录缺省为 E7_FAILURE_DIR 或 ./failures）"
                 .into(),
         );
@@ -868,7 +865,7 @@ fn export_failures(
 /// 末尾给出完整动作审计——复现并复盘「这段画面当时会做什么」。
 fn cmd_replay(args: &[String]) -> Result<(), String> {
     if args.len() < 2 {
-        return Err("用法: e7-shop-bot replay <帧目录> [--max-ticks N] [--json]".into());
+        return Err("用法: E7-Loom replay <帧目录> [--max-ticks N] [--json]".into());
     }
     let dir = &args[1];
     let mut max_ticks = 400usize;
@@ -972,7 +969,7 @@ fn cmd_list_windows(args: &[String]) -> Result<(), String> {
 
 fn cmd_diagnose(args: &[String]) -> Result<(), String> {
     if args.len() != 2 {
-        return Err("用法: e7-shop-bot diagnose <png路径>".into());
+        return Err("用法: E7-Loom diagnose <png路径>".into());
     }
     let image = load_image(&args[1])?;
 

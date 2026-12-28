@@ -137,6 +137,9 @@ pub struct Goal {
     pub include_equipped: bool,
     pub only_current: bool,
     pub strict: bool,
+    /// 将未重铸的 Lv85 +15 可重铸装备按重铸后 Lv90 属性参与配装（仅配装界面预览用）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub assume_reforge: bool,
     #[serde(deserialize_with = "read_useful")]
     pub useful: Option<[bool; 9]>,
     #[serde(default = "default_plan_limit")]
@@ -151,13 +154,6 @@ impl Goal {
             self.plan_limit.clamp(PLAN_LIMIT_MIN, PLAN_LIMIT_MAX)
         }
     }
-}
-
-fn read_useful<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<[bool; 9]>, D::Error> {
-    Option::<Vec<bool>>::deserialize(input)?
-        .map(|mask| stat_array(mask, true))
-        .transpose()
-        .map_err(serde::de::Error::custom)
 }
 
 impl Goal {
@@ -246,9 +242,19 @@ impl Goal {
         }
         let needs_crit = self.wants_crit(hero, &useful, profile.as_ref(), skill_needs_crit);
         let twins = hero.id == "c2185" && (self.battle.alternate || uses_s3);
+        let style = self.style.unwrap_or_else(|| hero.recommended());
+        let scaling = match hero.scaling.as_str() {
+            "生命" => 1,
+            "防御" => 2,
+            _ => 0,
+        };
+        let slow = self.tags.contains(&Tag::Slow);
         ConversionContext {
             useful,
             core,
+            style,
+            scaling,
+            slow,
             hero_base: hero.base,
             // 预转换推荐面向常驻装备面板，不受临时战斗开关「属性克制（+15% 暴击）」影响。
             cr_cap: hero.crit_rate_score_cap(),
@@ -312,8 +318,14 @@ impl Goal {
                 if hero.id == "c2181" {
                     mask[4..6].fill(true);
                 }
-                if hero.growth[6] > 0. {
+                if hero.growth[0] >= 0.25 {
+                    mask[0] = true;
+                }
+                if hero.growth[6] > 0. || hero.gear_sets.iter().any(|key| key == "HitSet") {
                     mask[6] = true;
+                }
+                if hero.growth[7] > 0. {
+                    mask[7] = true;
                 }
             }
             if hero.id == "c2128" {
@@ -377,7 +389,8 @@ impl Goal {
             "防御" => 2,
             _ => 0,
         };
-        let indexes: &[usize] = match self.style.unwrap_or_else(|| hero.recommended()) {
+        let style = self.style.unwrap_or_else(|| hero.recommended());
+        let indexes: &[usize] = match style {
             Style::Damage | Style::Counter | Style::Drain => &[power, 4, 5],
             Style::Fast => &[power, 3, 4, 5],
             Style::Bruiser => &[1, 4, 5],
@@ -392,6 +405,16 @@ impl Goal {
         };
         for &index in indexes {
             core[index] = true;
+        }
+        if self.style.is_none() {
+            if hero.crit_damage_only && hero.id != "c2129" {
+                core[4] = false;
+            }
+            if hero.growth[0] >= 0.25
+                && matches!(style, Style::Control | Style::Opener | Style::Disruptor)
+            {
+                core[0] = true;
+            }
         }
         core
     }
@@ -673,6 +696,28 @@ pub enum ConversionKind {
     Repair { attr: usize },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConversionLoss {
+    /// 转换后均分持平或净增（亏损 <= 0.5 分）
+    None,
+    /// 轻度亏损（0.5 < 亏损 <= 3.0 分）
+    Low,
+    /// 中度亏损（3.0 < 亏损 <= 6.0 分）
+    Medium,
+    /// 较高亏损（亏损 > 6.0 分）
+    High,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConversionTarget {
+    /// 目标词条键（对应 `ATTRS` 0..11，区分固定值与百分比）
+    pub key: usize,
+    /// 上级变换石预期区间 `[min, max]`（对照 Fribbels E7 Optimizer `constants.js`）
+    pub range: (u16, u16),
+    /// 是否为核心属性
+    pub core: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConversionHint {
     pub sub: usize,
@@ -683,12 +728,23 @@ pub struct ConversionHint {
     pub delta: f64,
     /// 仅用于 Overflow：按当前建议转换后的剩余溢出量。
     pub remaining: f64,
+    /// 按角色定位及有效属性（核心优先）筛出的合法推荐转换目标（最多 3 个）。
+    pub targets: Vec<ConversionTarget>,
+    /// 已知强化次数（`None` 表示导入数据未记录，按数值估算）。
+    pub enhances: Option<u8>,
+    /// 按原词条与首选目标上级变换石均值计算的预计评分变化（正数 = 净增，负数 = 亏损）。
+    pub score_delta: f64,
+    /// 预计亏损等级。
+    pub loss: ConversionLoss,
 }
 
 #[derive(Clone, Debug)]
 pub struct ConversionContext {
     pub useful: [bool; 9],
     pub core: [bool; 9],
+    pub style: Style,
+    pub scaling: usize,
+    pub slow: bool,
     pub hero_base: Stats,
     pub cr_cap: f64,
     pub cd_limit: Option<f64>,
@@ -701,7 +757,7 @@ pub struct ConversionContext {
 }
 
 impl ConversionContext {
-    fn crit_damage_cap(&self, speed: f64) -> Option<f64> {
+    pub(crate) fn crit_damage_cap(&self, speed: f64) -> Option<f64> {
         self.cd_limit.map(|_| {
             if self.twins {
                 self.cd_base - speed * 0.3
@@ -716,35 +772,358 @@ fn key_to_attr(key: usize) -> usize {
     if key >= 8 { key - 8 } else { key }
 }
 
+/// 装备属性转换合法性（参照游戏规则及 Fribbels E7 Optimizer `modificationFilter.js`）：
+/// - 武器不能出现防御（防御% / 固定防御）
+/// - 护甲不能出现攻击（攻击% / 固定攻击）
+/// - 不可与主属性或其余副属性完全重复（百分比与固定数值 key 不同，允许同属性共存）
+/// - 不可原样替换为自身已有词条
+fn can_convert_to_key(piece: &Piece, sub_idx: usize, key: usize) -> bool {
+    if key >= ATTRS.len() {
+        return false;
+    }
+    if piece.slot == 0 && matches!(key, 2 | 10) {
+        return false;
+    }
+    if piece.slot == 2 && matches!(key, 0 | 8) {
+        return false;
+    }
+    if key == piece.main.key() {
+        return false;
+    }
+    if piece.subs.get(sub_idx).is_some_and(|s| s.key() == key) {
+        return false;
+    }
+    piece
+        .subs
+        .iter()
+        .enumerate()
+        .all(|(j, stat)| j == sub_idx || stat.key() != key)
+}
+
 fn can_replace_sub_with_attr(piece: &Piece, sub_idx: usize, attr: usize) -> bool {
     let keys: &[usize] = match attr {
-        0 => &[0, 8],
-        1 => &[1, 9],
-        2 => &[2, 10],
+        0 => &[8, 0],
+        1 => &[9, 1],
+        2 => &[10, 2],
         3..=7 => &[attr],
         _ => return false,
     };
-    keys.iter().any(|&key| {
-        key != piece.main.key()
-            && piece
-                .subs
-                .iter()
-                .enumerate()
-                .all(|(j, stat)| j == sub_idx || stat.key() != key)
-    })
+    keys.iter()
+        .any(|&key| can_convert_to_key(piece, sub_idx, key))
 }
 
 fn has_valid_replacement(piece: &Piece, sub_idx: usize, useful: &[bool; 9]) -> bool {
-    (0..ATTRS.len()).any(|key| {
+    (0..ATTRS.len()).any(|key| useful[key_to_attr(key)] && can_convert_to_key(piece, sub_idx, key))
+}
+
+/// 上级变换石（Greater Modification Gem）按强化次数对应的数值区间 `[min, max]`。
+/// 数据对照 Fribbels E7 Optimizer `app/js/lib/constants.js` (`modValues.{reforged,unreforged}.greater`)。
+/// `enhances` 为 0..=5（0 = 初始未强化，1 = 强化 1 次……）。
+fn greater_mod_range(key: usize, reforged: bool, enhances: u8) -> (u16, u16) {
+    let idx = usize::from(enhances.min(5));
+    const REFORGED: [[(u16, u16); 6]; 11] = [
+        [
+            (44, 58),
+            (72, 99),
+            (101, 134),
+            (123, 153),
+            (149, 184),
+            (194, 217),
+        ], // 0 Attack
+        [
+            (214, 259),
+            (347, 448),
+            (490, 590),
+            (602, 685),
+            (715, 858),
+            (897, 995),
+        ], // 1 Health
+        [
+            (37, 44),
+            (50, 79),
+            (78, 103),
+            (96, 116),
+            (118, 142),
+            (148, 165),
+        ], // 2 Defense
+        [(2, 4), (4, 6), (6, 8), (8, 11), (10, 13), (11, 14)], // 3 Speed
+        [(3, 5), (5, 8), (8, 11), (11, 14), (14, 16), (16, 18)], // 4 CR
+        [(5, 8), (8, 11), (11, 15), (15, 19), (19, 22), (21, 24)], // 5 CD
+        [(5, 9), (10, 14), (14, 18), (18, 22), (22, 25), (24, 27)], // 6 Eff
+        [(5, 9), (10, 14), (14, 18), (18, 22), (22, 25), (24, 27)], // 7 Res
+        [(5, 9), (10, 14), (14, 18), (18, 22), (22, 25), (24, 27)], // 8 Atk%
+        [(5, 9), (10, 14), (14, 18), (18, 22), (22, 25), (24, 27)], // 9 Hp%
+        [(5, 9), (10, 14), (14, 18), (18, 22), (22, 25), (24, 27)], // 10 Def%
+    ];
+    const UNREFORGED: [[(u16, u16); 6]; 11] = [
+        [
+            (33, 47),
+            (50, 77),
+            (68, 101),
+            (79, 109),
+            (94, 129),
+            (128, 151),
+        ], // 0 Attack
+        [
+            (158, 203),
+            (235, 336),
+            (322, 422),
+            (378, 461),
+            (435, 578),
+            (561, 659),
+        ], // 1 Health
+        [(28, 35), (32, 61), (51, 76), (60, 80), (73, 97), (94, 111)], // 2 Defense
+        [(2, 4), (3, 5), (4, 6), (5, 8), (6, 9), (7, 10)],             // 3 Speed
+        [(2, 4), (3, 6), (5, 8), (7, 10), (9, 11), (10, 12)],          // 4 CR
+        [(4, 7), (6, 9), (8, 12), (11, 15), (13, 16), (14, 17)],       // 5 CD
+        [(4, 8), (7, 11), (10, 14), (13, 17), (15, 18), (16, 19)],     // 6 Eff
+        [(4, 8), (7, 11), (10, 14), (13, 17), (15, 18), (16, 19)],     // 7 Res
+        [(4, 8), (7, 11), (10, 14), (13, 17), (15, 18), (16, 19)],     // 8 Atk%
+        [(4, 8), (7, 11), (10, 14), (13, 17), (15, 18), (16, 19)],     // 9 Hp%
+        [(4, 8), (7, 11), (10, 14), (13, 17), (15, 18), (16, 19)],     // 10 Def%
+    ];
+    if key >= ATTRS.len() {
+        return (0, 0);
+    }
+    if reforged {
+        REFORGED[key][idx]
+    } else {
+        UNREFORGED[key][idx]
+    }
+}
+
+fn substat_score(key: usize, amount: f64) -> f64 {
+    const RATES: [f64; 11] = [0.0972, 0.02, 0.135, 2., 1.6, 1.14, 1., 1., 1., 1., 1.];
+    RATES.get(key).copied().unwrap_or(0.) * amount
+}
+
+fn estimated_enhances(piece: &Piece, sub_idx: usize) -> u8 {
+    if let Some(enhances) = piece.sub_enhances.get(sub_idx).copied().flatten() {
+        return enhances.min(5);
+    }
+    let Some(stat) = piece.subs.get(sub_idx) else {
+        return 0;
+    };
+    let reforged = piece.level >= 88;
+    let single_max = match stat.key() {
+        6..=10 => 9.,
+        4 => 6.,
+        5 => 8.,
+        3 => 5.,
+        0 => {
+            if reforged {
+                58.
+            } else {
+                47.
+            }
+        }
+        1 => {
+            if reforged {
+                259.
+            } else {
+                203.
+            }
+        }
+        2 => {
+            if reforged {
+                44.
+            } else {
+                35.
+            }
+        }
+        _ => 9.,
+    };
+    u8::from(stat.amount > single_max + 1e-4)
+}
+
+fn role_attr_priority(ctx: &ConversionContext) -> [usize; 8] {
+    let p = ctx.scaling.min(2);
+    let mut order = match ctx.style {
+        Style::Damage | Style::Counter | Style::Drain => [5, 4, p, 3, 7, 1, 2, 0],
+        Style::Fast => [3, 5, 4, p, 1, 2, 0, 6],
+        Style::Bruiser => [1, 5, 4, 2, 3, 0, 7, 6],
+        Style::Defense => [2, 5, 4, 1, 3, 7, 0, 6],
+        Style::Tank => [1, 2, 3, 7, 6, 0, 4, 5],
+        Style::Support => [3, 1, 7, 2, 6, 0, 4, 5],
+        Style::Resist => [7, 1, 2, 3, 6, 0, 4, 5],
+        Style::Control | Style::Disruptor => [3, 6, 1, 2, 7, 0, 4, 5],
+        Style::Opener => [3, 6, 1, 2, 0, 4, 5, 7],
+        Style::Attack => [0, 3, 6, 1, 2, 7, 4, 5],
+        Style::BulkyAttack => [0, 1, 2, 3, 6, 7, 4, 5],
+    };
+    // 去重并补齐剩余属性（例如 scaling == 1 时避免 1 重复、漏掉 6）。
+    let mut seen = [false; 8];
+    let mut dedup = [0usize; 8];
+    let mut len = 0;
+    for attr in order.into_iter().chain(0..8) {
+        if !seen[attr] {
+            seen[attr] = true;
+            dedup[len] = attr;
+            len += 1;
+        }
+    }
+    order = dedup;
+    // 慢速配装下，速度降权到其余属性之后。
+    if ctx.slow
+        && let Some(pos) = order.iter().position(|&a| a == 3)
+    {
+        let spd = order[pos];
+        for i in pos..7 {
+            order[i] = order[i + 1];
+        }
+        order[7] = spd;
+    }
+    order
+}
+
+fn recommend_conversion_targets(
+    piece: &Piece,
+    hint: &ConversionHint,
+    ctx: &ConversionContext,
+    raw: &Stats,
+    cd_cap: Option<f64>,
+) -> Vec<ConversionTarget> {
+    const EPS: f64 = 1e-4;
+    let reforged = piece.level >= 88;
+    let enhances = estimated_enhances(piece, hint.sub);
+    let order = role_attr_priority(ctx);
+    let rank_of = |attr: usize| order.iter().position(|&a| a == attr).unwrap_or(8);
+    let is_capped = |attr: usize| -> bool {
+        (attr == 4 && ctx.cr_cap > 0. && raw[4] >= ctx.cr_cap - EPS)
+            || (attr == 5 && cd_cap.is_some_and(|cap| raw[5] >= cap - EPS))
+            || ctx.maximum[attr].is_some_and(|max| raw[attr] >= max - EPS)
+    };
+
+    let ban_attr = match hint.kind {
+        ConversionKind::Overflow { attr } => Some(attr),
+        _ => None,
+    };
+    let only_attr = match hint.kind {
+        ConversionKind::Repair { attr } => Some(attr),
+        _ => None,
+    };
+    let preferred_attr = hint.suggest.map(|(attr, _)| attr);
+
+    let mut scored: Vec<((u8, u8, usize), ConversionTarget)> = Vec::new();
+    for key in 0..ATTRS.len() {
         let attr = key_to_attr(key);
-        useful[attr]
-            && key != piece.main.key()
-            && piece
-                .subs
-                .iter()
-                .enumerate()
-                .all(|(j, stat)| j == sub_idx || stat.key() != key)
-    })
+        if !ctx.useful[attr] || !can_convert_to_key(piece, hint.sub, key) {
+            continue;
+        }
+        if ban_attr == Some(attr) {
+            continue;
+        }
+        if only_attr.is_some_and(|target| target != attr) {
+            continue;
+        }
+        let capped = is_capped(attr);
+        // 溢出转换绝不推荐转入同样已达上限的属性。
+        if ban_attr.is_some() && capped {
+            continue;
+        }
+        let is_flat = key < 3;
+        let is_core = ctx.core[attr];
+        let tier = if preferred_attr == Some(attr) && !is_flat {
+            0
+        } else if preferred_attr == Some(attr) {
+            1
+        } else if !capped && is_core && !is_flat {
+            2
+        } else if !capped && !is_flat {
+            3
+        } else if !capped && is_core {
+            4
+        } else if !capped {
+            5
+        } else if is_core && !is_flat {
+            6
+        } else {
+            7
+        };
+        let target = ConversionTarget {
+            key,
+            range: greater_mod_range(key, reforged, enhances),
+            core: is_core,
+        };
+        scored.push(((tier, u8::from(is_flat), rank_of(attr)), target));
+    }
+    scored.sort_by_key(|(k, _)| *k);
+    // 若已有未达上限的推荐目标，则过滤掉已满上限的兜底项。
+    if scored.iter().any(|((tier, _, _), _)| *tier < 6) {
+        scored.retain(|((tier, _, _), _)| *tier < 6);
+    }
+    scored.into_iter().take(3).map(|(_, t)| t).collect()
+}
+
+fn populate_conversion_details(
+    piece: &Piece,
+    hint: &mut ConversionHint,
+    ctx: &ConversionContext,
+    raw: &Stats,
+    cd_cap: Option<f64>,
+) {
+    let targets = recommend_conversion_targets(piece, hint, ctx, raw, cd_cap);
+    let enhances = piece.sub_enhances.get(hint.sub).copied().flatten();
+    let old_gs = piece
+        .subs
+        .get(hint.sub)
+        .map_or(0., |stat| substat_score(stat.key(), stat.amount));
+    let new_gs = targets.first().map_or(old_gs, |t| {
+        let mid = (f64::from(t.range.0) + f64::from(t.range.1)) / 2.;
+        substat_score(t.key, mid)
+    });
+    let score_delta = new_gs - old_gs;
+    let loss_amount = (-score_delta).max(0.);
+    let loss = if loss_amount <= 0.5 {
+        ConversionLoss::None
+    } else if loss_amount <= 3.0 {
+        ConversionLoss::Low
+    } else if loss_amount <= 6.0 {
+        ConversionLoss::Medium
+    } else {
+        ConversionLoss::High
+    };
+    hint.targets = targets;
+    hint.enhances = enhances;
+    hint.score_delta = score_delta;
+    hint.loss = loss;
+}
+
+fn conversion_value_cap(stat: &GearStat) -> f64 {
+    match stat.key() {
+        // 效果命中 / 效果抗性 / 攻击% / 生命% / 防御%
+        6..=10 => 15.,
+        // 暴击率
+        4 => 11.,
+        // 暴击伤害
+        5 => 13.,
+        // 速度
+        3 => 8.,
+        // 固定攻击 / 固定生命 / 固定防御（对应 1 次强化常规上限）
+        0 => 100.,
+        1 => 450.,
+        2 => 75.,
+        _ => 0.,
+    }
+}
+
+/// 副属性仅在强化次数 <= 1，或数值不超过转换阈值时适合提示转换；
+/// 两者均超出时转换会大幅亏损属性且消耗变换石，不予推荐。
+fn is_convertible_substat(piece: &Piece, sub_idx: usize) -> bool {
+    const EPS: f64 = 1e-4;
+    let Some(stat) = piece.subs.get(sub_idx) else {
+        return false;
+    };
+    if piece
+        .sub_enhances
+        .get(sub_idx)
+        .copied()
+        .flatten()
+        .is_some_and(|enhances| enhances <= 1)
+    {
+        return true;
+    }
+    stat.amount <= conversion_value_cap(stat) + EPS
 }
 
 fn gem_capacity(attr: usize, hero_base: &Stats) -> f64 {
@@ -801,17 +1180,35 @@ impl Build {
             .count()
     }
 
+    /// 同目标值时优先减少无效副属性和面板溢出，按装备分单位比较。
+    pub(super) fn wasted_points(&self, useful: &[bool; 9], pieces: [&Piece; 6]) -> f64 {
+        let unused = pieces
+            .iter()
+            .flat_map(|p| &p.subs)
+            .filter(|stat| !useful[stat.index])
+            .map(|stat| substat_score(stat.key(), stat.amount))
+            .sum::<f64>();
+        unused
+            + [4, 5]
+                .into_iter()
+                .filter(|&i| useful[i])
+                .map(|i| substat_score(i, self.overflow.amount(i)))
+                .sum::<f64>()
+    }
+
     pub fn mean_score(&self) -> f64 {
         self.pieces.iter().map(Piece::equipment_score).sum::<u32>() as f64 / 6.
     }
 
     /// 计算一套 6 件方案的属性转换提示：
     /// 1. 先检查纯净条件：任一件有 >=2 条无效副属性、右侧主属性无效、已激活套装提供无效属性、
-    ///    或唯一无效副属性不在已转换位上时，整套返回全 `None`（其余 5 件也不考虑转换）。
-    /// 2. 接着处理属性溢出（特别是暴击率/暴伤/用户上限），优先在不掉出下限的前提下
-    ///    贪心消除或压低溢出。
+    ///    唯一无效副属性不在已转换位上、无可用有效目标词条、或该无效副属性强化次数 > 1 且数值
+    ///    超过转换阈值（命中/抗性/攻%/防%/生% 15%、暴击 11%、暴伤 13%、速度 8）时，整套返回
+    ///    全 `None`（其余 5 件也不考虑转换）。
+    /// 2. 接着处理属性溢出（特别是暴击率/暴伤/用户上限），优先在不掉出下限且不牺牲高强化
+    ///    副属性的前提下贪心消除或压低溢出。
     /// 3. 最后修复属性达标缺口（特别是暴击率及用户下限，含深渊优芬妮 2000 防）：
-    ///    先看现有净化位能否直接转入缺口属性，仍有缺口时再从空闲件的固定/非核心副属性挑选。
+    ///    先看现有净化位能否直接转入缺口属性，仍有缺口时再从空闲件的固定/非核心低强化副属性挑选。
     pub fn conversion_hints(&self, ctx: &ConversionContext) -> [Option<ConversionHint>; 6] {
         const EPS: f64 = 1e-4;
         let mut hints: [Option<ConversionHint>; 6] = std::array::from_fn(|_| None);
@@ -853,6 +1250,9 @@ impl Build {
             if piece.mods != 0 && piece.mods != bit {
                 return std::array::from_fn(|_| None);
             }
+            if !is_convertible_substat(piece, sub_idx) {
+                return std::array::from_fn(|_| None);
+            }
             if !has_valid_replacement(piece, sub_idx, &ctx.useful) {
                 return std::array::from_fn(|_| None);
             }
@@ -862,6 +1262,10 @@ impl Build {
                 suggest: None,
                 delta: 0.,
                 remaining: 0.,
+                targets: Vec::new(),
+                enhances: None,
+                score_delta: 0.,
+                loss: ConversionLoss::None,
             });
         }
 
@@ -884,15 +1288,7 @@ impl Build {
         let has_non_overflow_target = |piece: &Piece, sub_idx: usize, ban_attr: usize| -> bool {
             (0..ATTRS.len()).any(|key| {
                 let attr = key_to_attr(key);
-                if attr == ban_attr || !ctx.useful[attr] {
-                    return false;
-                }
-                if key == piece.main.key()
-                    || piece
-                        .subs
-                        .iter()
-                        .enumerate()
-                        .any(|(j, s)| j != sub_idx && s.key() == key)
+                if attr == ban_attr || !ctx.useful[attr] || !can_convert_to_key(piece, sub_idx, key)
                 {
                     return false;
                 }
@@ -952,6 +1348,7 @@ impl Build {
                             *sub_idx < 4
                                 && stat.index == attr
                                 && (piece.mods == 0 || piece.mods == (1u8 << sub_idx))
+                                && is_convertible_substat(piece, *sub_idx)
                                 && has_non_overflow_target(piece, *sub_idx, attr)
                         })
                         .map(|(sub_idx, stat)| {
@@ -987,6 +1384,7 @@ impl Build {
                                 *sub_idx < 4
                                     && stat.index == attr
                                     && (piece.mods == 0 || piece.mods == (1u8 << sub_idx))
+                                    && is_convertible_substat(piece, *sub_idx)
                                     && has_non_overflow_target(piece, *sub_idx, attr)
                             })
                             .map(|(sub_idx, stat)| {
@@ -1011,6 +1409,10 @@ impl Build {
                     suggest: None,
                     delta: excess,
                     remaining,
+                    targets: Vec::new(),
+                    enhances: None,
+                    score_delta: 0.,
+                    loss: ConversionLoss::None,
                 });
             }
         }
@@ -1062,6 +1464,7 @@ impl Build {
                         if sub_idx >= 4
                             || stat.index == attr
                             || (piece.mods != 0 && piece.mods != (1u8 << sub_idx))
+                            || !is_convertible_substat(piece, sub_idx)
                             || !can_replace_sub_with_attr(piece, sub_idx, attr)
                         {
                             continue;
@@ -1129,8 +1532,18 @@ impl Build {
                         suggest: Some((attr, missing)),
                         delta: missing,
                         remaining: 0.,
+                        targets: Vec::new(),
+                        enhances: None,
+                        score_delta: 0.,
+                        loss: ConversionLoss::None,
                     });
                 }
+            }
+        }
+
+        for piece in &self.pieces {
+            if let Some(hint) = &mut hints[piece.slot] {
+                populate_conversion_details(piece, hint, ctx, &raw, cd_cap);
             }
         }
 
@@ -1140,13 +1553,16 @@ impl Build {
     /// 计算一套 6 件方案能否通过「单件最多转换 1 条副属性」达到最终面板纯净。
     /// 返回各槽位可转换的副属性下标（0..4）；若存在任一不适配条件（非 6 件、
     /// 激活套装提供无效属性、右侧主属性无效、单件存在超过 1 条无效副属性、
-    /// 唯一无效副属性不是已转换槽位、或无可用有效目标词条），返回全 `[None; 6]`。
-    /// 6 件本身已纯净时同样返回全 `[None; 6]`。
+    /// 唯一无效副属性不是已转换槽位、超出强化次数与数值转换阈值、或无可用有效目标词条），
+    /// 返回全 `[None; 6]`。6 件本身已纯净时同样返回全 `[None; 6]`。
     #[cfg(test)]
     pub fn purification_hints(&self, useful: &[bool; 9]) -> [Option<usize>; 6] {
         let ctx = ConversionContext {
             useful: *useful,
             core: [false; 9],
+            style: Style::Damage,
+            scaling: 0,
+            slow: false,
             hero_base: [1000., 5000., 600., 100., 15., 150., 0., 0., 3.],
             cr_cap: 0.,
             cd_limit: None,
@@ -1441,7 +1857,7 @@ use score::score_parts;
 #[cfg(test)]
 use score::{CRIT_DEVIATION_RATIO, crit_deviation_burden, crit_deviation_factor, effective_scorer};
 pub(crate) use search::set_shortage;
-pub(super) use search::solve_available;
 pub use search::{Analysis, Objective, analyze, solve};
 #[cfg(test)]
 use search::{Finalists, Frontier, full_search};
+pub(super) use search::{ReforgePreview, solve_available, solve_with_items};

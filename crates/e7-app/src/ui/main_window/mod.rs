@@ -45,7 +45,7 @@ const TAB_W: f32 = 112.0;
 const TAB_H: f32 = 34.0;
 /// 主窗口左侧栏宽度。
 const SIDEBAR_WIDTH: u16 = 316;
-const MAIN_TITLE: &str = "第七史诗助手 · Orbis";
+const MAIN_TITLE: &str = "E7-Loom";
 /// 日志面板保留的最大条数。
 const MAX_LOG_LINES: usize = 500;
 /// 主窗口初始尺寸。
@@ -65,7 +65,7 @@ const OVERLAY_WINDOW_SIZE: (f32, f32) = overlay_dock::CARD_SIZE;
 /// 取 80 而不取 76：椭圆裁剪在奇数像素上会偏半像素显得略扁，偶数直径对称；
 /// 同时 80×80 的触控面积比 76 大约 11%，单击命中更宽松。
 /// 悬浮窗的窗口标题。辅助线程（`overlay_dock`）靠它找到窗口，所以必须唯一、固定。
-const OVERLAY_TITLE: &str = "E7 悬浮窗";
+const OVERLAY_TITLE: &str = "E7-Loom 悬浮窗";
 
 // ---------------------------------------------------------------------------
 // 后台共享状态
@@ -466,6 +466,7 @@ enum Panel {
     GearSets(fitting::SetPicker),
     GearTags,
     GearRoster,
+    BatchRefine,
     CloudSync,
     Hotspot,
 }

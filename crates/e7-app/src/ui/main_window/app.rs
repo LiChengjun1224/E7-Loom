@@ -88,13 +88,21 @@ impl ShopBotApp {
                 iced::time::every(Duration::from_millis(90)).map(|_| Message::RevealMain),
             ])
         };
-        let dismiss = if self.panel.is_some() && !self.is_running {
-            iced::event::listen_with(|event, _, _| match event {
-                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-                    ..
-                }) => Some(Message::Dismiss),
-                _ => None,
+        let dismiss_prefs = self.panel.is_none()
+            && self.page == Page::Library
+            && self.fitting.can_dismiss_prefs_preview();
+        let dismiss = if self.panel.is_some() || dismiss_prefs {
+            iced::event::listen_with(|event, status, _| {
+                if status != iced::event::Status::Ignored {
+                    return None;
+                }
+                match event {
+                    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                        ..
+                    }) => Some(Message::Dismiss),
+                    _ => None,
+                }
             })
         } else {
             Subscription::none()
@@ -166,11 +174,44 @@ impl ShopBotApp {
                 }
             }
             Message::Dismiss => {
-                self.fitting.cloud_confirm = false;
-                self.fitting.reference_menu = false;
+                // 逐层退出：先关确认框或内层下拉/菜单，再关弹窗或偏好预览。
+                if self.fitting.cloud_confirm {
+                    self.fitting.cloud_confirm = false;
+                    return Task::none();
+                }
+                if self.fitting.menu.is_some() {
+                    self.fitting.menu = None;
+                    return Task::none();
+                }
+                if self.fitting.reference_menu {
+                    self.fitting.reference_menu = false;
+                    return Task::none();
+                }
+                if self.panel.is_none()
+                    && self.page == Page::Library
+                    && self.fitting.can_dismiss_prefs_preview()
+                {
+                    self.fitting.cancel_prefs_preview();
+                    return Task::none();
+                }
                 self.fitting.reset_confirm = false;
-                self.panel =
-                    (self.panel == Some(Panel::DiagnosticWindows)).then_some(Panel::Diagnostics);
+                let return_refine = self.fitting.batch.return_to_refine
+                    && matches!(
+                        self.panel,
+                        Some(Panel::GearTags | Panel::GearSets(_) | Panel::Artifacts)
+                    );
+                if return_refine {
+                    self.fitting.batch.return_to_refine = false;
+                    self.panel = Some(Panel::BatchRefine);
+                } else {
+                    if self.panel == Some(Panel::BatchRefine) {
+                        self.fitting.batch.refine_hero = None;
+                        self.fitting.batch.refine_focus_stat = None;
+                        self.fitting.batch.return_to_refine = false;
+                    }
+                    self.panel = (self.panel == Some(Panel::DiagnosticWindows))
+                        .then_some(Panel::Diagnostics);
+                }
                 self.filter.clear();
                 self.close_library_facets();
                 Task::none()

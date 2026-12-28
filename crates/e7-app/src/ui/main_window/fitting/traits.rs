@@ -195,6 +195,7 @@ impl Fitting {
             container(info).width(300),
             tooltip::Position::Bottom,
         )
+        .delay(epic::TIP_PREVIEW)
         .padding(12)
         .gap(6)
         .snap_within_viewport(true)
@@ -329,7 +330,7 @@ impl Fitting {
                     }
                     // 已建联动在前，新建入口紧随其后，固定四列不破版。
                     links = links.push(choice("＋ 添加组合", false, Some(Event::EditLink(None))));
-                    if cells < 3 {
+                    if cells < 3 && !self.batch.return_to_refine {
                         links = links.push(choice(
                             "帕累托前沿",
                             false,
@@ -538,21 +539,22 @@ impl Fitting {
 
     fn links(&self, goal: &Goal) -> Element<'static, Message> {
         let suggested = self.suggested_analysis(goal);
-        let mode = grid_row("评分模式")
-            .push(choice(
-                if self.range.objective().is_some() {
-                    "技能优先"
-                } else {
-                    "综合评分"
-                },
-                self.analysis.is_none(),
-                Some(Event::Analysis(None)),
-            ))
-            .push(choice(
+        let mut mode = grid_row("评分模式").push(choice(
+            if self.range.objective().is_some() {
+                "技能优先"
+            } else {
+                "综合评分"
+            },
+            self.analysis.is_none(),
+            Some(Event::Analysis(None)),
+        ));
+        if !self.batch.return_to_refine {
+            mode = mode.push(choice(
                 "帕累托前沿（双目标）",
                 self.analysis.is_some(),
                 Some(Event::Analysis(Some(suggested))),
             ));
+        }
         let mut body = column![mode].spacing(GAP);
         if let Some(a) = self.analysis {
             let axis = self.choosing_axis;
@@ -748,7 +750,8 @@ impl Fitting {
                     row![
                         edit,
                         button(text("移除").size(12))
-                            .style(|_, s| epic::button_style(ButtonKind::Ghost, s))
+                            .padding([5, 10])
+                            .style(|_, s| epic::button_style(ButtonKind::Danger, s))
                             .on_press(action(Event::ToggleTag(tag)))
                     ]
                     .align_y(Center),
@@ -838,9 +841,15 @@ fn with_hint(
 ) -> Element<'static, Message> {
     tooltip(
         content,
-        container(text(hint.into()).size(12)).max_width(300),
+        container(
+            text(hint.into())
+                .size(12)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        )
+        .max_width(300),
         tooltip::Position::Top,
     )
+    .delay(epic::TIP_DETAIL)
     .padding(8)
     .gap(5)
     .snap_within_viewport(true)
@@ -929,7 +938,13 @@ impl ShopBotApp {
             Space::new().width(Length::Fill),
             state.tag_help(&goal),
             auto,
-            action_button("完成", Message::Dismiss, ButtonKind::Secondary)
+            action_button_sized(
+                "完成",
+                Message::Dismiss,
+                ButtonKind::Secondary,
+                13.,
+                [5, 12]
+            )
         ]
         .height(32)
         .spacing(8)

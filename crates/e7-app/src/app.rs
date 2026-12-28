@@ -14,12 +14,14 @@ pub fn gear_file() -> Option<PathBuf> {
     .then_some(path)
 }
 
-/// 默认配置文件路径
+/// 默认配置文件路径（优先读取 `E7_LOOM_PROFILE`，兼容旧环境变量 `E7_SHOP_BOT_PROFILE` 与 `.e7-shop-bot` 目录）
 pub fn default_profile_path() -> PathBuf {
-    if let Ok(val) = std::env::var("E7_SHOP_BOT_PROFILE") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+    for key in ["E7_LOOM_PROFILE", "E7_SHOP_BOT_PROFILE"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
         }
     }
     dirs_or_home().join(".e7-shop-bot").join("profile.json")
