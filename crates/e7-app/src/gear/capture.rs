@@ -996,22 +996,110 @@ fn convert_report(account: &Value, db: &Static) -> Result<(Value, Report), Strin
 // 上传解析（curl 子进程，与 catalog 下载同一路径；显式触发、绕过环境代理）
 // ---------------------------------------------------------------------------
 
-pub(crate) fn curl_command() -> Result<std::process::Command, String> {
-    #[cfg(windows)]
-    let mut command = {
-        let system_curl = std::env::var_os("SystemRoot")
-            .map(|root| PathBuf::from(root).join("System32/curl.exe"))
-            .filter(|path| path.is_file());
-        match system_curl {
-            Some(path) => std::process::Command::new(path),
-            None => std::process::Command::new("curl.exe"),
-        }
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SchannelRevoke {
+    None,
+    NoRevokeOnly,
+    BestEffort,
+}
+
+#[cfg(any(windows, test))]
+fn parse_schannel_revoke(version_stdout: &str) -> SchannelRevoke {
+    let first_line = version_stdout.lines().next().unwrap_or_default();
+    let lower = first_line.to_ascii_lowercase();
+    if !lower.contains("schannel") && !lower.contains("winssl") {
+        return SchannelRevoke::None;
+    }
+    let version = first_line.split_whitespace().nth(1).unwrap_or_default();
+    let mut parts = version.split('.');
+    let Some(major) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return SchannelRevoke::None;
     };
+    let Some(minor) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return SchannelRevoke::None;
+    };
+    if (major, minor) >= (7, 70) {
+        SchannelRevoke::BestEffort
+    } else if (major, minor) >= (7, 44) {
+        SchannelRevoke::NoRevokeOnly
+    } else {
+        SchannelRevoke::None
+    }
+}
+
+#[cfg(windows)]
+fn resolve_curl_path() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32/curl.exe"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("curl.exe"))
+}
+
+#[cfg(windows)]
+fn detect_schannel_revoke(exe: &Path) -> SchannelRevoke {
+    static MODE: OnceLock<SchannelRevoke> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mut cmd = std::process::Command::new(exe);
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
+        cmd.args(["-q", "--version"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| parse_schannel_revoke(&String::from_utf8_lossy(&out.stdout)))
+            .unwrap_or(SchannelRevoke::None)
+    })
+}
+
+fn curl_command_inner(skip_revoke: bool) -> Result<std::process::Command, String> {
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
+    let command = {
+        let exe = resolve_curl_path();
+        let mut cmd = std::process::Command::new(&exe);
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
+        // -q 必须作为首个参数，确保忽略用户环境中的 _curlrc。
+        cmd.arg("-q");
+        match (detect_schannel_revoke(&exe), skip_revoke) {
+            (SchannelRevoke::BestEffort, false) => {
+                cmd.arg("--ssl-revoke-best-effort");
+            }
+            (SchannelRevoke::BestEffort, true) | (SchannelRevoke::NoRevokeOnly, _) => {
+                cmd.arg("--ssl-no-revoke");
+            }
+            (SchannelRevoke::None, _) => {}
+        }
+        cmd
+    };
     #[cfg(not(windows))]
-    let command = std::process::Command::new("curl");
+    let command = {
+        let _ = skip_revoke;
+        let mut cmd = std::process::Command::new("curl");
+        cmd.arg("-q");
+        cmd
+    };
     Ok(command)
+}
+
+pub(crate) fn curl_command() -> Result<std::process::Command, String> {
+    curl_command_inner(false)
+}
+
+pub(crate) fn curl_command_no_revoke() -> Result<std::process::Command, String> {
+    curl_command_inner(true)
+}
+
+pub(crate) fn can_retry_without_revoke() -> bool {
+    #[cfg(windows)]
+    {
+        detect_schannel_revoke(&resolve_curl_path()) == SchannelRevoke::BestEffort
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 pub fn upload_pcap(path: &Path, interface: &str) -> Result<Value, String> {
@@ -1055,12 +1143,10 @@ pub fn upload_pcap(path: &Path, interface: &str) -> Result<Value, String> {
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
     let args = [
-        "-q".to_string(),
         "-sS".to_string(),
         "-f".to_string(),
-        // 不走环境/系统代理：上传通道直连，避免代理残留配置让请求失败或被转发。
-        "--noproxy".to_string(),
-        "*".to_string(),
+        "--connect-timeout".to_string(),
+        "10".to_string(),
         "--proto".to_string(),
         proto.to_string(),
         "--max-time".to_string(),
@@ -1088,28 +1174,43 @@ pub fn upload_pcap(path: &Path, interface: &str) -> Result<Value, String> {
         "-F".to_string(),
         format!(r#"file=@"{escaped_path}";type=application/vnd.tcpdump.pcap"#),
         "--".to_string(),
-        endpoint,
+        endpoint.clone(),
     ];
     const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
     use std::io::Read;
-    let mut attempt = 0;
+    let mut route = super::cloud::Route::Direct;
+    let mut skip_revoke = false;
+    let mut retried_transient = false;
     loop {
-        let mut child = curl_command()?
+        let mut command = if skip_revoke {
+            curl_command_no_revoke()?
+        } else {
+            curl_command()?
+        };
+        route.configure(&mut command);
+        let mut child = command
             .args(&args)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|_| "系统 curl 不可用")?;
+        // 并发排空 stderr，避免 stdout/stderr 双向管道缓冲写满导致死锁。
+        let stderr_reader = child.stderr.take().map(|err| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = err.take(64 * 1024).read_to_end(&mut buf);
+                buf
+            })
+        });
         let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
         if let Some(out) = child.stdout.take() {
             out.take(MAX_RESPONSE_BYTES + 1)
                 .read_to_end(&mut stdout)
                 .map_err(|_| "读取上传响应失败")?;
         }
-        if let Some(err) = child.stderr.take() {
-            let _ = err.take(64 * 1024).read_to_end(&mut stderr);
-        }
+        let stderr = stderr_reader
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
         let status = child.wait().map_err(|_| "等待上传进程失败")?;
         if stdout.len() as u64 > MAX_RESPONSE_BYTES {
             return Err("云端返回内容过大，已中止解析".into());
@@ -1117,9 +1218,34 @@ pub fn upload_pcap(path: &Path, interface: &str) -> Result<Value, String> {
         if status.success() {
             return serde_json::from_slice(&stdout).map_err(|_| "云端返回无法识别".to_string());
         }
-        // 传输层抖动重试一次；HTTP 错误（curl 22）与参数错误不重试。
-        if attempt == 0 && matches!(status.code(), Some(7 | 28 | 35 | 52 | 56)) {
-            attempt += 1;
+        let code = status.code();
+        // 明确 TLS 失败（curl 35）优先降级在线吊销检查；直连连通性/超时失败先切代理，无代理时再降级重试。
+        if !skip_revoke
+            && endpoint.starts_with("https://")
+            && code == Some(35)
+            && can_retry_without_revoke()
+        {
+            skip_revoke = true;
+            continue;
+        }
+        if matches!(route, super::cloud::Route::Direct)
+            && matches!(code, Some(6 | 7 | 28 | 35))
+            && let Some(proxy) = super::cloud::proxy_for_url(&endpoint)
+        {
+            route = proxy;
+            skip_revoke = false;
+            continue;
+        }
+        if !skip_revoke
+            && endpoint.starts_with("https://")
+            && code == Some(28)
+            && can_retry_without_revoke()
+        {
+            skip_revoke = true;
+            continue;
+        }
+        if !retried_transient && matches!(code, Some(7 | 28 | 35 | 52 | 56)) {
+            retried_transient = true;
             std::thread::sleep(std::time::Duration::from_secs(1));
             continue;
         }

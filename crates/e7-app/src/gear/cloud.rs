@@ -7,7 +7,7 @@
 //! 云端和采集快照独立保存。只读云端数据，不上传。
 
 mod network;
-pub(crate) use network::recent_requests;
+pub(crate) use network::{Route, proxy_for_url, recent_requests};
 
 use super::*;
 use capture::Report;
@@ -366,17 +366,27 @@ enum Request<'a> {
 
 fn api_at(base: &str, path: &str, request: Request<'_>) -> Result<Value, Failure> {
     let mut route = network::Route::Direct;
+    let mut skip_revoke = false;
     loop {
         let started = std::time::Instant::now();
-        let (output, exit) = transfer(base, path, &request, &route)?;
+        let (output, exit) = transfer(base, path, &request, &route, skip_revoke)?;
         let reply = network::Transfer::parse(&output, exit);
         network::record(path, &route, started.elapsed(), &reply);
+        if !skip_revoke
+            && base.starts_with("https://")
+            && capture::can_retry_without_revoke()
+            && reply.can_retry_without_revoke()
+        {
+            skip_revoke = true;
+            continue;
+        }
         if base == API_BASE
             && matches!(route, network::Route::Direct)
             && reply.can_switch()
             && let Some(proxy) = network::proxy()
         {
             route = proxy;
+            skip_revoke = false;
             continue;
         }
         if exit != Some(0) || reply.status == 0 {
@@ -391,12 +401,17 @@ fn transfer(
     path: &str,
     request: &Request<'_>,
     route: &network::Route,
+    skip_revoke: bool,
 ) -> Result<(String, Option<i32>), Failure> {
     use std::io::Read;
     const MAX_API_BYTES: u64 = 32 * 1024 * 1024;
-    let mut command = capture::curl_command().map_err(Failure::local)?;
+    let mut command = if skip_revoke {
+        capture::curl_command_no_revoke()
+    } else {
+        capture::curl_command()
+    }
+    .map_err(Failure::local)?;
     command.args([
-        "-q",
         "-sS",
         "--connect-timeout",
         "6",
@@ -450,7 +465,10 @@ fn transfer(
         .take(MAX_API_BYTES + 1)
         .read_to_end(&mut stdout_bytes);
     let status_exit = child.wait().map_err(|_| Failure::local("请求失败"))?;
-    written.map_err(|_| Failure::local("请求数据写入失败"))?;
+    // 若 curl 在读完 stdin 前已异常退出（如 TLS/连接失败导致 BrokenPipe），保留真实 curl 退出码供重试与切代理判断。
+    if status_exit.success() {
+        written.map_err(|_| Failure::local("请求数据写入失败"))?;
+    }
     read_res.map_err(|_| Failure::local("读取响应失败"))?;
     if stdout_bytes.len() as u64 > MAX_API_BYTES {
         return Err(Failure::local("云端响应内容过大，已中止读取"));

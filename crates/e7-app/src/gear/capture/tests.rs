@@ -566,3 +566,63 @@ fn pcap_header_is_linktype_raw() {
     assert_eq!(u32::from_le_bytes(bytes[20..24].try_into().unwrap()), 101);
     assert_eq!(bytes.len(), 24 + 16 + 2);
 }
+
+#[test]
+fn schannel_revoke_detection_covers_all_curl_versions_and_backends() {
+    assert_eq!(
+        parse_schannel_revoke(
+            "curl 8.23.0 (Windows) libcurl/8.23.0 Schannel zlib/1.3.2 WinIDN WinLDAP\n"
+        ),
+        SchannelRevoke::BestEffort
+    );
+    assert_eq!(
+        parse_schannel_revoke("curl 7.70.0 (Windows) libcurl/7.70.0 Schannel"),
+        SchannelRevoke::BestEffort
+    );
+    assert_eq!(
+        parse_schannel_revoke("curl 7.69.1 (Windows) libcurl/7.69.1 Schannel"),
+        SchannelRevoke::NoRevokeOnly
+    );
+    assert_eq!(
+        parse_schannel_revoke("curl 7.55.1 (Windows) libcurl/7.55.1 WinSSL"),
+        SchannelRevoke::NoRevokeOnly
+    );
+    assert_eq!(
+        parse_schannel_revoke("curl 8.10.0 (x86_64-pc-linux-gnu) libcurl/8.10.0 OpenSSL/3.0.13"),
+        SchannelRevoke::None
+    );
+    assert_eq!(
+        parse_schannel_revoke("curl 7.40.0 (Windows) libcurl/7.40.0 WinSSL"),
+        SchannelRevoke::None
+    );
+    assert_eq!(parse_schannel_revoke(""), SchannelRevoke::None);
+}
+
+#[test]
+fn curl_command_places_disable_rc_first_and_applies_revoke_strategy() {
+    let default_cmd = curl_command().unwrap();
+    let default_args: Vec<_> = default_cmd.get_args().collect();
+    assert_eq!(
+        default_args.first().copied(),
+        Some(std::ffi::OsStr::new("-q"))
+    );
+
+    let fallback_cmd = curl_command_no_revoke().unwrap();
+    let fallback_args: Vec<_> = fallback_cmd.get_args().collect();
+    assert_eq!(
+        fallback_args.first().copied(),
+        Some(std::ffi::OsStr::new("-q"))
+    );
+
+    #[cfg(windows)]
+    if can_retry_without_revoke() {
+        assert_eq!(
+            default_args.get(1).copied(),
+            Some(std::ffi::OsStr::new("--ssl-revoke-best-effort"))
+        );
+        assert_eq!(
+            fallback_args.get(1).copied(),
+            Some(std::ffi::OsStr::new("--ssl-no-revoke"))
+        );
+    }
+}

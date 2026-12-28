@@ -646,39 +646,66 @@ fn now() -> u64 {
 }
 
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    let mut command = super::capture::curl_command()?;
     const MAX_FETCH_BYTES: u64 = 4_194_304;
-    let mut child = command
-        .args([
-            "-q",
-            "-fsS",
-            "--proto",
-            "=https",
-            "--max-time",
-            "18",
-            "--max-filesize",
-            "4194304",
-            "--",
-            url,
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|_| "系统 curl 不可用")?;
-    let mut bytes = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        out.take(MAX_FETCH_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "读取网络响应失败")?;
+    let mut route = super::cloud::Route::Direct;
+    let mut skip_revoke = false;
+    loop {
+        let mut command = if skip_revoke {
+            super::capture::curl_command_no_revoke()?
+        } else {
+            super::capture::curl_command()?
+        };
+        route.configure(&mut command);
+        let mut child = command
+            .args([
+                "-fsS",
+                "--proto",
+                "=https",
+                "--connect-timeout",
+                "6",
+                "--max-time",
+                "18",
+                "--max-filesize",
+                "4194304",
+                "--",
+                url,
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|_| "系统 curl 不可用")?;
+        let mut bytes = Vec::new();
+        if let Some(out) = child.stdout.take() {
+            out.take(MAX_FETCH_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "读取网络响应失败")?;
+        }
+        let status = child.wait().map_err(|_| "网络不可用或请求超时")?;
+        if !status.success() {
+            let code = status.code();
+            if !skip_revoke && code == Some(35) && super::capture::can_retry_without_revoke() {
+                skip_revoke = true;
+                continue;
+            }
+            if matches!(route, super::cloud::Route::Direct)
+                && matches!(code, Some(6 | 7 | 28 | 35))
+                && let Some(proxy) = super::cloud::proxy_for_url(url)
+            {
+                route = proxy;
+                skip_revoke = false;
+                continue;
+            }
+            if !skip_revoke && code == Some(28) && super::capture::can_retry_without_revoke() {
+                skip_revoke = true;
+                continue;
+            }
+            return Err("网络不可用或请求超时".into());
+        }
+        if bytes.len() as u64 > MAX_FETCH_BYTES {
+            return Err("数据体积超过 4 MiB 上限".into());
+        }
+        return Ok(bytes);
     }
-    let status = child.wait().map_err(|_| "网络不可用或请求超时")?;
-    if !status.success() {
-        return Err("网络不可用或请求超时".into());
-    }
-    if bytes.len() as u64 > MAX_FETCH_BYTES {
-        return Err("数据体积超过 4 MiB 上限".into());
-    }
-    Ok(bytes)
 }
 
 fn refresh_primary(old: &Catalog, apk: Option<&Path>) -> Result<Option<Catalog>, String> {

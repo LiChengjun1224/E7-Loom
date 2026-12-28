@@ -2,7 +2,7 @@
 use super::Failure;
 use std::process::Command;
 
-pub(super) enum Route {
+pub(crate) enum Route {
     Direct,
     Environment,
     Windows(String),
@@ -17,7 +17,7 @@ impl Route {
         }
     }
 
-    pub(super) fn configure(&self, command: &mut Command) {
+    pub(crate) fn configure(&self, command: &mut Command) {
         match self {
             Self::Direct => {
                 command.args(["--noproxy", "*"]);
@@ -31,12 +31,27 @@ impl Route {
 }
 
 pub(super) fn proxy() -> Option<Route> {
+    proxy_for_url(super::API_BASE)
+}
+
+/// 按目标 URL 解析可用代理（优先环境变量，其次 Windows 系统代理），自动跳过回环与排除列表。
+pub(crate) fn proxy_for_url(url: &str) -> Option<Route> {
     let env = |key: &str| std::env::var(key).unwrap_or_default();
-    let host = super::API_BASE
-        .strip_prefix("https://")?
-        .split('/')
+    let authority = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?
+        .split(['/', '?', '#'])
         .next()?;
-    if bypass(host, &env("no_proxy")) || bypass(host, &env("NO_PROXY")) {
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    }
+    .to_ascii_lowercase();
+    if host.is_empty() || matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        return None;
+    }
+    if bypass(&host, &env("no_proxy")) || bypass(&host, &env("NO_PROXY")) {
         return None;
     }
     if ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]
@@ -48,7 +63,7 @@ pub(super) fn proxy() -> Option<Route> {
     #[cfg(windows)]
     {
         if setting("ProxyEnable")?.as_str() != "0x1"
-            || bypass(host, &setting("ProxyOverride").unwrap_or_default())
+            || bypass(&host, &setting("ProxyOverride").unwrap_or_default())
         {
             return None;
         }
@@ -61,6 +76,12 @@ pub(super) fn proxy() -> Option<Route> {
 fn bypass(host: &str, rules: &str) -> bool {
     rules.split([',', ';']).any(|rule| {
         let rule = rule.trim().to_ascii_lowercase();
+        if rule.is_empty() {
+            return false;
+        }
+        if rule == "<local>" {
+            return !host.contains('.');
+        }
         let suffix = rule.trim_start_matches("*.").trim_start_matches('.');
         rule == "*"
             || host == suffix
@@ -101,22 +122,39 @@ fn setting(key: &str) -> Option<String> {
 
 #[cfg(any(windows, test))]
 fn https_proxy(spec: &str) -> Option<String> {
-    let address = if spec.contains('=') {
-        spec.split(';')
-            .filter_map(|pair| pair.split_once('='))
-            .find(|(protocol, _)| protocol.trim().eq_ignore_ascii_case("https"))?
-            .1
+    let (address, is_socks) = if spec.contains('=') {
+        let mut https = None;
+        let mut socks = None;
+        for (protocol, value) in spec.split(';').filter_map(|pair| pair.split_once('=')) {
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            if protocol.trim().eq_ignore_ascii_case("https") {
+                https = Some(value);
+            } else if protocol.trim().eq_ignore_ascii_case("socks") {
+                socks = Some(value);
+            }
+        }
+        if let Some(addr) = https {
+            (addr, false)
+        } else {
+            (socks?, true)
+        }
     } else {
-        spec
+        (spec.trim(), false)
     };
-    let address = address.trim();
     if address.is_empty()
         || address.contains(['@', ';', '?', '#'])
         || address.chars().any(char::is_whitespace)
     {
         return None;
     }
-    Some(address.to_owned())
+    if is_socks && !address.contains("://") {
+        Some(format!("socks5h://{address}"))
+    } else {
+        Some(address.to_owned())
+    }
 }
 
 pub(super) fn timeout(path: &str) -> &'static str {
@@ -129,13 +167,15 @@ pub(super) fn timeout(path: &str) -> &'static str {
 }
 
 // 只有最后一行是 curl 元数据，响应正文不能决定是否重发。
-pub(super) const TRAILER: &str = "\n%{http_code} %{size_request} %{time_appconnect}";
+pub(super) const TRAILER: &str =
+    "\n%{http_code} %{size_request} %{time_appconnect} %{time_connect}";
 
 pub(super) struct Transfer<'a> {
     pub body: &'a str,
     pub status: u16,
     pub exit: Option<i32>,
     unsent: bool,
+    tcp_connected: bool,
 }
 
 impl<'a> Transfer<'a> {
@@ -143,21 +183,33 @@ impl<'a> Transfer<'a> {
         let (body, trailer) = stdout.rsplit_once('\n').unwrap_or((stdout, ""));
         let mut fields = trailer.split_whitespace();
         let http = fields.next();
+        let sent = fields.next();
+        let appconnect = fields.next().and_then(|v| v.parse::<f64>().ok());
+        let connect = fields.next().and_then(|v| v.parse::<f64>().ok());
+        let valid_tail = fields.next().is_none();
         let unsent = body.is_empty()
             && http == Some("000")
-            && fields.next() == Some("0")
-            && fields.next().and_then(|v| v.parse::<f64>().ok()) == Some(0.0)
-            && fields.next().is_none();
+            && sent == Some("0")
+            && appconnect == Some(0.0)
+            && valid_tail;
+        let tcp_connected = connect.is_some_and(|v| v > 0.0);
         Self {
             body,
             status: http.and_then(|v| v.parse().ok()).unwrap_or(0),
             exit,
             unsent,
+            tcp_connected,
         }
     }
 
     pub(super) fn can_switch(&self) -> bool {
         self.unsent && matches!(self.exit, Some(6 | 7 | 28 | 35))
+    }
+
+    /// TCP 已连通但 TLS 握手阶段仍失败/超时（常见于 Schannel 在线 CRL 被黑洞或校验失败）时，
+    /// 尚未发送任何 HTTP 请求，可安全降级为 --ssl-no-revoke 重试一次。
+    pub(super) fn can_retry_without_revoke(&self) -> bool {
+        self.unsent && (self.exit == Some(35) || (self.exit == Some(28) && self.tcp_connected))
     }
 
     pub(super) fn error(&self, path: &str, route: &Route) -> Failure {
@@ -252,6 +304,11 @@ mod tests {
         for exit in [0, 18, 56, 60, 77] {
             assert!(!Transfer::parse("\n000 0 0.000000", Some(exit)).can_switch());
         }
+        assert!(Transfer::parse("\n000 0 0.000000 0.030000", Some(35)).can_retry_without_revoke());
+        assert!(Transfer::parse("\n000 0 0.000000 0.030000", Some(28)).can_retry_without_revoke());
+        assert!(!Transfer::parse("\n000 0 0.000000 0.000000", Some(28)).can_retry_without_revoke());
+        assert!(!Transfer::parse("\n000 0 0.150000 0.030000", Some(28)).can_retry_without_revoke());
+        assert!(!Transfer::parse("\n000 0 0.000000 0.030000", Some(7)).can_retry_without_revoke());
     }
 
     #[test]
@@ -265,9 +322,21 @@ mod tests {
             Some("127.0.0.1:7890")
         );
         assert!(https_proxy("http=a:80").is_none());
+        assert_eq!(
+            https_proxy("socks=127.0.0.1:10808").as_deref(),
+            Some("socks5h://127.0.0.1:10808")
+        );
+        assert_eq!(
+            https_proxy("http=a:80;socks=127.0.0.1:10808").as_deref(),
+            Some("socks5h://127.0.0.1:10808")
+        );
         assert!(https_proxy("http://user:password@localhost:80").is_none());
-        assert!(bypass("e7bot.top", "localhost,.E7BOT.TOP"));
         assert!(bypass("e7bot.top", "<local>;*.e7bot.top"));
+        assert!(bypass("intranet", "<local>"));
+        assert!(!bypass("e7bot.top", "<local>"));
+        assert!(proxy_for_url("http://127.0.0.1:8080/test").is_none());
+        assert!(proxy_for_url("https://localhost:8443/test").is_none());
+        assert!(bypass("e7bot.top", "localhost,.E7BOT.TOP"));
         assert!(!bypass("e7bot.top", "not-e7bot.top;localhost"));
     }
 

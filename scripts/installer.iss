@@ -2,7 +2,7 @@
   #define MyAppName "E7-Loom"
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.9"
+  #define MyAppVersion "0.2.0"
 #endif
 #ifndef MySourceDir
   #define MySourceDir "..\release\E7-Loom-portable"

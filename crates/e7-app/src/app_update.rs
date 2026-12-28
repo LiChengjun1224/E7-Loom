@@ -283,6 +283,10 @@ fn curl_command() -> Result<Command, String> {
     crate::gear::capture::curl_command()
 }
 
+fn curl_command_no_revoke() -> Result<Command, String> {
+    crate::gear::capture::curl_command_no_revoke()
+}
+
 fn user_agent() -> String {
     format!("E7-Loom/{CURRENT_VERSION}")
 }
@@ -431,43 +435,71 @@ fn parse_gitee_latest_tag(bytes: &[u8]) -> Option<String> {
 
 fn fetch_latest_tag() -> Result<String, String> {
     // 走网页端 /releases/latest 的 302 跳转，避开 GitHub REST API 的匿名 60 次/小时 IP 限流。
-    let mut command = curl_command()?;
     let ua = user_agent();
-    let mut child = command
-        .args([
-            "-q",
-            "-sS",
-            "-I",
-            "--proto",
-            "=https",
-            "--connect-timeout",
-            "6",
-            "--max-time",
-            "15",
-            "-H",
-            &format!("User-Agent: {ua}"),
-            "--",
-            RELEASES_PAGE,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "系统 curl 不可用")?;
-    let mut bytes = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        out.take(MAX_HEADER_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "读取网络响应失败")?;
+    let mut route = crate::gear::cloud::Route::Direct;
+    let mut skip_revoke = false;
+    loop {
+        let mut command = if skip_revoke {
+            curl_command_no_revoke()?
+        } else {
+            curl_command()?
+        };
+        route.configure(&mut command);
+        let mut child = command
+            .args([
+                "-sS",
+                "-I",
+                "--proto",
+                "=https",
+                "--connect-timeout",
+                "6",
+                "--max-time",
+                "15",
+                "-H",
+                &format!("User-Agent: {ua}"),
+                "--",
+                RELEASES_PAGE,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "系统 curl 不可用")?;
+        let mut bytes = Vec::new();
+        if let Some(out) = child.stdout.take() {
+            out.take(MAX_HEADER_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "读取网络响应失败")?;
+        }
+        let status = child.wait().map_err(|_| "检查更新超时或网络不可用")?;
+        if !status.success() {
+            let code = status.code();
+            if !skip_revoke && code == Some(35) && crate::gear::capture::can_retry_without_revoke()
+            {
+                skip_revoke = true;
+                continue;
+            }
+            if matches!(route, crate::gear::cloud::Route::Direct)
+                && matches!(code, Some(6 | 7 | 28 | 35))
+                && let Some(proxy) = crate::gear::cloud::proxy_for_url(RELEASES_PAGE)
+            {
+                route = proxy;
+                skip_revoke = false;
+                continue;
+            }
+            if !skip_revoke && code == Some(28) && crate::gear::capture::can_retry_without_revoke()
+            {
+                skip_revoke = true;
+                continue;
+            }
+            return Err("连接 GitHub 失败或请求超时".into());
+        }
+        if bytes.len() as u64 > MAX_HEADER_BYTES {
+            return Err("响应头体积超过安全上限".into());
+        }
+        let headers = String::from_utf8_lossy(&bytes);
+        return parse_latest_tag_from_headers(&headers)
+            .ok_or_else(|| "暂未查询到已发布的版本".into());
     }
-    let status = child.wait().map_err(|_| "检查更新超时或网络不可用")?;
-    if !status.success() {
-        return Err("连接 GitHub 失败或请求超时".into());
-    }
-    if bytes.len() as u64 > MAX_HEADER_BYTES {
-        return Err("响应头体积超过安全上限".into());
-    }
-    let headers = String::from_utf8_lossy(&bytes);
-    parse_latest_tag_from_headers(&headers).ok_or_else(|| "暂未查询到已发布的版本".into())
 }
 
 fn fetch_latest_tag_with_mirror() -> Result<String, String> {
@@ -484,51 +516,78 @@ fn fetch_latest_tag_with_mirror() -> Result<String, String> {
 }
 
 fn fetch_bytes(url: &str, max_bytes: u64, timeout_secs: u64) -> Result<Vec<u8>, String> {
-    let mut command = curl_command()?;
     let timeout = timeout_secs.to_string();
     let max_size = max_bytes.to_string();
     let ua = user_agent();
-    let mut child = command
-        .args([
-            "-q",
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "6",
-            "--retry",
-            "2",
-            "--retry-delay",
-            "1",
-            "--max-time",
-            &timeout,
-            "--max-filesize",
-            &max_size,
-            "-H",
-            &format!("User-Agent: {ua}"),
-            "--",
-            url,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "系统 curl 不可用")?;
-    let mut bytes = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        out.take(max_bytes + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "读取网络响应失败")?;
+    let mut route = crate::gear::cloud::Route::Direct;
+    let mut skip_revoke = false;
+    loop {
+        let mut command = if skip_revoke {
+            curl_command_no_revoke()?
+        } else {
+            curl_command()?
+        };
+        route.configure(&mut command);
+        let mut child = command
+            .args([
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--connect-timeout",
+                "6",
+                "--retry",
+                "2",
+                "--retry-delay",
+                "1",
+                "--max-time",
+                &timeout,
+                "--max-filesize",
+                &max_size,
+                "-H",
+                &format!("User-Agent: {ua}"),
+                "--",
+                url,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "系统 curl 不可用")?;
+        let mut bytes = Vec::new();
+        if let Some(out) = child.stdout.take() {
+            out.take(max_bytes + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "读取网络响应失败")?;
+        }
+        let status = child.wait().map_err(|_| "请求超时或网络不可用")?;
+        if !status.success() {
+            let code = status.code();
+            if !skip_revoke && code == Some(35) && crate::gear::capture::can_retry_without_revoke()
+            {
+                skip_revoke = true;
+                continue;
+            }
+            if matches!(route, crate::gear::cloud::Route::Direct)
+                && matches!(code, Some(6 | 7 | 28 | 35))
+                && let Some(proxy) = crate::gear::cloud::proxy_for_url(url)
+            {
+                route = proxy;
+                skip_revoke = false;
+                continue;
+            }
+            if !skip_revoke && code == Some(28) && crate::gear::capture::can_retry_without_revoke()
+            {
+                skip_revoke = true;
+                continue;
+            }
+            return Err("连接 GitHub 失败或文件暂不可用".into());
+        }
+        if bytes.len() as u64 > max_bytes {
+            return Err("响应体积超过安全上限".into());
+        }
+        return Ok(bytes);
     }
-    let status = child.wait().map_err(|_| "请求超时或网络不可用")?;
-    if !status.success() {
-        return Err("连接 GitHub 失败或文件暂不可用".into());
-    }
-    if bytes.len() as u64 > max_bytes {
-        return Err("响应体积超过安全上限".into());
-    }
-    Ok(bytes)
 }
 
 enum AttemptOutcome {
@@ -545,24 +604,84 @@ fn download_attempt(
     resume: bool,
     progress: &Arc<DownloadProgress>,
 ) -> AttemptOutcome {
-    if progress.is_cancelled() {
-        return AttemptOutcome::Cancelled;
+    let mut route = crate::gear::cloud::Route::Direct;
+    let mut skip_revoke = false;
+    loop {
+        match download_attempt_once(
+            url,
+            part,
+            headers_path,
+            resume,
+            progress,
+            &route,
+            skip_revoke,
+        ) {
+            Ok(outcome) => return outcome,
+            Err(code) => {
+                if !skip_revoke
+                    && code == Some(35)
+                    && crate::gear::capture::can_retry_without_revoke()
+                {
+                    skip_revoke = true;
+                    continue;
+                }
+                if matches!(route, crate::gear::cloud::Route::Direct)
+                    && matches!(code, Some(6 | 7 | 28 | 35))
+                    && let Some(proxy) = crate::gear::cloud::proxy_for_url(url)
+                {
+                    route = proxy;
+                    skip_revoke = false;
+                    continue;
+                }
+                if !skip_revoke
+                    && code == Some(28)
+                    && crate::gear::capture::can_retry_without_revoke()
+                {
+                    skip_revoke = true;
+                    continue;
+                }
+                return if code == Some(28) {
+                    AttemptOutcome::Failed("连接超时或下载速度过低（已中断）".into())
+                } else {
+                    AttemptOutcome::Failed("直连下载失败或连接中断".into())
+                };
+            }
+        }
     }
+}
+
+fn download_attempt_once(
+    url: &str,
+    part: &Path,
+    headers_path: &Path,
+    resume: bool,
+    progress: &Arc<DownloadProgress>,
+    route: &crate::gear::cloud::Route,
+    skip_revoke: bool,
+) -> Result<AttemptOutcome, Option<i32>> {
+    if progress.is_cancelled() {
+        return Ok(AttemptOutcome::Cancelled);
+    }
+    let initial_size = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     let _ = fs::remove_file(headers_path);
-    let mut command = match curl_command() {
+    let mut command = match if skip_revoke {
+        curl_command_no_revoke()
+    } else {
+        curl_command()
+    } {
         Ok(cmd) => cmd,
-        Err(err) => return AttemptOutcome::Failed(err),
+        Err(err) => return Ok(AttemptOutcome::Failed(err)),
     };
+    route.configure(&mut command);
     let ua = user_agent();
     let Some(dest_str) = part.to_str() else {
-        return AttemptOutcome::Failed("临时文件路径无效".into());
+        return Ok(AttemptOutcome::Failed("临时文件路径无效".into()));
     };
     let Some(hdr_str) = headers_path.to_str() else {
-        return AttemptOutcome::Failed("临时头文件路径无效".into());
+        return Ok(AttemptOutcome::Failed("临时头文件路径无效".into()));
     };
     let max_size = MAX_INSTALLER_BYTES.to_string();
     command.args([
-        "-q",
         "-fsSL",
         "--proto",
         "=https",
@@ -597,7 +716,7 @@ fn download_attempt(
         .stderr(Stdio::null())
         .spawn()
     else {
-        return AttemptOutcome::Failed("系统 curl 不可用".into());
+        return Ok(AttemptOutcome::Failed("系统 curl 不可用".into()));
     };
 
     let mut last_bytes = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
@@ -615,7 +734,7 @@ fn download_attempt(
         if progress.is_cancelled() {
             let _ = child.kill();
             let _ = child.wait();
-            return AttemptOutcome::Cancelled;
+            return Ok(AttemptOutcome::Cancelled);
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -655,7 +774,7 @@ fn download_attempt(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return AttemptOutcome::Failed("下载进程异常中断".into());
+                return Ok(AttemptOutcome::Failed("下载进程异常中断".into()));
             }
         }
     };
@@ -670,13 +789,17 @@ fn download_attempt(
     progress.downloaded.store(final_size, Ordering::Relaxed);
 
     if status.success() {
-        AttemptOutcome::Done
+        Ok(AttemptOutcome::Done)
     } else if status.code() == Some(33) {
-        AttemptOutcome::RangeError
+        Ok(AttemptOutcome::RangeError)
+    } else if final_size == initial_size && matches!(status.code(), Some(6 | 7 | 28 | 35)) {
+        Err(status.code())
     } else if status.code() == Some(28) {
-        AttemptOutcome::Failed("连接超时或下载速度过低（已中断）".into())
+        Ok(AttemptOutcome::Failed(
+            "连接超时或下载速度过低（已中断）".into(),
+        ))
     } else {
-        AttemptOutcome::Failed("直连下载失败或连接中断".into())
+        Ok(AttemptOutcome::Failed("直连下载失败或连接中断".into()))
     }
 }
 
