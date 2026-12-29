@@ -461,14 +461,9 @@ fn convert_with_tables(doc: &Value, db: &Static) -> Result<(Value, usize), Strin
                 heroes.push(Value::Object(record));
                 continue;
             }
-            let raw_id = text_of(hero.get("id"));
-            let instance = if !raw_id.is_empty() {
-                raw_id
-            } else if let Some(key) = &key {
-                key.clone()
-            } else {
-                code.clone()
-            };
+            let instance = identifier(&hero["id"])
+                .or(key)
+                .unwrap_or_else(|| code.clone());
             if by_instance.contains_key(&instance) {
                 continue;
             }
@@ -554,8 +549,8 @@ fn convert_with_tables(doc: &Value, db: &Static) -> Result<(Value, usize), Strin
             match kind.as_str() {
                 "artifact" => {
                     let level = enhance_of(db, total_exp, grade, template_xp, true, sk);
-                    let mut artifact =
-                        json!({"id":text_of(equip.get("id")),"code":code,"level":level});
+                    let instance = identifier(&equip["id"]).or(key);
+                    let mut artifact = json!({"id":instance,"code":code,"level":level});
                     if let Some(n) = breaks {
                         artifact["limitBreak"] = json!(n);
                     }
@@ -569,7 +564,7 @@ fn convert_with_tables(doc: &Value, db: &Static) -> Result<(Value, usize), Strin
                     }
                 }
                 "exclusive" => {
-                    exclusives.push(json!({"id":text_of(equip.get("id")),"code":code,"equippedById":wearer,"attributes":equip["op"]}));
+                    exclusives.push(json!({"id":identifier(&equip["id"]).or(key),"code":code,"equippedById":wearer,"attributes":equip["op"]}));
                     if let Some(&at) = by_instance.get(&wearer)
                         && let Some((attr, raw)) = ops.first()
                         && let Some((_, percent)) = attr_of(attr)
@@ -906,13 +901,7 @@ fn convert_piece(
     if (1..=5).contains(&grade) {
         item.insert("grade".into(), json!(grade));
     }
-    let instance = text_of(equip.get("id"));
-    let instance = if !instance.is_empty() {
-        instance
-    } else {
-        key.unwrap_or_default()
-    };
-    if !instance.is_empty() {
+    if let Some(instance) = identifier(&equip["id"]).or(key) {
         item.insert("ingameId".into(), json!(instance));
     }
     if !wearer.is_empty() {
@@ -1276,6 +1265,20 @@ pub fn finish_capture(pcap: &Path, interface: &str) -> Result<Report, String> {
 
 pub(super) fn save_export(response: &Value, path: PathBuf) -> Result<Report, String> {
     let (doc, mut report) = prepare_export(response)?;
+    if report.artifacts == 0
+        && sync::read_limited(&path, 32 * 1024 * 1024)
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|old| {
+                old["artifacts"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty())
+            })
+    {
+        return Err(
+            "本次抓包未返回神器，已保留原快照。请从登录前开始采集，进入大厅并打开装备仓库后再结束"
+                .into(),
+        );
+    }
     save_json(&path, &doc)?;
     report.path = path;
     Ok(report)
@@ -1317,6 +1320,23 @@ pub(super) fn prepare_export(response: &Value) -> Result<(Value, Report), String
         .map(|(_, item)| item);
     let (tables, warning) = updated_templates(rows);
     let (doc, mut report) = convert_report(account, tables.as_ref().unwrap_or_else(|| statics()))?;
+    // 临时背包没有可穿戴实例，不能代替登录时的英雄清单。
+    if !doc["heroes"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|h| h["temporary"] != true))
+    {
+        return Err("快照没有可用英雄实例，已保留原库存。请重新采集英雄清单".into());
+    }
+    if report.artifacts == 0 {
+        report.notes.push(
+            if doc["coverage"]["equipStorage"] == false {
+                "未采集装备仓库，无法确认神器库存"
+            } else {
+                "装备列表及仓库均未解析出神器"
+            }
+            .into(),
+        );
+    }
     if let Some(message) = warning {
         report.notes.push(message);
     }
@@ -1344,6 +1364,24 @@ pub(super) fn prepare_export(response: &Value) -> Result<(Value, Report), String
         }
         if piece.main.amount <= 0. || piece.subs.iter().any(|s| s.amount <= 0.) {
             return Err("装备属性异常，已保留原库存".into());
+        }
+    }
+    // 过期的仓库记录不参与穿戴，允许旧实例从装备解绑。
+    if occupied.is_empty() && doc["coverage"]["heroStorage"] == true {
+        let db = tables.as_ref().unwrap_or_else(|| statics());
+        let lost = entries(source(account, "equips"))
+            .into_iter()
+            .any(|(_, row)| {
+                identifier(&row["p"]).is_some()
+                    && db
+                        .equip
+                        .get(&text_of(row.get("code")))
+                        .is_some_and(|(kind, _, _)| gear_slot(kind).is_some())
+            });
+        if lost {
+            return Err(
+                "装备穿戴者均未匹配到英雄，已保留原库存及配装。请重新采集英雄和装备".into(),
+            );
         }
     }
     Ok((doc, report))

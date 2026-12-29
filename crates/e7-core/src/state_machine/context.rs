@@ -177,6 +177,8 @@ pub struct RunnerContext {
     pub last_image: Option<RgbImage>,
 
     // --- 购买 ---
+    pub(super) verifying_icon_only: bool,
+    pub(super) purchased_rows: Vec<(ItemKind, u32)>,
     pub round_purchased_kinds: HashSet<ItemKind>,
     pub attempted_purchase_keys: HashSet<PurchaseAttemptKey>,
 
@@ -248,6 +250,8 @@ impl RunnerContext {
             selection: None,
             reliable_empty_scan_count: 0,
             last_image: None,
+            verifying_icon_only: false,
+            purchased_rows: Vec::new(),
             round_purchased_kinds: HashSet::new(),
             attempted_purchase_keys: HashSet::new(),
             refresh_attempt_count: 0,
@@ -391,6 +395,7 @@ impl RunnerContext {
     pub fn reset_idle_state(&mut self) {
         self.restart_detection_flow();
         self.round_purchased_kinds.clear();
+        self.purchased_rows.clear();
         self.attempted_purchase_keys.clear();
         self.last_page_signals = PageSignals::default();
     }
@@ -415,6 +420,7 @@ impl RunnerContext {
         self.reset_purchase_state();
         self.attempted_purchase_keys.clear();
         self.round_purchased_kinds.clear();
+        self.purchased_rows.clear();
         self.end_operation();
     }
 
@@ -422,6 +428,11 @@ impl RunnerContext {
     pub fn complete_purchase(&mut self, kind: crate::item::ItemKind) {
         self.stats.record_purchase(kind);
         self.round_purchased_kinds.insert(kind);
+        if !self.config.fake_mode
+            && let Some(pending) = self.flow.pending_purchase
+        {
+            self.purchased_rows.push((kind, pending.entry_y));
+        }
         self.flow.on_purchase_verified();
         self.end_operation();
         self.selection = None;
@@ -632,7 +643,7 @@ mod tests {
     use image::Rgb;
 
     use super::*;
-    use crate::testing::{detection_with_buy, StubActions, StubCapture, StubDetector};
+    use crate::testing::{StubActions, StubCapture, StubDetector, detection_with_buy};
 
     #[test]
     fn bucket_tolerates_small_jitter() {

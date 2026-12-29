@@ -103,6 +103,16 @@ pub type ShelfSamples = [u8; 64 * 24];
 
 /// 图标检测器。
 pub trait Detector: Send {
+    /// 购买前定位的按钮所在行是否出现售罄标志。
+    fn sold_at(&self, _image: &RgbImage, _button_y: u32) -> bool {
+        false
+    }
+
+    /// 残留图标所在行是否出现售罄标志（按图标中心对齐，不依赖购买按钮）。
+    fn sold_icon(&self, image: &RgbImage, y: u32, height: u32) -> bool {
+        self.sold_at(image, y.saturating_add(height))
+    }
+
     fn shelf(&self, _image: &RgbImage) -> Option<ShelfSamples> {
         None
     }

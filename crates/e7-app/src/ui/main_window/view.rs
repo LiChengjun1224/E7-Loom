@@ -103,6 +103,7 @@ impl ShopBotApp {
             )
             .anchor_bottom()
             .direction(epic::slim_scroll())
+            .width(Length::Fill)
             .height(Length::Fill)
             .style(epic::scrollable_style)
             .into()

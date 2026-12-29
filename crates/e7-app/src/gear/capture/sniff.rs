@@ -808,7 +808,6 @@ mod npcap {
     }
 
     struct Lib {
-        _module: *mut c_void,
         findalldevs: FindAllDevs,
         freealldevs: FreeAllDevs,
         create_api: Option<CreateApi>,
@@ -893,7 +892,6 @@ mod npcap {
         })()
         .ok();
         Ok(Lib {
-            _module: module,
             findalldevs: unsafe {
                 std::mem::transmute::<usize, FindAllDevs>(symbol("pcap_findalldevs")?)
             },
@@ -957,7 +955,7 @@ mod npcap {
     }
 
     pub struct Runner {
-        lib: Lib,
+        lib: &'static Lib,
         handles: Vec<AdapterHandle>,
         opened_names: HashSet<String>,
         proxy_ports: Vec<u16>,
@@ -974,7 +972,14 @@ mod npcap {
 
     impl Runner {
         pub fn open() -> Result<Self, String> {
-            let lib = load()?;
+            // DLL 常驻进程，重复扫描共用同一组函数指针，避免每轮增加加载引用。
+            static LIB: std::sync::OnceLock<Lib> = std::sync::OnceLock::new();
+            let lib = if let Some(lib) = LIB.get() {
+                lib
+            } else {
+                let loaded = load()?;
+                LIB.get_or_init(|| loaded)
+            };
             let proxy_ports = detect_local_proxy_ports();
             let mut runner = Self {
                 lib,
@@ -1029,12 +1034,12 @@ mod npcap {
                 };
                 let is_loop_name = name.to_ascii_lowercase().contains("loopback");
                 let mut handle = if is_loop_name {
-                    open_adapter(&self.lib, &cname, 0, &mut errbuf)
+                    open_adapter(self.lib, &cname, 0, &mut errbuf)
                 } else {
-                    let h = open_adapter(&self.lib, &cname, 1, &mut errbuf);
+                    let h = open_adapter(self.lib, &cname, 1, &mut errbuf);
                     if h.is_null() {
                         // 混杂模式被拒绝（多见于虚拟网卡）时回退普通模式。
-                        open_adapter(&self.lib, &cname, 0, &mut errbuf)
+                        open_adapter(self.lib, &cname, 0, &mut errbuf)
                     } else {
                         h
                     }
@@ -1081,9 +1086,11 @@ mod npcap {
             Ok(())
         }
 
-        pub fn poll(&mut self) -> (Vec<(u32, u32, Vec<u8>)>, usize) {
+        pub fn poll(
+            &mut self,
+            mut emit: impl FnMut(u32, u32, &[u8]) -> Result<(), String>,
+        ) -> Result<usize, String> {
             const MAX_PER_HANDLE: usize = 4096;
-            let mut found = Vec::new();
             let mut truncated = 0usize;
             for adapter in &self.handles {
                 for _ in 0..MAX_PER_HANDLE {
@@ -1109,17 +1116,17 @@ mod npcap {
                         if caplen < origlen {
                             truncated += 1;
                         }
-                        found.push((sec, usec, ip.to_vec()));
+                        emit(sec, usec, ip)?;
                     } else if adapter.is_loopback
                         && let Some(ip) = strip_link_ports(adapter.link, raw, &self.proxy_ports)
                     {
                         for unwrapped in self.unwrapper.process(ip) {
-                            found.push((sec, usec, unwrapped));
+                            emit(sec, usec, &unwrapped)?;
                         }
                     }
                 }
             }
-            (found, truncated)
+            Ok(truncated)
         }
 
         pub fn drops(&self) -> u64 {
@@ -1160,7 +1167,14 @@ pub struct Sniffer {
     pub(super) stop: Arc<AtomicBool>,
     pub(super) packets: Arc<AtomicUsize>,
     pub(super) payload_bytes: Arc<AtomicU64>,
-    pub(super) thread: std::thread::JoinHandle<Result<(PathBuf, u64), String>>,
+    pub(super) thread: Option<std::thread::JoinHandle<Result<(PathBuf, u64), String>>>,
+}
+
+impl Drop for Sniffer {
+    fn drop(&mut self) {
+        // 界面销毁或采集任务取消时也要通知工作线程停止，避免网卡句柄一直占用缓冲区。
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Sniffer {
@@ -1204,60 +1218,46 @@ impl Sniffer {
             let mut truncated: u64 = 0;
             let mut last_refresh = std::time::Instant::now();
             let _ = ready_tx.send(());
-            while !thread_stop.load(Ordering::Relaxed) {
-                if last_refresh.elapsed() >= std::time::Duration::from_millis(1500) {
+            // 在下一次取包前完成去重和写入，避免多网卡高流量时整批复制报文。
+            loop {
+                let draining = thread_stop.load(Ordering::Relaxed);
+                if !draining && last_refresh.elapsed() >= std::time::Duration::from_millis(1500) {
                     let _ = runner.refresh_adapters(false);
                     last_refresh = std::time::Instant::now();
                 }
-                let (batch, trunc) = runner.poll();
-                truncated = truncated.saturating_add(trunc as u64);
-                if batch.is_empty() {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                    continue;
-                }
-                for (sec, usec, packet) in &batch {
+                let before = written_bytes;
+                let result = runner.poll(|sec, usec, packet| {
                     if !deduper.accept(packet) {
-                        continue;
+                        return Ok(());
                     }
-                    let record_size = 16u64.saturating_add(packet.len() as u64);
-                    if written_bytes.saturating_add(record_size) > MAX_PCAP_BYTES {
-                        drop(writer);
-                        let _ = fs::remove_file(&thread_path);
+                    let record_size = 16 + packet.len() as u64;
+                    if written_bytes + record_size > MAX_PCAP_BYTES {
                         return Err(format!(
                             "抓包文件超过 {} MiB，请缩短采集时间",
                             MAX_PCAP_BYTES / 1024 / 1024
                         ));
                     }
-                    if write_pcap_record(&mut writer, *sec, *usec, packet).is_err() {
+                    write_pcap_record(&mut writer, sec, usec, packet)
+                        .map_err(|_| "写入抓包文件失败".to_string())?;
+                    written_bytes += record_size;
+                    thread_packets.fetch_add(1, Ordering::Relaxed);
+                    thread_payload.fetch_add(tcp_payload_len(packet) as u64, Ordering::Relaxed);
+                    Ok(())
+                });
+                match result {
+                    Ok(count) => truncated += count as u64,
+                    Err(error) => {
                         drop(writer);
                         let _ = fs::remove_file(&thread_path);
-                        return Err("写入抓包文件失败".into());
-                    }
-                    written_bytes += record_size;
-                    thread_packets.fetch_add(1, Ordering::Relaxed);
-                    let payload = tcp_payload_len(packet) as u64;
-                    if payload > 0 {
-                        thread_payload.fetch_add(payload, Ordering::Relaxed);
+                        return Err(error);
                     }
                 }
-            }
-            // 退出前再排空一次内核缓冲，减少刚点停止时遗漏尾包的概率。
-            let (tail, trunc) = runner.poll();
-            truncated = truncated.saturating_add(trunc as u64);
-            for (sec, usec, packet) in &tail {
-                if !deduper.accept(packet) {
-                    continue;
+                // 停止时仍完整排空最后一批，执行相同的长度和写入检查。
+                if draining {
+                    break;
                 }
-                let record_size = 16u64.saturating_add(packet.len() as u64);
-                if written_bytes.saturating_add(record_size) <= MAX_PCAP_BYTES
-                    && write_pcap_record(&mut writer, *sec, *usec, packet).is_ok()
-                {
-                    written_bytes += record_size;
-                    thread_packets.fetch_add(1, Ordering::Relaxed);
-                    let payload = tcp_payload_len(packet) as u64;
-                    if payload > 0 {
-                        thread_payload.fetch_add(payload, Ordering::Relaxed);
-                    }
+                if before == written_bytes {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             }
             if writer.flush().is_err() {
@@ -1273,7 +1273,7 @@ impl Sniffer {
                 stop,
                 packets,
                 payload_bytes,
-                thread,
+                thread: Some(thread),
             }),
             Err(_) => Err(thread
                 .join()
@@ -1288,9 +1288,14 @@ impl Sniffer {
         Err("本机抓包仅支持 Windows；可改用手机百里抓包后拉取或导入 pcap 文件".into())
     }
 
-    pub fn finish(self) -> Result<SniffOutcome, String> {
+    pub fn finish(mut self) -> Result<SniffOutcome, String> {
         self.stop.store(true, Ordering::Relaxed);
-        let (path, dropped) = self.thread.join().map_err(|_| "抓包线程异常")??;
+        let (path, dropped) = self
+            .thread
+            .take()
+            .ok_or("采集已结束")?
+            .join()
+            .map_err(|_| "抓包线程异常")??;
         Ok(SniffOutcome {
             path,
             packets: self.packets.load(Ordering::Relaxed),

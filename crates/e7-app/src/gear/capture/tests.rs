@@ -88,6 +88,35 @@ fn damaged_snapshot_never_replaces_a_good_export() {
     let mut account = sample_account();
     save_export(&account, path.clone()).unwrap();
     let good = fs::read(&path).unwrap();
+    let mut partial = account.clone();
+    partial["sourceTimes"] = json!({"equip_storage": null});
+    assert!(
+        save_export(&partial, path.clone())
+            .err()
+            .unwrap()
+            .contains("神器")
+    );
+    assert_eq!(fs::read(&path).unwrap(), good);
+    for (field, message) in [("units", "英雄"), ("equips", "装备")] {
+        let mut partial = account.clone();
+        partial["sources"][field] = json!([]);
+        assert!(
+            save_export(&partial, path.clone())
+                .unwrap_err()
+                .contains(message)
+        );
+        assert_eq!(fs::read(&path).unwrap(), good);
+    }
+    let mut broken = account.clone();
+    broken["sources"]["equips"]["inst-weapon"]["p"] = json!("unknown");
+    assert!(
+        save_export(&broken, path.clone())
+            .unwrap_err()
+            .contains("穿戴者")
+    );
+    assert_eq!(fs::read(&path).unwrap(), good);
+    broken["sources"]["equips"]["inst-weapon"]["p"] = json!(0);
+    assert!(prepare_export(&broken).is_ok());
     account["sources"]["equips"]["inst-ring"]["op"][0][1] = json!(0);
     assert!(save_export(&account, path.clone()).is_err());
     assert_eq!(fs::read(&path).unwrap(), good);
@@ -183,6 +212,7 @@ fn account_data_converts_with_static_tables() {
     let hero = &doc["heroes"][0];
     assert_eq!(hero["artifact"], "ef101");
     assert_eq!(doc["artifacts"][0]["limitBreak"], 5);
+    assert_eq!(doc["artifacts"][0]["id"], "inst-art");
     assert_eq!(hero["exclusiveEquipment"], "exc100201");
     assert_eq!(hero["exclusiveValue"], 16);
     let data = crate::gear::Inventory::parse_export(std::path::Path::new("fixture"), &[], &doc)
@@ -405,12 +435,24 @@ fn stop_waits_for_final_packet_count() {
         stop,
         packets,
         payload_bytes,
-        thread,
+        thread: Some(thread),
     };
     let outcome = sniffer.finish().unwrap();
     assert_eq!(outcome.packets, 1);
     assert_eq!(outcome.payload_bytes, 128);
     assert_eq!(outcome.dropped, 0);
+}
+
+#[test]
+fn abandoning_sniffer_stops_worker() {
+    let stop = Arc::new(AtomicBool::new(false));
+    drop(Sniffer {
+        stop: stop.clone(),
+        packets: Default::default(),
+        payload_bytes: Default::default(),
+        thread: None,
+    });
+    assert!(stop.load(Ordering::Relaxed));
 }
 
 #[test]
@@ -625,4 +667,24 @@ fn curl_command_places_disable_rc_first_and_applies_revoke_strategy() {
             Some(std::ffi::OsStr::new("--ssl-no-revoke"))
         );
     }
+}
+
+#[test]
+fn dictionary_ids_keep_hero_gear_and_accessories_linked() {
+    let mut account = sample_account();
+    let mut hero = account["sources"]["units"][0].take();
+    hero["id"] = json!(0);
+    account["sources"]["units"] = json!({"hero-1":hero});
+    account["sources"]["equips"]["inst-weapon"]["id"] = json!("0");
+    let (doc, _) = prepare_export(&account).unwrap();
+    assert_eq!(doc["heroes"][0]["id"], "hero-1");
+    assert_eq!(doc["exclusives"][0]["id"], "inst-exc");
+    assert_eq!(doc["artifacts"][0]["id"], "inst-art");
+    assert!(
+        doc["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["ingameId"] == "inst-weapon" && row["equippedById"] == "hero-1")
+    );
 }

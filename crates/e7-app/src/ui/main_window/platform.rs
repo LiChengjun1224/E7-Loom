@@ -58,7 +58,7 @@ pub(super) fn write_startup_diagnostics(installed_font: Option<String>) {
 /// 标题栏的半透明空壳，一两百毫秒后才刷出内容——就是「启动时整个窗口闪一下」。
 /// 抓帧实测：600 ms 时是空壳，660 ms 才有内容，约 60~100 ms。
 #[cfg(windows)]
-pub(super) fn show_main_window() {
+pub(super) fn show_main_window() -> usize {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -123,11 +123,201 @@ pub(super) fn show_main_window() {
 
             ShowWindow(hwnd, SW_SHOW);
         }
+        hwnd as usize
     }
 }
 
 #[cfg(not(windows))]
-pub(super) fn show_main_window() {}
+pub(super) fn show_main_window() -> usize {
+    0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct WorkArea {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub primary: bool,
+}
+
+impl WorkArea {
+    fn width(self) -> f32 {
+        (self.right - self.left).max(0.0)
+    }
+
+    fn height(self) -> f32 {
+        (self.bottom - self.top).max(0.0)
+    }
+
+    fn intersection_area(self, x: f32, y: f32, width: f32, height: f32) -> f32 {
+        let left = self.left.max(x);
+        let top = self.top.max(y);
+        let right = self.right.min(x + width);
+        let bottom = self.bottom.min(y + height);
+        (right - left).max(0.0) * (bottom - top).max(0.0)
+    }
+}
+
+const MIN_MAIN_SIZE: (f32, f32) = (1000.0, 680.0);
+const MAX_MAIN_SIZE: (f32, f32) = (3840.0, 2160.0);
+// 预留原生标题栏与边框余量，防止客户区填满工作区后标题栏或底边超出屏幕。
+const WINDOW_CHROME_W: f32 = 16.0;
+const WINDOW_CHROME_H: f32 = 44.0;
+
+#[cfg(windows)]
+pub(super) fn is_main_window_normal(hwnd: usize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed};
+    if hwnd == 0 {
+        return true;
+    }
+    unsafe { IsIconic(hwnd as _) == 0 && IsZoomed(hwnd as _) == 0 }
+}
+
+#[cfg(not(windows))]
+pub(super) fn is_main_window_normal(_hwnd: usize) -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn display_work_areas() -> Vec<WorkArea> {
+    use windows_sys::Win32::Foundation::{LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetDC, GetDeviceCaps, GetMonitorInfoW, HDC, HMONITOR, LOGPIXELSX,
+        MONITORINFO, ReleaseDC,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+
+    struct Collect {
+        scale: f32,
+        areas: Vec<WorkArea>,
+    }
+
+    unsafe extern "system" fn callback(
+        monitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> i32 {
+        let state = unsafe { &mut *(lparam as *mut Collect) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..unsafe { std::mem::zeroed() }
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+            let work = info.rcWork;
+            state.areas.push(WorkArea {
+                left: work.left as f32 / state.scale,
+                top: work.top as f32 / state.scale,
+                right: work.right as f32 / state.scale,
+                bottom: work.bottom as f32 / state.scale,
+                primary: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+            });
+        }
+        1
+    }
+
+    let dpi = unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        if dc.is_null() {
+            96
+        } else {
+            let value = GetDeviceCaps(dc, LOGPIXELSX as i32);
+            ReleaseDC(std::ptr::null_mut(), dc);
+            value
+        }
+    };
+    let scale = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
+    let mut collect = Collect {
+        scale,
+        areas: Vec::new(),
+    };
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(callback),
+            (&mut collect as *mut Collect) as LPARAM,
+        );
+    }
+    collect.areas
+}
+
+#[cfg(not(windows))]
+fn display_work_areas() -> Vec<WorkArea> {
+    Vec::new()
+}
+
+/// 校验并钳制持久化的主窗口位置和大小：
+/// - 防止过小（低于最小可用尺寸）或过大（撑破当前显示器工作区）；
+/// - 防止多屏断开或坐标损坏导致窗口落到屏幕外无法拖回（自动回退到主屏居中）。
+pub(super) fn resolve_main_window_geometry(
+    saved: Option<MainWindowGeometry>,
+    monitors: &[WorkArea],
+) -> (Size, Position) {
+    let primary = monitors
+        .iter()
+        .copied()
+        .find(|m| m.primary)
+        .or_else(|| monitors.first().copied());
+
+    let clamp_size = |w: f32, h: f32, work: Option<WorkArea>| -> Size {
+        let (max_w, max_h) = work.map_or(MAX_MAIN_SIZE, |area| {
+            (
+                (area.width() - WINDOW_CHROME_W)
+                    .max(400.0)
+                    .min(MAX_MAIN_SIZE.0),
+                (area.height() - WINDOW_CHROME_H)
+                    .max(300.0)
+                    .min(MAX_MAIN_SIZE.1),
+            )
+        });
+        let min_w = MIN_MAIN_SIZE.0.min(max_w);
+        let min_h = MIN_MAIN_SIZE.1.min(max_h);
+        Size::new(w.clamp(min_w, max_w), h.clamp(min_h, max_h))
+    };
+
+    let Some(saved) = saved.filter(|g| g.width > 0 && g.height > 0) else {
+        return (
+            clamp_size(MAIN_WINDOW_SIZE.0, MAIN_WINDOW_SIZE.1, primary),
+            Position::Centered,
+        );
+    };
+
+    let raw_w = saved.width as f32;
+    let raw_h = saved.height as f32;
+    let raw_x = saved.x as f32;
+    let raw_y = saved.y as f32;
+
+    if monitors.is_empty() {
+        let size = clamp_size(raw_w, raw_h, None);
+        if raw_x < -4000.0 || raw_y < -4000.0 || raw_x > 8000.0 || raw_y > 8000.0 {
+            return (size, Position::Centered);
+        }
+        return (size, Position::Specific(IcedPoint::new(raw_x, raw_y)));
+    }
+
+    let best = monitors
+        .iter()
+        .copied()
+        .map(|area| (area, area.intersection_area(raw_x, raw_y, raw_w, raw_h)))
+        .max_by(|a, b| a.1.total_cmp(&b.1));
+
+    let Some((target, overlap)) = best else {
+        return (clamp_size(raw_w, raw_h, primary), Position::Centered);
+    };
+
+    if overlap <= 0.0 {
+        return (clamp_size(raw_w, raw_h, primary), Position::Centered);
+    }
+
+    let size = clamp_size(raw_w, raw_h, Some(target));
+    let max_x = (target.right - (size.width + WINDOW_CHROME_W)).max(target.left);
+    let max_y = (target.bottom - (size.height + WINDOW_CHROME_H)).max(target.top);
+    let x = raw_x.clamp(target.left, max_x);
+    let y = raw_y.clamp(target.top, max_y);
+    (size, Position::Specific(IcedPoint::new(x, y)))
+}
 
 pub(super) fn install_cjk_font() -> Option<String> {
     // 幂等：启动自检与正常运行都会调用，避免重复把字体塞进字体库。
@@ -186,6 +376,7 @@ pub fn run(config: BotConfig, open_overlay: bool, restart: Option<&str>) -> Resu
     iced::daemon(
         move || {
             let mut app = ShopBotApp::new(config.clone());
+            app.enable_profile_persistence(crate::app::default_profile_path());
             if let Some(settings) = &settings {
                 settings.restore(&mut app);
             }
@@ -194,13 +385,15 @@ pub fn run(config: BotConfig, open_overlay: bool, restart: Option<&str>) -> Resu
             } else {
                 Task::none()
             };
+            let (initial_size, initial_position) =
+                resolve_main_window_geometry(config.main_window, &display_work_areas());
             let (id, open_task) = window::open(window::Settings {
                 // 先藏着，等 `Message::RevealMain`（首帧画完）再显示，
                 // 避免「半透明空壳 → 突然刷出内容」的启动闪烁。
                 visible: false,
-                size: Size::new(MAIN_WINDOW_SIZE.0, MAIN_WINDOW_SIZE.1),
-                position: Position::Centered,
-                min_size: Some(Size::new(1000.0, 680.0)),
+                size: initial_size,
+                position: initial_position,
+                min_size: Some(Size::new(MIN_MAIN_SIZE.0, MIN_MAIN_SIZE.1)),
                 resizable: true,
                 decorations: true,
                 icon: app_icon(),

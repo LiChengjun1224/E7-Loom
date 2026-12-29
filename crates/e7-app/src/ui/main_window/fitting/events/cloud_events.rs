@@ -180,6 +180,7 @@ impl ShopBotApp {
                 state.library.preview = None;
                 state.library.initialized = true;
                 state.library.reset_transient();
+                let reset = state.library.reset_view();
                 if matches!(self.panel, Some(Panel::Vault | Panel::BatchRefine)) {
                     self.panel = None;
                 }
@@ -203,8 +204,12 @@ impl ShopBotApp {
                 state.invalidate();
                 state.status = format!("资源库 · {}", snapshot.entry.name);
                 let mut message = format!(
-                    "云同步完成 · 英雄 {} · 装备 {} · 保留副本 {} 套",
-                    report.heroes, report.items, kept_copies
+                    "云同步完成 · 英雄 {} · 装备 {} · 神器 {} · 配装 {} 套 · 保留副本 {} 套",
+                    snapshot.heroes.len(),
+                    snapshot.indices.len(),
+                    snapshot.artifacts.len(),
+                    snapshot.plans.len(),
+                    kept_copies
                 );
                 if removed_units > 0 {
                     message.push_str(&format!(" · 删除本地 {removed_units} 个"));
@@ -231,6 +236,7 @@ impl ShopBotApp {
                     },
                     message,
                 );
+                return reset;
             }
             Err(error) => {
                 state.cloud = gear::cloud::account().map(|(email, _)| email);

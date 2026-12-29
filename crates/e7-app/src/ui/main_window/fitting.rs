@@ -182,6 +182,7 @@ pub enum Event {
     Solved(u64, Result<Arc<Vec<Build>>, String>),
     Select(usize),
     Sort(Metric),
+    RemoveSort(Metric),
     ResetSort,
     MultiSort,
     PlanLimit(String),
@@ -502,6 +503,7 @@ impl Fitting {
         self.selected = 0;
         self.sort = None;
         self.secondary.clear();
+        self.multi_sort = false;
         self.roster = None;
         if self.batch.active {
             self.sync_batch_to_roster();

@@ -1298,7 +1298,7 @@ pub(super) fn piece_face(
         let portrait: Element<'_, Message> =
             match owner.and_then(|hero| picture_for(&format!("hero/{}", hero.id), 24)) {
                 Some(face) => face.into(),
-                None => container(glyph('\u{e46c}', 16.)).center(24).into(),
+                None => container(glyph('\u{e46d}', 16.)).center(24).into(),
             };
         let marker = container(portrait).padding(1).style(|_| container::Style {
             background: Some(epic::BG.into()),

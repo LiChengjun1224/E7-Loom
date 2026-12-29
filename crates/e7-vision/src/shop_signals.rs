@@ -227,21 +227,94 @@ pub(crate) fn shop_row_anchor(image: &RgbImage, geometry: &FrameGeometry) -> boo
         .is_some()
 }
 
-fn shop_rows_ready(image: &RgbImage, geometry: &FrameGeometry) -> bool {
+// 售罄时整行变暗，名称、价格金币和 0/1 计数仍在原位。不可仅凭缺少绿色按钮推断。
+fn sold_row(image: &RgbImage, geometry: &FrameGeometry, y: f32) -> bool {
+    let has = |left, top, right, bottom, color| {
+        find(
+            image,
+            geometry,
+            [left, y + top, right, y + bottom],
+            rgb(color),
+            &[],
+            0.94,
+            LayoutAnchor::Center,
+        )
+        .is_some()
+    };
+    has(690., 0., 800., 25., 0x777777)
+        && has(1050., -35., 1110., -2., 0x503312)
+        && has(1080., 24., 1150., 58., 0x78672f)
+        && !has(1080., 24., 1150., 58., 0xffdc4e)
+}
+
+fn ready_offset(image: &RgbImage, geometry: &FrameGeometry) -> Option<f32> {
     // 下半屏的四行整体错开半行，不能拼接两套坐标判断动画中间帧。
-    [0.0, 73.0].into_iter().any(|offset| {
-        [125.0, 270.0, 415.0, 560.0].into_iter().all(|y| {
+    // 每行要么是未售罄的亮白商品名，要么具备完整的四重售罄特征（支持四行全售罄）。
+    [0.0, 73.0].into_iter().find(|&offset| {
+        [125.0, 270.0, 415.0, 560.0].into_iter().all(|base_y| {
+            let y = base_y + offset;
             find(
                 image,
                 geometry,
-                [690.0, y + offset, 800.0, y + offset + 25.0],
+                [690., y, 800., y + 25.],
                 rgb(0xffffff),
                 &[],
                 0.95,
                 LayoutAnchor::Center,
             )
             .is_some()
+                || sold_row(image, geometry, y)
         })
+    })
+}
+
+fn shop_rows_ready(image: &RgbImage, geometry: &FrameGeometry) -> bool {
+    ready_offset(image, geometry).is_some()
+}
+
+fn candidate_rows(image: &RgbImage, geometry: &FrameGeometry) -> ([f32; 8], usize) {
+    if let Some(offset) = ready_offset(image, geometry) {
+        (
+            [
+                125. + offset,
+                270. + offset,
+                415. + offset,
+                560. + offset,
+                0.,
+                0.,
+                0.,
+                0.,
+            ],
+            4,
+        )
+    } else {
+        ([125., 198., 270., 343., 415., 488., 560., 633.], 8)
+    }
+}
+
+pub(crate) fn sold_at(image: &RgbImage, button_y: u32) -> bool {
+    let Some(g) = geometry_for(image) else {
+        return false;
+    };
+    let (rows, len) = candidate_rows(image, &g);
+    let tolerance = g.relative(0., 32.).1.unsigned_abs();
+    rows[..len].iter().copied().any(|y| {
+        let (_, center) = g.point(1110., y + 40., LayoutAnchor::Center);
+        center.abs_diff(button_y as i32) <= tolerance && sold_row(image, &g, y)
+    })
+}
+
+/// 按图标包围盒中心判断该行是否已售罄（用于识别启动前或滚动后已存在的灰色售罄行）。
+pub(crate) fn sold_for_icon(image: &RgbImage, icon_y: u32, icon_height: u32) -> bool {
+    let Some(g) = geometry_for(image) else {
+        return false;
+    };
+    let icon_center = icon_y.saturating_add(icon_height / 2) as i32;
+    let (rows, len) = candidate_rows(image, &g);
+    let tolerance = g.relative(0., 34.).1.unsigned_abs();
+    rows[..len].iter().copied().any(|y| {
+        let (_, expected) = g.point(600., y + 18., LayoutAnchor::Center);
+        expected.abs_diff(icon_center) <= tolerance && sold_row(image, &g, y)
     })
 }
 

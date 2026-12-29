@@ -61,6 +61,7 @@ pub(super) fn choose_item(ctx: &RunnerContext, scan: &Arc<ScanOutcome>) -> Optio
             d.decision.is_confirmed()
                 && ctx.flow.can_buy(d.item_kind, &ctx.stats)
                 && !ctx.is_purchase_attempt_failed(d)
+                && !already_purchased(ctx, d)
         })
         .min_by_key(|(_, d)| (d.y, item_priority(d.item_kind)))?;
     Some(Selection {
@@ -99,21 +100,57 @@ fn same_pending_item(detection: &Detection, pending: PendingPurchase) -> bool {
     detection.item_kind == pending.item_kind && same_row(detection.y, pending.entry_y)
 }
 
-/// 当前帧里是否还能看到待验证的那件商品。
+// 售罄后图标可能保留，低分但仍带按钮的候选不能作为售罄证据。
+fn already_purchased(ctx: &RunnerContext, hit: &Detection) -> bool {
+    ctx.purchased_rows
+        .iter()
+        .any(|&(kind, y)| kind == hit.item_kind && same_row(y, hit.y))
+}
+
+fn icon_only(hit: &Detection) -> bool {
+    hit.decision == crate::detection::Decision::Probable && hit.buy_point().is_none()
+}
+
 fn pending_item_visible(ctx: &mut RunnerContext, pending: PendingPurchase) -> bool {
+    let consecutive = std::mem::take(&mut ctx.verifying_icon_only);
     let Some(image) = &ctx.last_image else {
         return true;
     };
     let scan = ctx.detector.scan_shared(image);
     let signals = ctx.detector.page_signals(image);
-    scan.is_invalid_frame()
+    if scan.is_invalid_frame()
         || signals.screen == Some(false)
         || signals.obtained == Some(true)
         || signals.rows_ready == Some(false)
-        || scan
-            .detections
-            .iter()
-            .any(|hit| same_pending_item(hit, pending))
+        || signals.anchor == Some(false)
+    {
+        return true;
+    }
+    let mut residual = false;
+    for hit in scan
+        .detections
+        .iter()
+        .filter(|hit| same_pending_item(hit, pending))
+    {
+        if !icon_only(hit) {
+            return true;
+        }
+        residual = true;
+    }
+    if !residual {
+        return false;
+    }
+    // 只有确认过购买、货架就绪且原按钮连续两帧显示售罄，才接受残留图标。
+    if !pending.confirmed
+        || signals.rows_ready != Some(true)
+        || !pending
+            .buy_y
+            .is_some_and(|y| ctx.detector.sold_at(image, y))
+    {
+        return true;
+    }
+    ctx.verifying_icon_only = !consecutive;
+    !consecutive
 }
 
 fn shelf_changed(ctx: &RunnerContext, image: &RgbImage) -> bool {
@@ -303,12 +340,18 @@ impl DetectingState {
             return Some(StateId::Purchasing);
         }
 
-        // 可疑目标不能当空页。已禁用或已处理的目标不阻碍翻页。
+        // 可疑目标不能当空页。已禁用、已购买或画面上已明确售罄的灰色行不阻碍翻页。
         if !ctx.config.fake_mode
             && !scan.reliable_empty
             && (scan.detections.is_empty()
                 || scan.detections.iter().any(|hit| {
-                    !hit.decision.is_confirmed() && ctx.flow.can_buy(hit.item_kind, &ctx.stats)
+                    !hit.decision.is_confirmed()
+                        && ctx.flow.can_buy(hit.item_kind, &ctx.stats)
+                        && !(icon_only(hit)
+                            && (already_purchased(ctx, hit)
+                                || ctx.last_image.as_ref().is_some_and(|image| {
+                                    ctx.detector.sold_icon(image, hit.y, hit.height)
+                                })))
                 }))
         {
             ctx.scan_message = Some(format!("{phase} {elapsed}ms，候选未确认，重扫"));
@@ -357,6 +400,15 @@ impl DetectingState {
             ctx.stop_with("completed");
             return Some(StateId::Idle);
         }
+        // 刷新是固定扣费：等扣完再判会超支（预算 4、单价 3 会实耗 6）。
+        // 派发前先确认这次扣费不会越过硬预算；同时优先于通用刷新上限回报精确原因。
+        if let Some(limit) = ctx.config.stop_conditions.max_skystones {
+            let cost = ctx.config.profile.refresh_cost_skystones;
+            if cost > limit.saturating_sub(ctx.stats.skystones_used) {
+                ctx.stop_with("max_skystones");
+                return Some(StateId::Idle);
+            }
+        }
         if ctx.flow.refresh_cap_reached(&ctx.stats) {
             ctx.stop_with("caller_refresh_budget");
             return Some(StateId::Idle);
@@ -370,15 +422,6 @@ impl DetectingState {
         if ctx.flow.refresh_intents >= ctx.flow.max_refreshes {
             ctx.stop_with("caller_refresh_budget");
             return Some(StateId::Idle);
-        }
-        // 刷新是固定扣费：等扣完再判会超支（预算 4、单价 3 会实耗 6）。
-        // 派发前先确认这次扣费不会越过硬预算。
-        if let Some(limit) = ctx.config.stop_conditions.max_skystones {
-            let cost = ctx.config.profile.refresh_cost_skystones;
-            if cost > limit.saturating_sub(ctx.stats.skystones_used) {
-                ctx.stop_with("max_skystones");
-                return Some(StateId::Idle);
-            }
         }
         Some(StateId::Refreshing)
     }
@@ -429,6 +472,7 @@ impl State for ScrollingState {
         }
         ctx.record_action("scroll_down", "sent", "滚动商店列表", before_hash, None);
         ctx.has_scrolled = true;
+        ctx.purchased_rows.clear();
         Some(StateId::WaitingScrollStable)
     }
 
@@ -747,6 +791,8 @@ impl State for ConfirmingPurchaseState {
             }
             ActionOutcome::Unknown if ctx.actions.is_dry_run() => {
                 log::info!("[空跑] 购买确认未真实派发，继续观测");
+                ctx.flow.pending_purchase = None;
+                ctx.selection = None;
                 Some(StateId::Detecting)
             }
             ActionOutcome::Unknown => {
@@ -773,7 +819,7 @@ impl State for ConfirmingPurchaseState {
 }
 
 // ---------------------------------------------------------------------------
-// verifying_purchase：以「物品消失」作为购买成功的证据
+// verifying_purchase：验证商品消失或原行连续售罄
 // ---------------------------------------------------------------------------
 
 /// 购买结果验证状态。
@@ -781,8 +827,13 @@ impl State for ConfirmingPurchaseState {
 pub struct VerifyingPurchaseState;
 
 impl State for VerifyingPurchaseState {
-    fn enter(&mut self, _ctx: &mut RunnerContext) {
-        log::debug!("[状态机] 等待购买结果并验证物品消失");
+    fn waiting_for_timer(&self, ctx: &RunnerContext) -> bool {
+        ctx.flow.pending_purchase.is_some() && ctx.now_ms() < ctx.flow.purchase_settle_until_ms
+    }
+
+    fn enter(&mut self, ctx: &mut RunnerContext) {
+        ctx.verifying_icon_only = false;
+        log::debug!("[状态机] 等待购买结果并验证商品消失或售罄");
     }
 
     fn execute(&mut self, ctx: &mut RunnerContext) -> Option<StateId> {
@@ -800,6 +851,7 @@ impl State for VerifyingPurchaseState {
             ctx.actions.purchase_completed(image)
         };
         if !completed {
+            ctx.verifying_icon_only = false;
             if ctx.now_ms() >= ctx.flow.purchase_verify_deadline_ms {
                 ctx.stop_with("purchase_verification_timeout");
                 return Some(StateId::Idle);
@@ -938,6 +990,10 @@ impl State for RefreshingState {
 
     fn execute(&mut self, ctx: &mut RunnerContext) -> Option<StateId> {
         if !shop_still_visible(ctx) {
+            // 只在本轮确实发过入口点击时接回迟到的弹窗，不能接管用户已打开的弹窗。
+            if ctx.flow.refresh_entry_attempts > 0 && ctx.now_ms() < ctx.flow.refresh_deadline_ms {
+                return Some(StateId::ConfirmingRefresh);
+            }
             ctx.stop_with("page_observation_timeout");
             return Some(StateId::Idle);
         }
@@ -1030,30 +1086,27 @@ impl State for ConfirmingRefreshState {
         };
         let ready = ctx.refresh_dialog_detector.check_ready(found);
 
-        // 弹窗还没出现：先给第二次入口点击机会，再退到自然刷新等待。
-        // 注意：`found == true` 但还没连续稳定两帧时，必须继续等，
-        // 不能把「动画还在渲染」误判成「入口没点中」而重复点击。
-        if !found {
-            if ctx.now_ms() >= ctx.flow.refresh_deadline_ms {
-                log::warn!("[状态机] 刷新弹窗等待超时");
-                begin_natural_wait(ctx);
-                return Some(StateId::WaitingRefreshComplete);
-            }
-            if ctx.flow.refresh_retry_exhausted() {
-                log::info!("[状态机] 刷新入口两次未出现弹窗，等待自然刷新");
-                begin_natural_wait(ctx);
-                return Some(StateId::WaitingRefreshComplete);
-            }
-            if ctx.now_ms() >= ctx.flow.refresh_retry_at_ms {
-                return Some(StateId::Refreshing);
-            }
-            return Some(StateId::ConfirmingRefresh);
-        }
         if !ready {
+            // 文字尚未稳定或弹窗正在淡入时，不能把遮挡的货架当作入口点击失败。
+            let dialog = found
+                || ctx
+                    .last_image
+                    .as_ref()
+                    .is_some_and(|frame| ctx.actions.refresh_dialog_open(frame));
             if ctx.now_ms() >= ctx.flow.refresh_deadline_ms {
-                log::warn!("[状态机] 刷新弹窗长时间未稳定");
+                if dialog || !shop_still_visible(ctx) {
+                    ctx.stop_with("refresh_dialog_unverified");
+                    return Some(StateId::Idle);
+                }
                 begin_natural_wait(ctx);
                 return Some(StateId::WaitingRefreshComplete);
+            }
+            if !dialog
+                && ctx.now_ms() >= ctx.flow.refresh_retry_at_ms
+                && !ctx.flow.refresh_retry_exhausted()
+                && shop_still_visible(ctx)
+            {
+                return Some(StateId::Refreshing);
             }
             return Some(StateId::ConfirmingRefresh);
         }
@@ -1092,14 +1145,10 @@ impl State for ConfirmingRefreshState {
                 Some(StateId::Idle)
             }
             _ => {
+                // 输入被拒绝时不能退回入口，也不能让未确认的弹窗进入自然刷新。
                 ctx.record_refresh_failure("confirm_refresh_failed");
-                if ctx.flow.refresh_retry_exhausted() {
-                    begin_natural_wait(ctx);
-                    Some(StateId::WaitingRefreshComplete)
-                } else {
-                    ctx.flow.refresh_retry_at_ms = ctx.now_ms().saturating_add(REFRESH_RETRY_MS);
-                    Some(StateId::Refreshing)
-                }
+                ctx.stop_with("confirm_refresh_failed");
+                Some(StateId::Idle)
             }
         }
     }
@@ -1151,6 +1200,7 @@ impl State for WaitingRefreshCompleteState {
             // 自然刷新后列表已换页，旧的失败/已处理集合不能继续压制新商品。
             ctx.attempted_purchase_keys.clear();
             ctx.round_purchased_kinds.clear();
+            ctx.purchased_rows.clear();
             ctx.reliable_empty_scan_count = 0;
             return Some(StateId::Detecting);
         }

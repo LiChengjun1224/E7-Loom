@@ -2827,3 +2827,36 @@ fn pref_preview_filters_conflict_toggle_and_renders_offscreen() {
 
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+#[ignore = "仅对指定的本地快照做只读校验"]
+fn inspect_all_libraries() {
+    let catalog = Catalog::embedded().unwrap();
+    let path = std::path::PathBuf::from(std::env::var_os("E7_CHECK_SNAPSHOT").unwrap());
+    let data = Snapshot::read(&path, &catalog).unwrap();
+    let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        data.artifacts.len(),
+        raw["artifacts"].as_array().unwrap().len()
+    );
+    let mut state = State::default();
+    for (tab, count) in data.counts().into_iter().enumerate() {
+        state.tab = tab;
+        let _ = state.reset_view();
+        state.query = "__NO_MATCH__".into();
+        assert!(state.matching_indices(&data, &catalog, count).is_empty());
+        state.reset_transient();
+        let _ = state.reset_view();
+        let tiles = state.matching_indices(&data, &catalog, count);
+        assert_eq!(tiles.len(), count, "{}", TABS[tab]);
+        if tab == 2 {
+            let groups = artifacts::group(&data, tiles, state.ascending);
+            assert_eq!(groups.iter().map(Vec::len).sum::<usize>(), count);
+        }
+    }
+    eprintln!(
+        "持有英雄 {}，图鉴、装备、神器、配装 {:?}",
+        data.heroes.len(),
+        data.counts()
+    );
+}

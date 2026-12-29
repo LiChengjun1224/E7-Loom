@@ -693,10 +693,33 @@ impl ShopBotApp {
                 );
             }
             Event::MultiSort => {
-                state.multi_sort = !state.multi_sort;
-                state.sort = None;
-                state.secondary.clear();
+                if state.multi_sort {
+                    state.multi_sort = false;
+                    state.sort = None;
+                    state.secondary.clear();
+                    return iced::widget::operation::snap_to(
+                        "gear-results",
+                        iced::widget::operation::RelativeOffset::START,
+                    );
+                }
+                // 开启多列排序时保留当前主排序作为第 1 优先级，便于直接追加第 2、3 列。
+                state.multi_sort = true;
                 return Task::none();
+            }
+            Event::RemoveSort(metric) => {
+                if state.sort.is_some_and(|(m, _)| m == metric) {
+                    state.sort = if state.secondary.is_empty() {
+                        None
+                    } else {
+                        Some(state.secondary.remove(0))
+                    };
+                } else {
+                    state.secondary.retain(|(m, _)| *m != metric);
+                }
+                return iced::widget::operation::snap_to(
+                    "gear-results",
+                    iced::widget::operation::RelativeOffset::START,
+                );
             }
             Event::PlanLimit(value) => {
                 if value.len() <= 3 && value.bytes().all(|b| b.is_ascii_digit()) {

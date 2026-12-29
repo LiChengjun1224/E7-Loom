@@ -94,6 +94,8 @@ pub struct ShopFlow {
     pub max_friendship: u32,
     /// 刷新次数预算（按已验证刷新计数）。
     pub max_refreshes: u32,
+    /// 单轮允许的最大扫描周期数（按刷新预算自动留出购买余量，避免 3000 天空石被 1000 周期提前截断）。
+    pub max_cycles: u32,
 
     /// 已完成的扫描轮数（用于诊断；不直接参与停止判定）。
     pub cycles: u32,
@@ -102,6 +104,15 @@ pub struct ShopFlow {
 impl ShopFlow {
     pub fn new(config: &BotConfig) -> Self {
         let stop = &config.stop_conditions;
+        let cost = config.profile.refresh_cost_skystones.max(1);
+        let max_refreshes = stop.max_refreshes.unwrap_or_else(|| {
+            stop.max_skystones
+                .and_then(|stones| stones.checked_div(cost))
+                .map_or(DEFAULT_REFRESH_CAP, |allowed| {
+                    allowed.max(DEFAULT_REFRESH_CAP)
+                })
+        });
+        let max_cycles = max_refreshes.saturating_mul(2).max(MAX_CYCLES);
         Self {
             pending_purchase: None,
             pending_refresh: None,
@@ -125,7 +136,8 @@ impl ShopFlow {
                 .mystic_target_purchases
                 .unwrap_or(DEFAULT_ITEM_CAP)
                 .max(1),
-            max_refreshes: stop.max_refreshes.unwrap_or(DEFAULT_REFRESH_CAP),
+            max_refreshes,
+            max_cycles,
             max_friendship: if config.profile.buy_friendship {
                 DEFAULT_ITEM_CAP
             } else {
@@ -163,7 +175,7 @@ impl ShopFlow {
 
     /// 是否达到扫描轮数上限。
     pub fn cycle_cap_reached(&self) -> bool {
-        self.cycles >= MAX_CYCLES
+        self.cycles >= self.max_cycles
     }
 
     /// 一次刷新验证成功后的收尾。
@@ -298,5 +310,24 @@ mod tests {
     fn row_tolerance_accepts_small_jitter() {
         assert!(same_row(100, 140));
         assert!(!same_row(100, 160));
+    }
+
+    #[test]
+    fn skystone_budget_is_not_truncated_by_default_caps_or_cycles() {
+        let mut config = BotConfig::default();
+        config.stop_conditions.max_skystones = Some(3000);
+        assert_eq!(config.stop_conditions.refresh_budget(3), 1000);
+        let mut flow = ShopFlow::new(&config);
+        flow.cycles = 1050;
+        assert!(
+            !flow.cycle_cap_reached(),
+            "3000 天空石（1000 次刷新 + 购买）不能在 1000 周期被提前截断"
+        );
+
+        config.stop_conditions.max_skystones = Some(6000);
+        assert_eq!(config.stop_conditions.refresh_budget(3), 2000);
+        let flow = ShopFlow::new(&config);
+        assert_eq!(flow.max_refreshes, 2000);
+        assert!(flow.max_cycles >= 4000);
     }
 }

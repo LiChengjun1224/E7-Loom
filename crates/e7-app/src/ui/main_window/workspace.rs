@@ -116,7 +116,7 @@ impl ShopBotApp {
         }
         let mut actions = row![
             icon_action(
-                '\u{e463}',
+                '\u{e464}',
                 "导出诊断包",
                 Message::ExportDiagnostics,
                 ButtonKind::Secondary
@@ -147,14 +147,25 @@ impl ShopBotApp {
     }
     pub(super) fn view_stats(&self) -> Element<'_, Message> {
         let live = self.is_running && !self.fake_mode;
-        let preview: Element<'_, Message> = match &self.preview {
-            Some(frame) => image(frame.clone())
+        let mapping = self.selected_window.filter(|_| {
+            !self.fake_mode && self.main_hwnd != 0 && self.panel.is_none() && !self.mirror_failed
+        });
+        let preview: Element<'_, Message> = match (mapping, &self.preview) {
+            #[cfg(windows)]
+            (Some(source), _) => Element::new(mirror::Mirror {
+                destination: self.main_hwnd,
+                source,
+            }),
+            (_, Some(frame)) => image(frame.clone())
                 .content_fit(iced::ContentFit::Contain)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into(),
-            None if live => text("等待游戏画面").size(14).color(epic::MUTED).into(),
-            None => image(self.assets.lobby.clone())
+            (_, None) if self.mirror_failed => {
+                text("窗口映射不可用").size(14).color(epic::MUTED).into()
+            }
+            (_, None) if live => text("等待游戏画面").size(14).color(epic::MUTED).into(),
+            (_, None) => image(self.assets.lobby.clone())
                 .content_fit(iced::ContentFit::Cover)
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -184,7 +195,7 @@ impl ShopBotApp {
         } else {
             tip(
                 icon_action(
-                    '\u{e53a}',
+                    '\u{e53b}',
                     "只读预览",
                     Message::Preview,
                     ButtonKind::Secondary,
@@ -196,7 +207,9 @@ impl ShopBotApp {
                 tooltip::Position::Bottom,
             )
         };
-        let source = if self.preview_busy {
+        let source = if mapping.is_some() {
+            "实时映射"
+        } else if self.preview_busy {
             "截图中"
         } else if self.preview.is_none() {
             if live {
@@ -208,8 +221,6 @@ impl ShopBotApp {
             } else {
                 "未预览"
             }
-        } else if self.is_running && !self.paused {
-            "实时画面"
         } else {
             "画面快照"
         };
@@ -231,7 +242,7 @@ impl ShopBotApp {
                 .style(epic::well_style),
             row![
                 dot(
-                    if self.preview.is_some() {
+                    if mapping.is_some() || self.preview.is_some() {
                         epic::GREEN
                     } else {
                         epic::SUBTLE
@@ -251,11 +262,18 @@ impl ShopBotApp {
         .spacing(8)
         .width(Length::FillPortion(3));
         let stats = &self.stats;
-        let mut values = column![section_label(
-            "本次统计",
-            Some(if self.fake_mode { "模拟" } else { "游戏" })
-        )]
-        .spacing(12);
+        let unit = if self.forge_mode {
+            if self.fake_mode {
+                "模拟 · 次"
+            } else {
+                "次"
+            }
+        } else if self.fake_mode {
+            "模拟 · 个"
+        } else {
+            "个"
+        };
+        let mut values = column![section_label("本次统计", Some(unit))].spacing(12);
         let metric = |icon: Element<'static, Message>, label: &'static str, value: String| {
             row![
                 container(icon).center_x(36).center_y(36),
@@ -276,23 +294,23 @@ impl ShopBotApp {
             let metrics = self.metrics;
             values = values
                 .push(metric(
-                    symbol('\u{e0ef}'),
+                    symbol('\u{e0f0}'),
                     "升级点击",
                     metrics.upgrades.to_string(),
                 ))
                 .push(metric(
-                    symbol('\u{e1b3}'),
+                    symbol('\u{e1b4}'),
                     "FEVER 点击",
                     metrics.fevers.to_string(),
                 ))
                 .push(metric(
-                    symbol('\u{e1cf}'),
+                    symbol('\u{e1d0}'),
                     "任务点击",
                     metrics.claims.to_string(),
                 ))
                 .push(separator())
                 .push(metric(
-                    symbol('\u{e265}'),
+                    symbol('\u{e266}'),
                     "活动仓库",
                     metrics
                         .bag
@@ -305,7 +323,7 @@ impl ShopBotApp {
                     metrics.sales.to_string(),
                 ))
                 .push(metric(
-                    symbol('\u{e1fe}'),
+                    symbol('\u{e1ff}'),
                     "突破胜 / 负",
                     format!("{} / {}", metrics.wins, metrics.losses),
                 ));
@@ -372,15 +390,21 @@ impl ShopBotApp {
                 .center(Length::Fill)
                 .into()
         } else {
-            scrollable(Column::with_children(recent).spacing(9).padding([0, 4]))
-                .direction(epic::slim_scroll())
-                .style(epic::scrollable_style)
-                .height(Length::Fill)
-                .into()
+            scrollable(
+                Column::with_children(recent)
+                    .spacing(9)
+                    .padding(iced::Padding::ZERO.left(4).right(12))
+                    .width(Length::Fill),
+            )
+            .direction(epic::slim_scroll())
+            .style(epic::scrollable_style)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
         };
         let footer = column![
             row![
-                glyph('\u{e184}', 17.0).color(epic::MUTED),
+                glyph('\u{e185}', 17.0).color(epic::MUTED),
                 text("运行记录").size(14).font(title_font()),
                 text(self.finish_detail.as_deref().unwrap_or_default())
                     .size(12)
@@ -400,6 +424,7 @@ impl ShopBotApp {
             logs
         ]
         .spacing(10)
+        .width(Length::Fill)
         .height(Length::FillPortion(2));
         column![summary, separator(), footer]
             .spacing(10)
@@ -556,9 +581,9 @@ impl ShopBotApp {
     }
     fn task_icon(&self) -> char {
         if self.forge_mode {
-            '\u{e584}'
+            '\u{e585}'
         } else {
-            '\u{e3e7}'
+            '\u{e3e8}'
         }
     }
 
@@ -584,25 +609,25 @@ impl ShopBotApp {
         if self.is_running {
             row![
                 command(
-                    if self.paused { '\u{e13f}' } else { '\u{e131}' },
+                    if self.paused { '\u{e140}' } else { '\u{e132}' },
                     if self.paused { "继续" } else { "暂停" },
                     ButtonKind::Secondary,
                     Some(Message::TogglePause)
                 ),
-                command('\u{e16a}', "停止", ButtonKind::Danger, Some(Message::Stop))
+                command('\u{e16b}', "停止", ButtonKind::Danger, Some(Message::Stop))
             ]
             .spacing(9)
             .into()
         } else if !self.fake_mode && self.selected_window.is_none() {
             command(
-                '\u{e120}',
+                '\u{e121}',
                 "连接游戏",
                 ButtonKind::Primary,
                 Some(Message::ShowWindowPicker),
             )
         } else if self.needs_elevation() {
             command(
-                '\u{e120}',
+                '\u{e121}',
                 "以管理员身份重启助手",
                 ButtonKind::Primary,
                 self.can_restart_elevated()
@@ -619,7 +644,7 @@ impl ShopBotApp {
                 "开始刷店"
             };
             command(
-                '\u{e13f}',
+                '\u{e140}',
                 label,
                 ButtonKind::Primary,
                 (!self.preview_busy && self.validation_error().is_none()).then_some(Message::Start),
@@ -670,7 +695,7 @@ impl ShopBotApp {
             .unwrap_or_else(|| "STOVE  /  模拟器".to_owned());
         let device = button(
             row![
-                glyph('\u{e120}', 19.0).color(epic::MUTED),
+                glyph('\u{e121}', 19.0).color(epic::MUTED),
                 column![
                     motion::change(&title, 0, text(title.clone()).size(13)),
                     motion::change(
@@ -733,8 +758,8 @@ impl ShopBotApp {
             motion::tabs(
                 usize::from(self.forge_mode),
                 row![
-                    task(false, '\u{e3e7}', "秘密商店"),
-                    task(true, '\u{e584}', "打铁活动")
+                    task(false, '\u{e3e8}', "秘密商店"),
+                    task(true, '\u{e585}', "打铁活动")
                 ]
                 .spacing(8)
             ),
@@ -757,13 +782,42 @@ impl ShopBotApp {
 
     fn shop_settings(&self, idle: bool) -> Element<'_, Message> {
         let mut choices = row![].spacing(6);
-        for (name, amount) in [("仅本页", 0), ("10", 10), ("50", 50), ("100", 100)] {
-            let selected = self.max_refreshes == amount.to_string();
+        let refreshes_trimmed = self.max_refreshes.trim();
+        let skystones_trimmed = self.max_skystones.trim();
+        for preset in [
+            RefreshPreset::Refreshes(100),
+            RefreshPreset::Refreshes(300),
+            RefreshPreset::Skystones(1000),
+            RefreshPreset::Skystones(3000),
+        ] {
+            let (selected, label): (bool, Element<'_, Message>) = match preset {
+                RefreshPreset::Refreshes(amount) => (
+                    refreshes_trimmed == amount.to_string() && skystones_trimmed.is_empty(),
+                    text(format!("{amount}次"))
+                        .size(12)
+                        .center()
+                        .width(Length::Fill)
+                        .into(),
+                ),
+                RefreshPreset::Skystones(stones) => (
+                    skystones_trimmed == stones.to_string() && refreshes_trimmed.is_empty(),
+                    container(
+                        row![
+                            text(stones.to_string()).size(12),
+                            image(self.assets.skystone.clone()).width(14).height(14),
+                        ]
+                        .spacing(2)
+                        .align_y(Center),
+                    )
+                    .center_x(Length::Fill)
+                    .into(),
+                ),
+            };
             choices = choices.push(
-                button(text(name).size(12).center().width(Length::Fill))
+                button(label)
                     .width(Length::Fill)
-                    .padding([7, 0])
-                    .on_press_maybe(idle.then(|| Message::MaxRefreshesChanged(amount.to_string())))
+                    .padding([7, 2])
+                    .on_press_maybe(idle.then_some(Message::ApplyRefreshPreset(preset)))
                     .style(move |_, status| epic::list_item_style(selected, status)),
             );
         }

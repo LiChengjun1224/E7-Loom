@@ -12,8 +12,12 @@ impl ShopBotApp {
             metrics: Metrics::default(),
             preview: None,
             preview_busy: false,
+            main_hwnd: 0,
+            mirror_failed: false,
             preview_seq: 0,
             close_wait_started: None,
+            profile_path: None,
+            main_bounds: config.main_window,
             mystic_target: numeric(config.stop_conditions.mystic_target_purchases),
             covenant_target: numeric(config.stop_conditions.covenant_target_purchases),
             max_refreshes: numeric(config.stop_conditions.max_refreshes),
@@ -107,6 +111,20 @@ impl ShopBotApp {
         } else {
             Subscription::none()
         };
+        let window_events =
+            window::events()
+                .with(self.main_window)
+                .filter_map(|(main_id, (id, event))| {
+                    if Some(id) != main_id {
+                        return None;
+                    }
+                    match event {
+                        window::Event::Moved(point) => Some(Message::MainWindowMoved(point)),
+                        window::Event::Resized(size) => Some(Message::MainWindowResized(size)),
+                        window::Event::Unfocused => Some(Message::MainWindowUnfocused),
+                        _ => None,
+                    }
+                });
         Subscription::batch([
             self.gear_events(),
             dismiss,
@@ -114,6 +132,7 @@ impl ShopBotApp {
             reveal,
             Subscription::run(runner_updates),
             window::close_requests().map(Message::WindowCloseRequested),
+            window_events,
             clock,
         ])
     }
@@ -228,6 +247,8 @@ impl ShopBotApp {
                 }
                 self.fitting.stop_hotspot();
                 self.fitting.cancel_update();
+                self.persist_shop_preferences();
+                self.persist_main_window_geometry();
                 // 主窗口关闭：停掉运行并退出。
                 //
                 // 看门狗：实测 `iced::exit` 之后进程会卡在事件循环的收尾里——
@@ -258,6 +279,46 @@ impl ShopBotApp {
                     std::process::exit(0);
                 });
                 iced::exit::<Message>()
+            }
+            Message::MainWindowMoved(point) => {
+                if self.main_revealed && platform::is_main_window_normal(self.main_hwnd) {
+                    let x = point.x.round() as i32;
+                    let y = point.y.round() as i32;
+                    if x > -10_000 && y > -10_000 {
+                        let current = self.main_bounds.unwrap_or(MainWindowGeometry {
+                            x,
+                            y,
+                            width: MAIN_WINDOW_SIZE.0 as u32,
+                            height: MAIN_WINDOW_SIZE.1 as u32,
+                        });
+                        self.main_bounds = Some(MainWindowGeometry { x, y, ..current });
+                    }
+                }
+                Task::none()
+            }
+            Message::MainWindowResized(size) => {
+                if self.main_revealed && platform::is_main_window_normal(self.main_hwnd) {
+                    let width = size.width.round() as u32;
+                    let height = size.height.round() as u32;
+                    if (400..=10_000).contains(&width) && (300..=10_000).contains(&height) {
+                        if let Some(current) = self.main_bounds.as_mut() {
+                            current.width = width;
+                            current.height = height;
+                        } else {
+                            self.main_bounds = Some(MainWindowGeometry {
+                                x: 0,
+                                y: 0,
+                                width,
+                                height,
+                            });
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::MainWindowUnfocused => {
+                self.persist_main_window_geometry();
+                Task::none()
             }
             Message::ForgeMode(active) => {
                 if !self.is_running && !self.preview_busy && self.forge_mode != active {
@@ -297,6 +358,14 @@ impl ShopBotApp {
             Message::SellThreshold(value) => {
                 if !self.is_running {
                     self.sell_threshold = value;
+                }
+                Task::none()
+            }
+            #[cfg(windows)]
+            Message::MirrorFailed(source, hr) => {
+                if self.selected_window == Some(source) && !self.mirror_failed {
+                    self.mirror_failed = true;
+                    self.push_log(format!("窗口映射不可用（0x{hr:08X}），请重新选择游戏窗口"));
                 }
                 Task::none()
             }
@@ -399,12 +468,14 @@ impl ShopBotApp {
             Message::ToggleForeground(enabled) => {
                 if !self.is_running {
                     self.config.window.foreground_input = enabled;
+                    self.persist_shop_preferences();
                 }
                 Task::none()
             }
             Message::ToggleFriendship(enabled) => {
                 if !self.is_running {
                     self.config.profile.buy_friendship = enabled;
+                    self.persist_shop_preferences();
                 }
                 Task::none()
             }
@@ -430,7 +501,7 @@ impl ShopBotApp {
                     return Task::none();
                 }
                 self.main_revealed = true;
-                show_main_window();
+                self.main_hwnd = show_main_window();
                 Task::none()
             }
             Message::SelectPage(page) => {
@@ -454,20 +525,49 @@ impl ShopBotApp {
                 Task::none()
             }
 
+            Message::ApplyRefreshPreset(preset) => {
+                if self.is_running {
+                    return Task::none();
+                }
+                match preset {
+                    RefreshPreset::Refreshes(amount) => {
+                        self.max_refreshes = amount.to_string();
+                        self.max_skystones.clear();
+                    }
+                    RefreshPreset::Skystones(stones) => {
+                        self.max_refreshes.clear();
+                        self.max_skystones = stones.to_string();
+                    }
+                }
+                self.persist_shop_preferences();
+                Task::none()
+            }
             Message::MysticTargetChanged(value) => {
-                self.mystic_target = value;
+                if !self.is_running {
+                    self.mystic_target = value;
+                    self.persist_shop_preferences();
+                }
                 Task::none()
             }
             Message::CovenantTargetChanged(value) => {
-                self.covenant_target = value;
+                if !self.is_running {
+                    self.covenant_target = value;
+                    self.persist_shop_preferences();
+                }
                 Task::none()
             }
             Message::MaxRefreshesChanged(value) => {
-                self.max_refreshes = value;
+                if !self.is_running {
+                    self.max_refreshes = value;
+                    self.persist_shop_preferences();
+                }
                 Task::none()
             }
             Message::MaxSkystonesChanged(value) => {
-                self.max_skystones = value;
+                if !self.is_running {
+                    self.max_skystones = value;
+                    self.persist_shop_preferences();
+                }
                 Task::none()
             }
 
@@ -725,6 +825,7 @@ impl ShopBotApp {
             self.push_log(error.into());
             return;
         }
+        self.persist_shop_preferences();
         let mut config = self.config.clone();
         config.fake_mode = self.fake_mode;
         config.stop_conditions = self.build_stop_conditions();
@@ -775,6 +876,49 @@ impl ShopBotApp {
             shared.paused = false;
             shared.bump();
             self.status = "正在停止".into();
+        }
+    }
+
+    pub(super) fn enable_profile_persistence(&mut self, path: PathBuf) {
+        self.profile_path = Some(path);
+    }
+
+    /// 持久化商店预算与偏好（仅在输入合法时写盘，不落盘临时模拟开关）。
+    pub(super) fn persist_shop_preferences(&mut self) {
+        if self.forge_mode || self.validation_error().is_some() {
+            return;
+        }
+        let stop = self.build_stop_conditions();
+        self.config.stop_conditions = stop;
+        if let Some(bounds) = self.main_bounds {
+            self.config.main_window = Some(bounds);
+        }
+        let Some(path) = self.profile_path.as_ref() else {
+            return;
+        };
+        let mut persisted = self.config.clone();
+        persisted.fake_mode = false;
+        if let Err(error) = e7_core::config::save_profile(path, &persisted) {
+            log::warn!("[配置] 保存商店预算失败: {error}");
+        }
+    }
+
+    /// 持久化主窗口位置与大小（仅在有变化时写盘，避免拖动过程中频繁 IO）。
+    pub(super) fn persist_main_window_geometry(&mut self) {
+        let Some(bounds) = self.main_bounds else {
+            return;
+        };
+        if self.config.main_window == Some(bounds) {
+            return;
+        }
+        self.config.main_window = Some(bounds);
+        let Some(path) = self.profile_path.as_ref() else {
+            return;
+        };
+        let mut persisted = self.config.clone();
+        persisted.fake_mode = false;
+        if let Err(error) = e7_core::config::save_profile(path, &persisted) {
+            log::warn!("[配置] 保存窗口位置失败: {error}");
         }
     }
 
@@ -842,7 +986,6 @@ impl ShopBotApp {
             (shared.take_snapshot(), shared.running)
         };
         self.paused = snapshot.paused;
-        self.preview = snapshot.preview;
         if self.forge_mode {
             self.metrics = snapshot.metrics;
         } else {
@@ -906,6 +1049,7 @@ impl ShopBotApp {
             self.doctor_report = None;
             self.forge.sell = None;
         }
+        self.mirror_failed = false;
         self.selected_window = handle;
         self.config.window.handle = handle;
         self.input_access = self

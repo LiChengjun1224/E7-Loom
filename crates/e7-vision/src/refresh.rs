@@ -19,11 +19,18 @@ pub struct RefreshVerification {
 
 pub struct RefreshVerifier {
     prompts: [MatchTemplate; 3],
+    stove: [MatchTemplate; 3],
 }
 
 impl RefreshVerifier {
     pub fn embedded() -> Result<Self, image::ImageError> {
         Ok(Self {
+            // STOVE 的 16:9 弹窗字号和原模板不同，单独匹配完整提示语。
+            stove: scaled_templates(
+                include_bytes!("../assets/refresh_prompt_stove.png"),
+                WORK_HEIGHT as f32 / 457.,
+                [1., 0.99, 1.01],
+            )?,
             prompts: scaled_templates(
                 PROMPT_PNG,
                 WORK_HEIGHT as f32 / REFERENCE_HEIGHT,
@@ -74,8 +81,11 @@ impl RefreshVerifier {
         let region = crop_imm(&work, x1, y1, x2 - x1, y2 - y1).to_image();
         let mut prompt_score = 0.0f32;
         let region = MatchRegion::new(&region);
-        for template in &self.prompts {
+        for template in self.prompts.iter().chain(&self.stove) {
             prompt_score = prompt_score.max(region.locate(template).0);
+            if prompt_score >= 0.80 {
+                break;
+            }
         }
         if prompt_score < 0.80 {
             return unknown(prompt_score);

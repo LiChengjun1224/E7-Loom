@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use super::epic_style::{self as epic, ButtonKind};
 use super::overlay_dock;
 use crate::diagnostics::{self, DoctorReport, ExportReport};
-use e7_core::config::{BotConfig, StopConditions};
+use e7_core::config::{BotConfig, MainWindowGeometry, StopConditions};
 use e7_core::forge::{Forge, Metrics, Observation, Options, Scene};
 use e7_core::runner::{AutomationRunner, RunnerEvent, StatsDelta};
 use e7_core::state_machine::context::ActionAuditEntry;
@@ -74,7 +74,6 @@ const OVERLAY_TITLE: &str = "E7-Loom 悬浮窗";
 /// 后台线程与 UI 线程之间共享的运行快照。
 #[derive(Debug, Default)]
 pub struct RunnerShared {
-    preview: Option<image::Handle>,
     metrics: Metrics,
     pub running: bool,
     pub paused: bool,
@@ -241,7 +240,6 @@ fn local_hhmmss() -> String {
 
 /// UI 侧使用的快照（从共享状态拷贝出来，避免持锁渲染）。
 struct UiSnapshot {
-    preview: Option<image::Handle>,
     metrics: Metrics,
     paused: bool,
     stats: RunStats,
@@ -256,7 +254,6 @@ struct UiSnapshot {
 impl RunnerShared {
     fn take_snapshot(&mut self) -> UiSnapshot {
         UiSnapshot {
-            preview: self.preview.clone(),
             metrics: self.metrics,
             paused: self.paused,
             stats: self.stats.clone(),
@@ -281,6 +278,8 @@ pub enum Message {
     ForgeOption(ForgeSetting, bool),
     SellThreshold(String),
     Preview,
+    #[cfg(windows)]
+    MirrorFailed(u64, i32),
     PreviewReady(
         u64,
         u64,
@@ -303,6 +302,9 @@ pub enum Message {
     FilterPanel(String),
     ShowWindowPicker,
     WindowCloseRequested(window::Id),
+    MainWindowMoved(IcedPoint),
+    MainWindowResized(Size),
+    MainWindowUnfocused,
 
     // 控制面板
     Start,
@@ -318,6 +320,7 @@ pub enum Message {
     RevealMain,
 
     // 停止条件
+    ApplyRefreshPreset(RefreshPreset),
     MysticTargetChanged(String),
     CovenantTargetChanged(String),
     MaxRefreshesChanged(String),
@@ -365,6 +368,12 @@ impl Page {
 // 应用状态
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshPreset {
+    Refreshes(u32),
+    Skystones(u32),
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum ForgeSetting {
     Upgrade,
@@ -382,8 +391,12 @@ pub struct ShopBotApp {
     metrics: Metrics,
     preview: Option<image::Handle>,
     preview_busy: bool,
+    main_hwnd: usize,
+    mirror_failed: bool,
     preview_seq: u64,
     close_wait_started: Option<Instant>,
+    profile_path: Option<PathBuf>,
+    main_bounds: Option<MainWindowGeometry>,
     config: BotConfig,
     shared: Shared,
     theme: Theme,
@@ -446,7 +459,7 @@ pub struct ShopBotApp {
 
 impl Default for ShopBotApp {
     fn default() -> Self {
-        Self::new(BotConfig::default())
+        Self::new(crate::app::default_shop_config())
     }
 }
 
@@ -478,6 +491,8 @@ enum Panel {
     CloudSync,
     Hotspot,
 }
+#[cfg(windows)]
+mod mirror;
 mod motion;
 use motion::{button, tooltip};
 mod widgets;

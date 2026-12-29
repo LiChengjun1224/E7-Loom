@@ -467,7 +467,7 @@ impl State {
         self.prefs_preview.is_some()
     }
 
-    fn reset_view(&mut self) -> Task<Message> {
+    pub(super) fn reset_view(&mut self) -> Task<Message> {
         self.prefs_preview = None;
         self.invalidate_matches();
         self.query.clear();
@@ -1734,12 +1734,18 @@ impl ShopBotApp {
                 .artifact_groups
                 .get_or_init(|| artifacts::group(data, tiles, state.ascending))
         });
-        let summary = match (groups, state.tab) {
-            (Some(groups), _) => format!("{} 种 · {} 件", groups.len(), tiles.len()),
-            (None, 0) => format!("{} 位", tiles.len()),
-            (None, 1) => format!("{} 件", tiles.len()),
-            (None, 3) => format!("{} 套", tiles.len()),
-            (None, _) => format!("{} 条", tiles.len()),
+        let total = counts[state.tab];
+        let visible = tiles.len();
+        let unit = ["位", "件", "件", "套"][state.tab];
+        let amount = if visible < total {
+            format!("{visible} / {total} {unit}")
+        } else {
+            format!("{total} {unit}")
+        };
+        let summary = match groups {
+            Some(groups) => format!("{} 种 · {amount}", groups.len()),
+            None if state.tab == 0 => format!("已拥有 {} · 图鉴 {amount}", data.heroes.len()),
+            None => amount,
         };
         let mut search_group = row![motion::input(
             text_input(
@@ -1836,7 +1842,7 @@ impl ShopBotApp {
                     .spacing(10)
                     .align_x(Center)
                     .into()
-                } else if has_filters {
+                } else if has_filters && total > 0 {
                     column![
                         text("没有匹配记录").size(15).color(epic::MUTED),
                         action_button("清空筛选", message(Command::Clear), ButtonKind::Secondary,),
@@ -1844,9 +1850,19 @@ impl ShopBotApp {
                     .spacing(10)
                     .align_x(Center)
                     .into()
+                } else if state.tab == 1 {
+                    text("当前数据源没有可用装备，请检查装备背包和仓库的采集结果")
+                        .color(epic::MUTED)
+                        .into()
+                } else if state.tab == 2 {
+                    text("当前数据源未提供神器记录，请检查采集结果及装备仓库覆盖情况")
+                        .color(epic::MUTED)
+                        .into()
                 } else if state.tab == 3 {
                     column![
-                        text("暂无已保存的配装方案").size(15).color(epic::TEXT),
+                        text("暂无穿戴记录或已保存的配装方案")
+                            .size(15)
+                            .color(epic::TEXT),
                         text("在「智能配装」生成方案后，可穿戴为主配装或存为备选方案")
                             .size(13)
                             .color(epic::MUTED),

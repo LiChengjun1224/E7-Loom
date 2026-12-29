@@ -532,9 +532,6 @@ impl Actions for WindowActions {
     /// 只有蓝色按钮这一条判据容易把别的蓝色 UI 误判成刷新弹窗，
     /// 而误判会导致多点一次刷新、白白多花天空石。
     fn refresh_dialog_ready(&self, image: &RgbImage) -> bool {
-        if find_confirm_button(image).is_none() {
-            return false;
-        }
         self.refresh.verify(image).status == MatchState::Match
     }
 

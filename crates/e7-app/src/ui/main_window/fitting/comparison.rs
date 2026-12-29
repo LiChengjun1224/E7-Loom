@@ -42,6 +42,7 @@ impl Metric {
         self.name()
     }
 
+    #[cfg(test)]
     fn arrow(self, sort: Option<(Self, bool)>) -> Option<&'static str> {
         sort.filter(|(metric, _)| *metric == self)
             .map(|(_, descending)| if descending { "↓" } else { "↑" })
@@ -99,12 +100,21 @@ fn centered_label(
     .into()
 }
 
+fn sort_rank_color(rank: usize) -> iced::Color {
+    match rank {
+        0 => epic::GREEN,
+        1 => epic::GOLD,
+        _ => epic::BLUE,
+    }
+}
+
 fn header(state: &Fitting) -> Element<'static, Message> {
-    let arrow = |symbol: &'static str| {
+    let badge = |symbol: String, color: iced::Color| {
         text(symbol)
-            .size(15)
+            .size(13)
             .font(title_font())
-            .color(epic::GREEN)
+            .color(color)
+            .wrapping(iced::widget::text::Wrapping::None)
             .into()
     };
     let plan_head: Element<'static, Message> = if state.sort.is_some() {
@@ -137,7 +147,7 @@ fn header(state: &Fitting) -> Element<'static, Message> {
         .into()
     } else {
         row![text("方案").size(12).color(epic::MUTED)]
-            .extend((!state.plans.is_empty()).then(|| arrow("↑")))
+            .extend((!state.plans.is_empty()).then(|| badge("↑".into(), epic::GREEN)))
             .align_y(Center)
             .spacing(2)
             .width(48)
@@ -148,27 +158,48 @@ fn header(state: &Fitting) -> Element<'static, Message> {
         text("套装").size(12).color(epic::MUTED).width(70),
     ]
     .align_y(Center);
+    let active_keys: Vec<(Metric, bool)> = state
+        .sort
+        .into_iter()
+        .chain(state.secondary.iter().copied())
+        .collect();
+    let multi_active = state.multi_sort;
     for metric in Metric::columns() {
-        let symbol = metric
-            .arrow(state.sort)
-            .or_else(|| metric.arrow(state.secondary.iter().copied().find(|(m, _)| *m == metric)));
+        let matched = active_keys
+            .iter()
+            .enumerate()
+            .find(|(_, (m, _))| *m == metric)
+            .map(|(rank, (_, desc))| (rank, *desc));
+        let tag = matched.map(|(rank, desc)| {
+            let arrow = if desc { "↓" } else { "↑" };
+            let text = if multi_active || active_keys.len() > 1 {
+                format!("{}{arrow}", rank + 1)
+            } else {
+                arrow.to_owned()
+            };
+            (rank, text)
+        });
         let label = centered_label(
             text(metric.display_name(state)).size(12),
-            symbol.map(arrow),
+            tag.as_ref()
+                .map(|(rank, symbol)| badge(symbol.clone(), sort_rank_color(*rank))),
             Length::Fill,
         );
-        let sort = button(container(motion::change(symbol, 0, label)).center_y(Length::Fill))
+        let rank_color = tag.as_ref().map(|(rank, _)| sort_rank_color(*rank));
+        let sort = button(container(motion::change(tag.clone(), 0, label)).center_y(Length::Fill))
             .padding(0)
             .height(22)
             .width(metric.width())
             .on_press_maybe((state.plans.len() > 1).then(|| action(Event::Sort(metric))))
             .style(move |_, status| iced::widget::button::Style {
-                text_color: if symbol.is_some() {
-                    epic::GREEN
+                text_color: if let Some(color) = rank_color {
+                    color
                 } else if matches!(
                     status,
                     iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
                 ) {
+                    epic::GOLD
+                } else if multi_active {
                     epic::TEXT
                 } else {
                     epic::MUTED
@@ -221,46 +252,96 @@ fn plan_order_for(
         .as_ref()
         .and_then(|goal| goal.formula(state.inventory.as_ref()?, hero, goal.damage_skill?));
     if let Some((metric, descending)) = state.sort {
-        // 每个方案只计算一次排序键。按屏幕显示的精度判平，再应用次排序。
-        let keys = std::iter::once((metric, descending))
+        let specs: Vec<(Metric, bool)> = std::iter::once((metric, descending))
             .chain(state.secondary.iter().copied())
-            .map(|(key, desc)| {
-                let values = plans
+            .collect();
+        let multi = specs.len() > 1;
+        let metric_raw = |key: Metric, plan: &Build| -> f64 {
+            match (key, formula) {
+                (Metric::Score, _) if let Some(a) = state.applied_analysis => {
+                    a.target
+                        .value(plan.stats, plan.score, formula.map(|f| f.estimate(plan)))
+                }
+                // 多列综合排序时，暴击/暴伤按封顶有效值参与评分，避免 103% 溢出暴击压过 100% 满暴吞掉次列效果。
+                (Metric::Stat(i @ (4 | 5)), _) if multi => plan.stats[i],
+                (Metric::Stat(i), _) if state.applied_analysis.is_some() => plan.stats[i],
+                (Metric::Score, Some(skill)) => skill.estimate(plan),
+                _ => key.value(plan, hero, record),
+            }
+        };
+        let keys = specs
+            .iter()
+            .map(|&(key, desc)| {
+                let scale = match key {
+                    Metric::Stat(0..=3) | Metric::Borrowed => 1.,
+                    Metric::Stat(_) => 100.,
+                    Metric::Score if state.applied_analysis.is_some() => 100.,
+                    _ => 10.,
+                };
+                let raw: Vec<f64> = plans
                     .iter()
-                    .map(|plan| {
-                        let plan = plan.as_ref();
-                        let value = match (key, formula) {
-                            (Metric::Score, _) if let Some(a) = state.applied_analysis => a
-                                .target
-                                .value(plan.stats, plan.score, formula.map(|f| f.estimate(plan))),
-                            (Metric::Stat(i), _) if state.applied_analysis.is_some() => {
-                                plan.stats[i]
-                            }
-                            (Metric::Score, Some(skill)) => skill.estimate(plan),
-                            _ => key.value(plan, hero, record),
-                        };
-                        let scale = match key {
-                            Metric::Stat(0..=3) | Metric::Borrowed => 1.,
-                            Metric::Stat(_) => 100.,
-                            Metric::Score if state.applied_analysis.is_some() => 100.,
-                            _ => 10.,
-                        };
-                        (value * scale).round() as i64
-                    })
-                    .collect::<Vec<_>>();
-                (values, desc)
+                    .map(|plan| metric_raw(key, plan.as_ref()))
+                    .collect();
+                let quant: Vec<i64> = raw
+                    .iter()
+                    .map(|value| (value * scale).round() as i64)
+                    .collect();
+                (raw, quant, desc)
             })
             .collect::<Vec<_>>();
-        // 完全同分时保留求解器的套装优先级与原始名次。
-        order.sort_by(|&left, &right| {
-            keys.iter()
-                .map(|(values, desc)| {
-                    let cmp = values[left].cmp(&values[right]);
-                    if *desc { cmp.reverse() } else { cmp }
-                })
-                .find(|cmp| !cmp.is_eq())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+
+        if multi {
+            // 多列综合排序：按点击先后赋予递减权重（主 4 : 次 2 : 辅 1）并做列内归一化。
+            // 这样在连续数值（攻击/速度/有效分等）下每点一列都能立刻看到综合排序变化，
+            // 同时同主列时严格按次列细分，且主列大幅领先时依然保持主导地位。
+            const WEIGHTS: [f64; 3] = [4.0, 2.0, 1.0];
+            let mut combined = vec![0.0f64; plans.len()];
+            for (rank, (raw, _, desc)) in keys.iter().enumerate() {
+                let weight = WEIGHTS.get(rank).copied().unwrap_or(1.0);
+                let (min, max) = raw
+                    .iter()
+                    .copied()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                        (lo.min(v), hi.max(v))
+                    });
+                let span = max - min;
+                if span > 1e-9 {
+                    for (slot, &value) in combined.iter_mut().zip(raw.iter()) {
+                        let norm = if *desc {
+                            (value - min) / span
+                        } else {
+                            (max - value) / span
+                        };
+                        *slot += weight * norm;
+                    }
+                }
+            }
+            order.sort_by(|&left, &right| {
+                let diff = combined[right] - combined[left];
+                if diff.abs() > 1e-9 {
+                    diff.total_cmp(&0.0)
+                } else {
+                    keys.iter()
+                        .map(|(_, quant, desc)| {
+                            let cmp = quant[left].cmp(&quant[right]);
+                            if *desc { cmp.reverse() } else { cmp }
+                        })
+                        .find(|cmp| !cmp.is_eq())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }
+            });
+        } else {
+            // 单列排序：按屏幕显示精度严格比较，同分保留求解器原始名次。
+            order.sort_by(|&left, &right| {
+                keys.iter()
+                    .map(|(_, quant, desc)| {
+                        let cmp = quant[left].cmp(&quant[right]);
+                        if *desc { cmp.reverse() } else { cmp }
+                    })
+                    .find(|cmp| !cmp.is_eq())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
     }
     order
 }
@@ -455,39 +536,122 @@ pub(super) fn table(
     };
     let controls = row![title_widget]
         .extend((state.plans.len() > 1).then(|| {
-            let keys = state
+            let active_keys: Vec<(Metric, bool)> = state
                 .sort
                 .into_iter()
                 .chain(state.secondary.iter().copied())
-                .map(|(k, d)| format!("{}{}", k.display_name(state), if d { "↓" } else { "↑" }))
-                .collect::<Vec<_>>();
-            let (label, hint) = if state.multi_sort {
-                if keys.is_empty() {
-                    (
-                        "多列排序 · 选列中".to_owned(),
-                        "依次点击最多 3 个表头组合排序，再点同列反向".to_owned(),
-                    )
+                .collect();
+            let active = state.multi_sort;
+            let hint = if active {
+                if active_keys.is_empty() {
+                    "点击下方表头依次选列（最多 3 列，权重 主4:次2:辅1），再点同列反向；再次点击退出多列".to_owned()
                 } else {
-                    (format!("多列 ({})", keys.len()), keys.join(" → "))
+                    let chain = active_keys
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (k, d))| {
+                            format!("{}.{}{}", i + 1, k.display_name(state), if *d { "↓" } else { "↑" })
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" → ");
+                    format!("多列综合排序：{chain}（权重 主4:次2:辅1，再次点击退出并恢复默认）")
                 }
             } else {
-                (
-                    "多列排序".to_owned(),
-                    "依次点击最多 3 个表头组合排序，再点同列反向".to_owned(),
-                )
+                "开启多列综合排序：依次点击最多 3 个表头，按优先级综合排序（保留当前排序列）".to_owned()
             };
-            let kind = if state.multi_sort {
-                ButtonKind::Secondary
-            } else {
-                ButtonKind::Ghost
-            };
-            let btn =
-                button(container(text(label).size(12).align_x(Center)).center_x(Length::Fill))
-                    .width(108)
-                    .padding([2, 6])
-                    .on_press(action(Event::MultiSort))
-                    .style(move |_, status| epic::button_style(kind, status));
-            tip(btn, hint, tooltip::Position::Top)
+            let toggle = button(
+                row![
+                    glyph('\u{e1d1}', 13.0),
+                    text("多列排序")
+                        .size(12)
+                        .font(title_font())
+                        .wrapping(iced::widget::text::Wrapping::None),
+                ]
+                .spacing(5)
+                .align_y(Center),
+            )
+            .padding([4, 9])
+            .on_press(action(Event::MultiSort))
+            .style(move |_, status| {
+                if active {
+                    epic::list_item_style(true, status)
+                } else {
+                    epic::button_style(ButtonKind::Secondary, status)
+                }
+            });
+            let mut strip = row![tip(toggle, hint, tooltip::Position::Top)]
+                .spacing(5)
+                .align_y(Center);
+            if active {
+                if active_keys.is_empty() {
+                    strip = strip.push(
+                        text("点击表头选列 (0/3)")
+                            .size(11)
+                            .color(epic::SUBTLE)
+                            .wrapping(iced::widget::text::Wrapping::None),
+                    );
+                } else {
+                    for (rank, (metric, desc)) in active_keys.iter().copied().enumerate() {
+                        let accent = sort_rank_color(rank);
+                        let arrow = if desc { "↓" } else { "↑" };
+                        let chip = row![
+                            button(
+                                row![
+                                    text(format!("{}", rank + 1))
+                                        .size(11)
+                                        .font(title_font())
+                                        .color(accent),
+                                    text(format!("{}{arrow}", metric.display_name(state)))
+                                        .size(11)
+                                        .color(epic::TEXT)
+                                        .wrapping(iced::widget::text::Wrapping::None),
+                                ]
+                                .spacing(3)
+                                .align_y(Center),
+                            )
+                            .padding([2, 5])
+                            .on_press(action(Event::Sort(metric)))
+                            .style(move |_, status| iced::widget::button::Style {
+                                background: Some(
+                                    if matches!(status, iced::widget::button::Status::Hovered) {
+                                        epic::SURFACE_HI.into()
+                                    } else {
+                                        iced::Color::TRANSPARENT.into()
+                                    },
+                                ),
+                                text_color: epic::TEXT,
+                                border: iced::Border {
+                                    radius: 5.0.into(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }),
+                            button(glyph('\u{e1b2}', 11.0))
+                                .padding([2, 3])
+                                .on_press(action(Event::RemoveSort(metric)))
+                                .style(|_, status| iced::widget::button::Style {
+                                    background: Some(iced::Color::TRANSPARENT.into()),
+                                    text_color: if matches!(
+                                        status,
+                                        iced::widget::button::Status::Hovered
+                                    ) {
+                                        epic::RED
+                                    } else {
+                                        epic::SUBTLE
+                                    },
+                                    ..Default::default()
+                                }),
+                        ]
+                        .align_y(Center);
+                        strip = strip.push(
+                            container(chip)
+                                .padding([0, 2])
+                                .style(move |_| epic::pill_style(accent)),
+                        );
+                    }
+                }
+            }
+            strip.into()
         }))
         .push(Space::new().width(Length::Fill))
         .extend((!state.plans.is_empty() && !state.running).then(|| {
@@ -531,7 +695,7 @@ pub(super) fn table(
         .extend(can_undo.then(|| {
             tip(
                 icon_action(
-                    '\u{e2a0}',
+                    '\u{e2a1}',
                     "撤销上次穿戴",
                     action(Event::Undo),
                     ButtonKind::Ghost,
@@ -963,5 +1127,64 @@ mod tests {
             target: Objective::Bulk,
         });
         assert_eq!(Metric::Score.display_name(&app.fitting), "有效生命");
+    }
+
+    #[test]
+    fn multi_sort_preserves_primary_combines_continuous_metrics_and_supports_remove() {
+        let catalog = Catalog::embedded().unwrap();
+        let hero = &catalog.heroes["c1001"];
+        let mut app = ShopBotApp::default();
+        // 方案 0: 速度 242, 攻击 3200（仅速度略高）
+        // 方案 1: 速度 240, 攻击 4200（速度几乎相同且攻击高出一大截）
+        // 方案 2: 速度 210, 攻击 4250（攻击略高但速度差很多）
+        app.fitting.plans = Arc::new(
+            [
+                (3200., 242., 100., 5.),
+                (4200., 240., 100., 0.),
+                (4250., 210., 100., 0.),
+            ]
+            .map(|(atk, spd, crit, crit_ov)| Build {
+                stats: [atk, 0., 0., spd, crit, 0., 0., 0., 0.],
+                overflow: gear::Overflow {
+                    crit_rate: crit_ov,
+                    ..Default::default()
+                },
+                accessories: Accessories::default(),
+                imprint: None,
+                score: 0.,
+                score_detail: String::new(),
+                sets: vec![],
+                pieces: vec![],
+                approximate: false,
+            })
+            .into(),
+        );
+        let atk = Metric::Stat(0);
+        let spd = Metric::Stat(3);
+        let crit = Metric::Stat(4);
+
+        // 先单列按速度排，再点「多列排序」应保留速度作为第 1 列。
+        let _ = app.gear_event(Event::Sort(spd));
+        assert_eq!(plan_order(&app.fitting, hero, None), [0, 1, 2]);
+        let _ = app.gear_event(Event::MultiSort);
+        assert!(app.fitting.multi_sort);
+        assert_eq!(app.fitting.sort, Some((spd, true)));
+
+        // 追加攻击作为第 2 列后，双高方案 1 立刻跃升第 1 位（而非无感纹丝不动）。
+        let _ = app.gear_event(Event::Sort(atk));
+        assert_eq!(plan_order(&app.fitting, hero, None), [1, 0, 2]);
+
+        // 移除第 1 列（速度），攻击自动升为第 1 列。
+        let _ = app.gear_event(Event::RemoveSort(spd));
+        assert_eq!(app.fitting.sort, Some((atk, true)));
+        assert!(app.fitting.secondary.is_empty());
+        assert_eq!(plan_order(&app.fitting, hero, None), [2, 1, 0]);
+
+        // 满暴溢出在多列模式下不抢分：按「暴击↓ + 攻击↓」时，满暴 100%+5% 溢出不会压过 100%+0% 高攻方案。
+        let _ = app.gear_event(Event::ResetSort);
+        let _ = app.gear_event(Event::MultiSort);
+        let _ = app.gear_event(Event::Sort(crit));
+        let _ = app.gear_event(Event::Sort(atk));
+        assert_eq!(plan_order(&app.fitting, hero, None), [2, 1, 0]);
     }
 }

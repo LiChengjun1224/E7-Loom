@@ -1335,6 +1335,38 @@ fn replace_inventory(
             })
     });
 
+    // 仅对同一来源的云同步做归零检查。手动导入允许只包含部分库。
+    if cloud_path.is_some()
+        && let Some(old) = previous
+    {
+        let missing = [
+            ("英雄", !old.heroes.is_empty() && cloud.heroes.is_empty()),
+            ("装备", !old.indices.is_empty() && cloud.indices.is_empty()),
+            (
+                "神器",
+                !old.artifacts.is_empty() && cloud.artifacts.is_empty(),
+            ),
+            (
+                "配装",
+                old.plans.iter().any(|plan| plan.role == PlanRole::Primary)
+                    && cloud.imported_plans == 0
+                    && cloud
+                        .inventory
+                        .as_ref()
+                        .is_some_and(|inv| inv.items.iter().any(|piece| !piece.owner.is_empty())),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(label, lost)| lost.then_some(label))
+        .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            return Err(format!(
+                "云同步未能恢复{}，已保留原库存和配装。请重新采集并同步",
+                missing.join("、")
+            ));
+        }
+    }
+
     let stored_units = cloud
         .inventory
         .as_deref()
@@ -2405,6 +2437,7 @@ mod tests {
 
         let make_doc = |id: &str, atk: u64| {
             json!({
+                "cloudAccount": "test-account",
                 "heroes": [{"name": "c1001", "id": "@inst:1"}],
                 "items": [{
                     "ingameId": id,
@@ -2433,7 +2466,12 @@ mod tests {
         let cloud_path = root.join("cloud.json");
         let first_cloud = Snapshot::from_bytes(
             &cloud_path,
-            serde_json::to_vec(&make_doc("cld-1", 525)).unwrap(),
+            serde_json::to_vec(&{
+                let mut doc = make_doc("cld-1", 525);
+                doc["artifacts"] = json!([{"code":"ef101", "id":"a1", "level":15}]);
+                doc
+            })
+            .unwrap(),
             &catalog,
             Some(&loadouts_dir),
         )
@@ -2448,6 +2486,40 @@ mod tests {
         )
         .unwrap();
         assert!(synced.snapshot.bytes.is_empty());
+
+        assert_eq!(synced.snapshot.artifacts.len(), 1);
+        let saved = fs::read(&cloud_path).unwrap();
+        for (field, label) in [
+            ("heroes", "英雄"),
+            ("items", "装备"),
+            ("artifacts", "神器"),
+            ("plans", "配装"),
+        ] {
+            let mut partial =
+                Snapshot::from_bytes(&cloud_path, saved.clone(), &catalog, Some(&loadouts_dir))
+                    .unwrap();
+            match field {
+                "heroes" => partial.heroes.clear(),
+                "items" => partial.indices.clear(),
+                "artifacts" => partial.artifacts.clear(),
+                _ => {
+                    partial.plans.clear();
+                    partial.imported_plans = 0;
+                }
+            }
+            let error = replace_inventory(
+                &vault_dir,
+                &loadouts_dir,
+                partial,
+                Some(&synced.snapshot),
+                &catalog,
+                Some(&cloud_path),
+            )
+            .err()
+            .unwrap();
+            assert!(error.contains(label), "{error}");
+            assert_eq!(fs::read(&cloud_path).unwrap(), saved);
+        }
 
         // 2. 真正的库内快照在外部被改过 .plans 后，并发校验仍必须生效
         let stale_vault = synced.snapshot;

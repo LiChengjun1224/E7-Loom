@@ -29,13 +29,26 @@ pub struct StopConditions {
 }
 
 impl StopConditions {
+    /// 界面首次启动（无历史配置）时的默认购买目标：神秘 10、圣约 10。
+    pub fn recommended_defaults() -> Self {
+        Self {
+            mystic_target_purchases: Some(10),
+            covenant_target_purchases: Some(10),
+            max_refreshes: None,
+            max_skystones: None,
+        }
+    }
+
     pub fn refresh_budget(&self, cost: u32) -> u32 {
-        let cap = self
-            .max_refreshes
-            .unwrap_or(crate::shop_flow::DEFAULT_REFRESH_CAP);
-        self.max_skystones
-            .and_then(|stones| stones.checked_div(cost))
-            .map_or(cap, |allowed| cap.min(allowed))
+        let skystone_cap = self
+            .max_skystones
+            .and_then(|stones| stones.checked_div(cost));
+        match (self.max_refreshes, skystone_cap) {
+            (Some(cap), Some(allowed)) => cap.min(allowed),
+            (Some(cap), None) => cap,
+            (None, Some(allowed)) => allowed,
+            (None, None) => crate::shop_flow::DEFAULT_REFRESH_CAP,
+        }
     }
 
     /// 返回停止原因（与 Python 版相同的英文 key）。
@@ -110,6 +123,8 @@ pub fn reason_label(reason: &str) -> &str {
         "scroll_verification_timeout" => "滚动后未确认到底",
         "scroll_failed" => "滚动输入失败",
         "dry_run_scroll" => "空跑到达滚动步骤，未发送输入",
+        "confirm_refresh_failed" => "刷新确认输入被拒绝，未重新点击入口",
+        "refresh_dialog_unverified" => "刷新弹窗未通过提示语和按钮校验，未点击确认",
         "page_observation_timeout" => "长时间无法识别商店页面",
         "effect_outcome_unknown" => "输入结果未知，已保守停止",
         "unowned_confirmation_denied" => "检测到非本流程触发的确认框",
@@ -380,6 +395,14 @@ impl CaptureConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainWindowGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BotConfig {
@@ -387,6 +410,8 @@ pub struct BotConfig {
     pub stop_conditions: StopConditions,
     pub profile: ShopProfile,
     pub window: WindowSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_window: Option<MainWindowGeometry>,
     pub calibration: CalibrationConfig,
     pub layout: LayoutConfig,
     pub capture: CaptureConfig,
@@ -408,6 +433,7 @@ impl Default for BotConfig {
             stop_conditions: StopConditions::default(),
             profile: ShopProfile::default(),
             window: WindowSelection::default(),
+            main_window: None,
             calibration: CalibrationConfig::default(),
             layout: LayoutConfig::default(),
             capture: CaptureConfig::default(),

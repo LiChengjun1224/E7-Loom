@@ -1273,6 +1273,14 @@ impl ScannerDetector {
 }
 
 impl e7_core::ports::Detector for ScannerDetector {
+    fn sold_at(&self, image: &RgbImage, button_y: u32) -> bool {
+        crate::shop_signals::sold_at(image, button_y)
+    }
+
+    fn sold_icon(&self, image: &RgbImage, y: u32, height: u32) -> bool {
+        crate::shop_signals::sold_for_icon(image, y, height)
+    }
+
     fn shelf(&self, image: &RgbImage) -> Option<e7_core::ports::ShelfSamples> {
         let geometry = crate::shop_signals::geometry_for(image)?;
         let mut samples = [0; 64 * 24];

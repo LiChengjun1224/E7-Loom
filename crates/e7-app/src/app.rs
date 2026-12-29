@@ -40,6 +40,14 @@ fn dirs_or_home() -> PathBuf {
     PathBuf::from(".")
 }
 
+/// 界面首次启动（无历史配置）时使用的默认配置：购买目标默认神秘 10、圣约 10。
+pub fn default_shop_config() -> BotConfig {
+    BotConfig {
+        stop_conditions: e7_core::config::StopConditions::recommended_defaults(),
+        ..BotConfig::default()
+    }
+}
+
 /// 加载配置
 pub fn load_config() -> BotConfig {
     let path = default_profile_path();
@@ -51,7 +59,7 @@ pub fn load_config() -> BotConfig {
             }
         }
     }
-    BotConfig::default()
+    default_shop_config()
 }
 
 pub const REOPEN_GUI: &str = "--reopen-gui";

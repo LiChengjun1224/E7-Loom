@@ -356,3 +356,219 @@ fn tooltip_invalidation_does_not_flicker_responsive_controls() {
     let _ = root.as_widget_mut().layout(&mut tree, &renderer, &resized);
     assert_eq!(builds.get(), 2);
 }
+
+#[test]
+fn refresh_presets_and_purchase_targets_default_and_persist() {
+    let dir = std::env::temp_dir().join(format!("e7-loom-shop-prefs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let profile = dir.join("profile.json");
+
+    let mut app = ShopBotApp::default();
+    assert_eq!(app.mystic_target, "10");
+    assert_eq!(app.covenant_target, "10");
+    assert_eq!(
+        app.build_stop_conditions().mystic_target_purchases,
+        Some(10)
+    );
+    assert_eq!(
+        app.build_stop_conditions().covenant_target_purchases,
+        Some(10)
+    );
+
+    app.enable_profile_persistence(profile.clone());
+
+    let _ = app.update(Message::ApplyRefreshPreset(RefreshPreset::Refreshes(100)));
+    assert_eq!(app.max_refreshes, "100");
+    assert_eq!(app.max_skystones, "");
+    assert_eq!(app.build_stop_conditions().refresh_budget(3), 100);
+
+    let _ = app.update(Message::ApplyRefreshPreset(RefreshPreset::Skystones(3000)));
+    assert_eq!(app.max_refreshes, "");
+    assert_eq!(app.max_skystones, "3000");
+    assert_eq!(app.build_stop_conditions().refresh_budget(3), 1000);
+
+    let _ = app.update(Message::MysticTargetChanged("15".into()));
+    let _ = app.update(Message::CovenantTargetChanged("".into()));
+    let _ = app.update(Message::ToggleFriendship(true));
+
+    let reloaded = e7_core::config::load_profile(&profile).expect("应能读取持久化配置");
+    assert_eq!(reloaded.stop_conditions.max_refreshes, None);
+    assert_eq!(reloaded.stop_conditions.max_skystones, Some(3000));
+    assert_eq!(reloaded.stop_conditions.mystic_target_purchases, Some(15));
+    assert_eq!(reloaded.stop_conditions.covenant_target_purchases, None);
+    assert!(reloaded.profile.buy_friendship);
+    assert!(!reloaded.fake_mode);
+
+    let restored = ShopBotApp::new(reloaded);
+    assert_eq!(restored.mystic_target, "15");
+    assert_eq!(restored.covenant_target, "");
+    assert_eq!(restored.max_skystones, "3000");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn refresh_preset_row_fits_sidebar_without_clipping() {
+    use iced::advanced::{Layout, layout::Limits, widget::Tree};
+
+    let renderer = test_renderer();
+    let app = ShopBotApp::default();
+    let mut sidebar = app.view_sidebar();
+    let mut tree = Tree::new(sidebar.as_widget());
+    let size = Size::new(SIDEBAR_WIDTH as f32, 760.);
+    let node = sidebar
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &Limits::new(size, size));
+
+    fn find_preset_row(layout: Layout<'_>) -> Option<iced::Rectangle> {
+        let children: Vec<_> = layout.children().collect();
+        if children.len() == 4
+            && children.iter().all(|c| {
+                let b = c.bounds();
+                b.width >= 55. && b.width <= 75. && b.height >= 24. && b.height <= 40.
+            })
+        {
+            return Some(layout.bounds());
+        }
+        children.into_iter().find_map(find_preset_row)
+    }
+
+    let bounds = find_preset_row(Layout::new(&node)).expect("应能找到 4 格刷新预设按钮行");
+    assert!(
+        bounds.width <= SIDEBAR_WIDTH as f32,
+        "预设行超出侧栏宽度: {bounds:?}"
+    );
+    assert!(bounds.height <= 40., "预设按钮文字不应换行撑高: {bounds:?}");
+}
+
+#[test]
+fn main_window_geometry_clamps_size_and_recovers_offscreen_position() {
+    use platform::{WorkArea, resolve_main_window_geometry};
+
+    let primary = WorkArea {
+        left: 0.0,
+        top: 0.0,
+        right: 1920.0,
+        bottom: 1040.0,
+        primary: true,
+    };
+    let secondary = WorkArea {
+        left: 1920.0,
+        top: 0.0,
+        right: 3840.0,
+        bottom: 1040.0,
+        primary: false,
+    };
+
+    // 1. 过小尺寸会被钳制到最小可用尺寸。
+    let (size, pos) = resolve_main_window_geometry(
+        Some(MainWindowGeometry {
+            x: 120,
+            y: 80,
+            width: 240,
+            height: 180,
+        }),
+        &[primary],
+    );
+    assert_eq!(size, Size::new(1000.0, 680.0));
+    assert!(matches!(pos, Position::Specific(p) if p == IcedPoint::new(120.0, 80.0)));
+
+    // 2. 过大尺寸会被钳制到目标工作区（扣除标题栏与边框余量）并贴回可见区。
+    let (size, pos) = resolve_main_window_geometry(
+        Some(MainWindowGeometry {
+            x: 1500,
+            y: 800,
+            width: 9999,
+            height: 9999,
+        }),
+        &[primary],
+    );
+    assert_eq!(size, Size::new(1904.0, 996.0));
+    assert!(matches!(pos, Position::Specific(p) if p == IcedPoint::new(0.0, 0.0)));
+
+    // 3. 副屏拔掉或最小化异常坐标（-32000）自动回到主屏居中。
+    let (size, pos) = resolve_main_window_geometry(
+        Some(MainWindowGeometry {
+            x: 2200,
+            y: 120,
+            width: 1360,
+            height: 820,
+        }),
+        &[primary],
+    );
+    assert_eq!(size, Size::new(1360.0, 820.0));
+    assert!(matches!(pos, Position::Centered));
+
+    let (size, pos) = resolve_main_window_geometry(
+        Some(MainWindowGeometry {
+            x: -32000,
+            y: -32000,
+            width: 1280,
+            height: 760,
+        }),
+        &[primary],
+    );
+    assert_eq!(size, Size::new(1280.0, 760.0));
+    assert!(matches!(pos, Position::Centered));
+
+    // 4. 副屏在线时正常还原到副屏内，且边界不超出副屏工作区。
+    let (size, pos) = resolve_main_window_geometry(
+        Some(MainWindowGeometry {
+            x: 2800,
+            y: 400,
+            width: 1280,
+            height: 760,
+        }),
+        &[primary, secondary],
+    );
+    assert_eq!(size, Size::new(1280.0, 760.0));
+    assert!(matches!(pos, Position::Specific(p) if p == IcedPoint::new(2544.0, 236.0)));
+
+    // 5. 移动/缩放后失焦自动持久化到 profile.json，最小化坐标被忽略。
+    let dir = std::env::temp_dir().join(format!("e7-loom-win-geom-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let profile = dir.join("profile.json");
+    let mut app = ShopBotApp::default();
+    app.enable_profile_persistence(profile.clone());
+    app.main_revealed = true;
+    let _ = app.update(Message::MainWindowMoved(IcedPoint::new(160.0, 90.0)));
+    let _ = app.update(Message::MainWindowResized(Size::new(1400.0, 860.0)));
+    let _ = app.update(Message::MainWindowMoved(IcedPoint::new(-32000.0, -32000.0)));
+    let _ = app.update(Message::MainWindowUnfocused);
+    let loaded = e7_core::config::load_profile(&profile).expect("应持久化窗口位置与尺寸");
+    assert_eq!(
+        loaded.main_window,
+        Some(MainWindowGeometry {
+            x: 160,
+            y: 90,
+            width: 1400,
+            height: 860,
+        })
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stats_log_area_fills_full_footer_width() {
+    use iced::advanced::{layout::Limits, widget::Tree};
+
+    let renderer = test_renderer();
+    let mut app = ShopBotApp::default();
+    app.logs.push(LogLine::now("测试运行记录对齐".into()));
+    let mut stats = app.view_stats();
+    let mut tree = Tree::new(stats.as_widget());
+    let size = Size::new(860., 680.);
+    let node = stats
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &Limits::new(size, size));
+    let footer = &node.children()[2];
+    let log_box = &footer.children()[1];
+    assert!(
+        (log_box.bounds().width - size.width).abs() <= 1.0,
+        "运行记录区应铺满底栏全宽: log={:?} vs total={}",
+        log_box.bounds(),
+        size.width
+    );
+}

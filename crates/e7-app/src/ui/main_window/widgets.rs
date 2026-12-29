@@ -518,8 +518,12 @@ pub(super) fn log_entry<'a>(line: &'a LogLine) -> Element<'a, Message> {
             .size(11)
             .color(category_color(category))
             .width(Length::Fixed(32.0)),
-        text(line.message.as_ref()).size(12).color(epic::TEXT),
+        text(line.message.as_ref())
+            .size(12)
+            .color(epic::TEXT)
+            .width(Length::Fill),
     ]
+    .width(Length::Fill)
     .spacing(10)
     .padding([4, 8])
     .align_y(iced::Alignment::Center)

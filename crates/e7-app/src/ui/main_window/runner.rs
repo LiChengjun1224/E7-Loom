@@ -126,17 +126,12 @@ fn run_forge(
         }
         clock += tick.duration_since(last).as_millis() as u64;
         last = tick;
-        let (observation, geometry, preview, size) = if let Some((capture, _, vision)) = &mut game {
+        let (observation, geometry, size) = if let Some((capture, _, vision)) = &mut game {
             let frame = capture.grab().map_err(|error| error.to_string())?;
             let (observation, geometry) = vision.observe(&frame)?;
-            (
-                observation,
-                Some(geometry),
-                thumbnail(&frame),
-                Some(frame.dimensions()),
-            )
+            (observation, Some(geometry), Some(frame.dimensions()))
         } else {
-            (demo, None, None, None)
+            (demo, None, None)
         };
         {
             let state = shared.lock().expect("runner shared lock");
@@ -183,7 +178,6 @@ fn run_forge(
         let mut state = shared.lock().expect("runner shared lock");
         state.last_state = observation.scene.label().into();
         state.window_size = size;
-        state.preview = preview;
         state.metrics = flow.metrics;
         if let Some(tap) = action {
             state.logs.push(LogLine::now(format!(
@@ -416,7 +410,6 @@ pub(super) fn spawn_runner(config: BotConfig, handle: Option<u64>, shared: Share
         }
 
         let mut unavailable = WindowOutage::default();
-        let mut preview_at = Instant::now();
         let interval = if fake_mode {
             Duration::from_millis(60)
         } else {
@@ -443,7 +436,6 @@ pub(super) fn spawn_runner(config: BotConfig, handle: Option<u64>, shared: Share
                 state.parked = guard.is_some();
                 state.park_requested = state.parked;
                 state.parking = false;
-                state.preview = None;
                 gap = None;
                 let message = match result {
                     Ok(()) if requested => "游戏已收起，正在映射后台画面".to_owned(),
@@ -478,26 +470,16 @@ pub(super) fn spawn_runner(config: BotConfig, handle: Option<u64>, shared: Share
             let mut event = runner.tick();
             let parked = guard.is_some();
             let updated = runner.ctx.tick_count != previous_tick;
-            // 正常识别只复用这一帧。纯等待或暂停时只取预览，不驱动状态机。
-            let preview = if parked && !updated && matches!(event, RunnerEvent::Tick) {
-                match runner.ctx.capture.grab_preview() {
-                    Ok(frame) => thumbnail(&frame),
-                    Err(error) => {
-                        event = RunnerEvent::WindowUnavailable {
-                            message: error.message().to_owned(),
-                        };
-                        None
-                    }
-                }
-            } else if !fake_mode
-                && updated
-                && (parked || preview_at.elapsed() >= Duration::from_millis(450))
+            // 显示由 DWM 独立合成。收起期间只做断流保护，不向 UI 上传缩略图。
+            if parked
+                && !updated
+                && matches!(event, RunnerEvent::Tick)
+                && let Err(error) = runner.ctx.capture.grab_preview()
             {
-                preview_at = Instant::now();
-                runner.ctx.last_image.as_ref().and_then(thumbnail)
-            } else {
-                None
-            };
+                event = RunnerEvent::WindowUnavailable {
+                    message: error.message().to_owned(),
+                };
+            }
             if parked && matches!(event, RunnerEvent::WindowUnavailable { .. }) {
                 if gap.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(600) {
                     event = RunnerEvent::Error {
@@ -519,18 +501,9 @@ pub(super) fn spawn_runner(config: BotConfig, handle: Option<u64>, shared: Share
                 let mut state = shared.lock().expect("runner shared lock");
                 let delta = StatsDelta::between(&state.stats, runner.stats());
                 state.stats.clone_from(runner.stats());
-                if matches!(
-                    event,
-                    RunnerEvent::WindowUnavailable { .. } | RunnerEvent::Error { .. }
-                ) {
-                    state.preview = None;
-                }
                 if event.is_terminal() {
                     state.parked = guard.is_some();
                     state.park_requested = false;
-                }
-                if preview.is_some() && !event.is_terminal() {
-                    state.preview = preview;
                 }
                 // 注意：**不要**在这里序列化动作审计。
                 //

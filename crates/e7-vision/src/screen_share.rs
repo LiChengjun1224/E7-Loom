@@ -171,7 +171,7 @@ mod win32 {
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
     use windows::core::{Error as WinError, HRESULT, IInspectable, Interface, Ref};
 
     #[derive(Default)]
@@ -199,6 +199,8 @@ mod win32 {
         starved_since: Option<Instant>,
         received_frame: bool,
         client_size: (u32, u32),
+        // 必须在上一组 COM 资源都释放之后再清理。
+        _winrt: WinrtGuard,
     }
 
     impl Drop for Session {
@@ -224,11 +226,21 @@ mod win32 {
 
     /// 初始化当前线程的 WinRT（MTA）。线程已被别的 apartment 占用时
     /// （`RPC_E_CHANGED_MODE`）不是失败——自由线程帧池不依赖 apartment。
-    fn ensure_winrt() -> Result<(), String> {
+    struct WinrtGuard(Option<std::thread::ThreadId>);
+    impl Drop for WinrtGuard {
+        fn drop(&mut self) {
+            // 采集源可跨线程移动，不能在别的线程上递减初始化计数。
+            if self.0 == Some(std::thread::current().id()) {
+                unsafe { RoUninitialize() };
+            }
+        }
+    }
+
+    fn ensure_winrt() -> Result<WinrtGuard, String> {
         const RPC_E_CHANGED_MODE: HRESULT = HRESULT(0x8001_0106u32 as i32);
         match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
-            Ok(()) => Ok(()),
-            Err(error) if error.code() == RPC_E_CHANGED_MODE => Ok(()),
+            Ok(()) => Ok(WinrtGuard(Some(std::thread::current().id()))),
+            Err(error) if error.code() == RPC_E_CHANGED_MODE => Ok(WinrtGuard(None)),
             Err(error) => Err(format!("RoInitialize 失败（屏幕共享不可用）: {error}")),
         }
     }
@@ -380,7 +392,7 @@ mod win32 {
     }
 
     fn create_session(handle: u64, client_size: (u32, u32)) -> Result<Session, String> {
-        ensure_winrt()?;
+        let winrt = ensure_winrt()?;
         match GraphicsCaptureSession::IsSupported() {
             Ok(true) => {}
             Ok(false) => return Err("当前系统不支持屏幕共享捕获（Graphics Capture）".into()),
@@ -490,6 +502,7 @@ mod win32 {
             .map_err(|e| err_text("启动屏幕共享失败", &e))?;
 
         Ok(Session {
+            _winrt: winrt,
             starved_since: None,
             received_frame: false,
             _session: session,
@@ -723,7 +736,8 @@ mod win32 {
                     }
                     return Ok(None);
                 }
-                return Err(CaptureError::WindowUnavailable(format!(
+                // 首帧超时交由外层回退，避免循环创建 D3D 设备和帧池。
+                return Err(CaptureError::Other(format!(
                     "屏幕共享在 {}ms 内未收到首帧（该窗口/系统可能不支持捕获）",
                     FIRST_FRAME_TIMEOUT.as_millis()
                 )));
