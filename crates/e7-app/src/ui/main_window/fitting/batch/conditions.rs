@@ -230,7 +230,7 @@ impl SharedConditions {
                 };
                 let fields = row![
                     stat_icon(i, 16),
-                    text(short_stat_name(i)).size(12),
+                    text(LABELS[i]).size(12),
                     text("│").color(epic::BORDER_HI),
                     input(false, self.stat_min[i]),
                     text("–").color(epic::SUBTLE),
@@ -301,11 +301,7 @@ impl SharedConditions {
             for pair in indices.chunks(2) {
                 let mut line = row![].spacing(6);
                 for &i in pair {
-                    let name = if i < 8 {
-                        short_stat_name(i)
-                    } else {
-                        MAIN_NAMES[i]
-                    };
+                    let name = if i < 8 { LABELS[i] } else { MAIN_NAMES[i] };
                     let content = row![main_stat_icon(i, 16), text(name).size(12)]
                         .align_y(Center)
                         .spacing(5);

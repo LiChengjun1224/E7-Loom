@@ -33,6 +33,30 @@ fn exclusive_effects_are_scoped_to_the_equipped_unit() {
             .unwrap()
             .unwrap()
     };
+    // 命中类专属：修里、伊赛丽亚为独立增量，和英为攻击前获得命中提升，不能重复叠加。
+    for (id, slot, index) in [("c2020", 3, 3), ("c6024", 1, 1), ("c5128", 2, 1)] {
+        let hero = &db.heroes[id];
+        let mut against_dodge = goal.clone();
+        against_dodge.battle.evasion_up = true;
+        against_dodge.battle.blind = id != "c5128";
+        let panel = hero_stats_fixture();
+        let preview = |g: &Goal, equip| {
+            g.formula(&equipment(id, equip), hero, slot)
+                .unwrap()
+                .preview(panel, std::iter::empty())
+        };
+        let plain = preview(&against_dodge, 2);
+        let boosted = preview(&against_dodge, index);
+        assert!(plain[0] < plain[1], "{id}");
+        assert_eq!(boosted[0], boosted[1], "{id}");
+        if id == "c5128" {
+            against_dodge.battle.blind = true;
+            let once = preview(&against_dodge, index);
+            against_dodge.battle.hit_up = true;
+            assert_eq!(once, preview(&against_dodge, index));
+            assert!(once[0] < once[1]);
+        }
+    }
     let hero = &db.heroes["c1009"];
     let plain = goal.template_formula(hero, 1).unwrap();
     let boosted = equipment("c1009", 1);
@@ -566,6 +590,7 @@ fn all_pre_attack_effects_have_a_formula_and_an_icon() {
                         BeforeHit::Madness => "stic_madness",
                         BeforeHit::UnleashedAura => "stic_unleashed_aura",
                         BeforeHit::OverloadAura => "stic_overload_aura",
+                        BeforeHit::HitUp => "stic_increase_hit",
                     };
                     assert!(f.b.has(*effect as usize));
                     assert!(
@@ -745,6 +770,7 @@ fn offline_damage_uses_buff_sets_and_target() {
         hit: entry(hero, 2).unwrap().normal[0],
         effects: &[],
         reference: None,
+        hit_bonus: 0.,
         b: Battle::default(),
         defense: 1500,
     };
@@ -1750,4 +1776,429 @@ fn shared_effects_modify_expected_damage_without_changing_forced_hits() {
     assert_eq!(saved, states);
     states.clear_effects(&TARGET_EFFECTS);
     assert_eq!(states, base);
+}
+
+#[test]
+fn damage_audit_non_attack_soulburn_has_no_regular_damage() {
+    let db = Catalog::embedded().unwrap();
+    for id in ["c1163", "c2186", "c5002"] {
+        let hero = &db.heroes[id];
+        let mut goal = Goal::default();
+        assert!(goal.template_formula(hero, 1).is_some(), "{id}");
+        goal.battle.soulburn = true;
+        for base in [false, true] {
+            goal.battle.base = base;
+            assert!(
+                goal.template_formula(hero, 1).is_none(),
+                "{id} 灵魂燃烧替代技能不攻击"
+            );
+        }
+    }
+    // 塔玛林尔是攻击后治疗，不是用治疗替代攻击。
+    let mut goal = Goal::default();
+    goal.battle.soulburn = true;
+    assert!(goal.template_formula(&db.heroes["c1067"], 1).is_some());
+}
+
+#[test]
+fn damage_audit_psyche_burn_modifies_accuracy_not_damage_per_hit() {
+    let db = Catalog::embedded().unwrap();
+    let mut goal = Goal::default();
+    goal.battle.alternate = true;
+    goal.battle.evasion_up = true;
+    let values = |g: &Goal| {
+        g.template_formula(&db.heroes["c2188"], 2)
+            .unwrap()
+            .preview(hero_stats_fixture(), std::iter::empty())
+    };
+    let plain = values(&goal);
+    goal.battle.soulburn = true;
+    let burn = values(&goal);
+    assert_eq!(&plain[1..], &burn[1..]);
+    assert!(plain[0] < burn[0]);
+    assert_eq!(burn[0], burn[1]);
+}
+
+#[test]
+fn damage_audit_duel_rejects_stale_manual_debuff_count() {
+    let db = Catalog::embedded().unwrap();
+    let hero = &db.heroes["c2181"];
+    let mut goal = Goal::default();
+    goal.battle.target_debuffs = Some(2);
+    goal.battle.alternate = true;
+    let panel = hero_stats_fixture();
+    for slot in [1, 2] {
+        let f = goal.template_formula(hero, slot).unwrap();
+        assert_eq!(
+            f.score(panel, false, 0, true),
+            f.score(panel, false, 0, false)
+        );
+    }
+    goal.battle.alternate = false;
+    let f = goal.template_formula(hero, 1).unwrap();
+    assert!(f.score(panel, false, 0, true) > f.score(panel, false, 0, false));
+}
+
+#[test]
+fn catalog_expected_damage_stays_within_possible_results() {
+    let db = Catalog::embedded().unwrap();
+    let stats = [3100., 21800., 1570., 244., 63., 277., 67., 83., 5.];
+    let mut checked = 0;
+    for hero in db.heroes.values() {
+        for slot in 1..=3 {
+            for alternate in [false, true] {
+                if alternate && form(hero, slot).is_none() {
+                    continue;
+                }
+                for base in [false, true] {
+                    for soulburn in [false, true] {
+                        if soulburn && skills::get(hero, slot).is_none_or(|s| s.burn.is_empty()) {
+                            continue;
+                        }
+                        let mut goal = Goal::default();
+                        goal.battle = Battle {
+                            base,
+                            alternate,
+                            soulburn,
+                            ally_attack: 4000,
+                            target_hp: Some(19000),
+                            target_stat: Some(1800),
+                            blind: true,
+                            evasion_up: true,
+                            crit_resist_up: true,
+                            stacks: Some(2),
+                            ..Default::default()
+                        };
+                        let Some(f) = goal.template_formula(hero, slot) else {
+                            continue;
+                        };
+                        let [expected, crit, normal, crush, miss] =
+                            f.preview(stats, std::iter::empty());
+                        let forced = [crit, normal, crush, miss];
+                        let Some(expected) = expected else {
+                            // 只有额外伤害、无直接伤害的技能不显示任何命中档。
+                            assert_eq!(forced, [None; 4]);
+                            assert_eq!(f.score(stats, false, 0, false), 0., "{} S{slot}", hero.id);
+                            continue;
+                        };
+                        let low = forced.into_iter().flatten().fold(f64::INFINITY, f64::min);
+                        let high = forced.into_iter().flatten().fold(0., f64::max);
+                        assert!(
+                            expected.is_finite()
+                                && expected >= 0.
+                                && (low..=high).contains(&expected),
+                            "{} S{slot} base={base} alternate={alternate} burn={soulburn}: {expected} {forced:?}",
+                            hero.id
+                        );
+                        assert_eq!(expected, f.score(stats, false, 0, false));
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 1500);
+    println!(
+        "已核对 {} 位英雄，{checked} 组可计算技能状态",
+        db.heroes.len()
+    );
+}
+
+#[test]
+fn damage_audit_buff_changes_attack_range_and_set_bonus() {
+    let db = Catalog::embedded().unwrap();
+    let stats = hero_stats_fixture();
+    for id in ["c1009", "c1023"] {
+        let mut goal = Goal::default();
+        let hero = &db.heroes[id];
+        let plain = goal.template_formula(hero, 1).unwrap();
+        assert!(plain.score(stats, true, 0, false) > plain.score(stats, false, 0, false));
+        goal.battle.toggle(0);
+        let area = goal.template_formula(hero, 1).unwrap();
+        assert_eq!(
+            area.score(stats, true, 0, false),
+            area.score(stats, false, 0, false),
+            "{id}"
+        );
+        goal.battle.stealth = true;
+        let hidden = goal.template_formula(hero, 1).unwrap();
+        assert!(
+            (2. * hidden.score(stats, false, 0, false) - area.score(stats, false, 0, false)).abs()
+                <= 1.
+        );
+    }
+}
+
+#[test]
+fn damage_audit_stack_penetration_is_not_added_to_itself() {
+    let db = Catalog::embedded().unwrap();
+    let panel = hero_stats_fixture();
+    for id in ["c2129", "c2069"] {
+        for base in [false, true] {
+            for soulburn in [false, true] {
+                for (stacks, pen) in [
+                    (None, 0.),
+                    (Some(0), 0.),
+                    (Some(1), 0.35),
+                    (Some(2), 0.70),
+                    (Some(3), 0.70),
+                ] {
+                    let mut goal = Goal::default();
+                    goal.battle = Battle {
+                        base,
+                        soulburn,
+                        stacks,
+                        hit: 1,
+                        ..Default::default()
+                    };
+                    let formula = goal.template_formula(&db.heroes[id], 3).unwrap();
+                    let mut hit = formula.hit.unwrap();
+                    mechanics::apply_mechanics(id, 3, formula.b, panel, &mut hit);
+                    assert!((hit.pen - pen).abs() < 1e-9, "{id} {stacks:?}: {}", hit.pen);
+                    let raw =
+                        (panel[0] * hit.rate + hit.bonus.apply(panel)) * 1.871 * hit.power * 2.5;
+                    assert_eq!(
+                        formula.score(panel, false, 0, false),
+                        (raw / (1. + 5. * (1. - pen))).round()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn damage_audit_target_and_builtin_hit_chance() {
+    let db = Catalog::embedded().unwrap();
+    let panel = hero_stats_fixture();
+    // 100% 暴击率下，预期伤害只取决于是否命中。档位测试同时覆盖未强化和满强化。
+    for (id, slot, base, blind, miss) in [
+        ("c1095", 3, false, false, 0.30),
+        ("c1119", 1, false, false, 0.),
+        ("c1119", 3, false, true, 0.50),
+        ("c1157", 3, false, true, 0.),
+        ("c1177", 2, false, false, 0.),
+        ("c2020", 3, false, false, 0.),
+        ("c3103", 2, false, false, 0.),
+        ("c4103", 2, false, false, 0.),
+        ("c6011", 2, false, false, 0.),
+        ("c4065", 3, false, true, 0.30),
+        ("c1142", 3, false, false, 0.),
+        ("c2024", 1, true, false, 0.15),
+        ("c2024", 3, false, false, 0.),
+        ("c6024", 1, true, true, 0.50),
+        ("c6024", 1, false, true, 0.30),
+        ("c1083", 1, true, false, 0.20),
+        ("c1083", 1, false, false, 0.),
+        ("c1095", 1, false, false, 0.50),
+    ] {
+        let mut goal = Goal::default();
+        goal.battle = Battle {
+            base,
+            blind,
+            evasion_up: true,
+            ..Default::default()
+        };
+        let f = goal.template_formula(&db.heroes[id], slot).unwrap();
+        let [expected, crit, _, _, missed] = f.preview(panel, std::iter::empty());
+        assert_eq!(
+            expected,
+            Some((crit.unwrap() * (1. - miss) + missed.unwrap() * miss).round()),
+            "{id} S{slot} base={base}"
+        );
+    }
+}
+
+#[test]
+fn damage_audit_target_mark_cancels_evasion() {
+    let db = Catalog::embedded().unwrap();
+    let mut goal = Goal::default();
+    goal.battle.toggle(10);
+    goal.battle.evasion_up = true;
+    let f = goal.template_formula(&db.heroes["c1001"], 1).unwrap();
+    let values = f.preview(hero_stats_fixture(), std::iter::empty());
+    assert_eq!(values[0], values[1]);
+}
+
+#[test]
+fn damage_audit_forced_miss_and_random_critical() {
+    let db = Catalog::embedded().unwrap();
+    let mut goal = Goal::default();
+    goal.battle.hit_up = true;
+    let panel = hero_stats_fixture();
+    let dizzy = goal.template_formula(&db.heroes["c1094"], 3).unwrap();
+    let missed = (3000_f64 * 2.5 * 1.871 * 1.3 / 6. * 0.75).round();
+    assert_eq!(
+        dizzy.preview(panel, std::iter::empty()),
+        [Some(missed), None, None, None, Some(missed)]
+    );
+    for hit in 1..=3 {
+        goal.battle.hit = hit;
+        let attack = goal.template_formula(&db.heroes["c1094"], 3).unwrap();
+        assert!(attack.unsupported_hit().is_some());
+        assert_eq!(attack.score(panel, false, 0, false), missed);
+    }
+    goal.battle = Battle {
+        blind: true,
+        evasion_up: true,
+        ..Default::default()
+    };
+    for slot in [1, 2] {
+        let attack = goal.template_formula(&db.heroes["c3093"], slot).unwrap();
+        let preview = attack.preview(panel, std::iter::empty());
+        assert_eq!(preview[0], preview[4], "会心分支不可跳过回避");
+    }
+}
+
+#[test]
+fn damage_audit_ignores_reduction_only_for_the_specified_attack() {
+    let db = Catalog::embedded().unwrap();
+    let panel = hero_stats_fixture();
+    for id in ["c2128", "c5089", "c5019", "c2185"] {
+        for slot in [1, 3] {
+            let mut goal = Goal::default();
+            let base = goal
+                .template_formula(&db.heroes[id], slot)
+                .unwrap()
+                .score(panel, false, 0, false);
+            goal.battle.reduction = 40;
+            let reduced = goal
+                .template_formula(&db.heroes[id], slot)
+                .unwrap()
+                .score(panel, false, 0, false);
+            // 双子 S3 只无视分配，不无视降低。
+            let factor = if slot == 3 && id != "c2185" { 1. } else { 0.6 };
+            assert!(
+                (reduced - base * factor).abs() < 1.,
+                "{id} S{slot} {base} -> {reduced}"
+            );
+        }
+    }
+}
+
+#[test]
+fn blue_blood_ravi_consume_tiers_before_hit_and_damage() {
+    let db = Catalog::embedded().unwrap();
+    let hero = &db.heroes["c5019"];
+    assert!(!hero.beta);
+    assert_eq!(caption(hero, 2).1, "被动");
+    assert!(tooltip(hero, 1).contains("0.8") && tooltip(hero, 1).contains("1.2"));
+    assert!(tooltip(hero, 3).contains("1.7"));
+    let mut goal = Goal::default();
+    goal.battle.template = true;
+    assert!(goal.template_formula(hero, 2).is_none());
+
+    let stats = [3000., 25000., 1000., 200., 50., 280., 0., 0., 3.];
+    // 1. 满血 25000 生命耗血 10000 吃满 5 档，当前血量降低时按 10000/8000/6000/4000/2000 逐档下降。
+    let cases = [
+        (0u8, 100u8, 10000., 5u8),
+        (20, 80, 8000., 4),
+        (40, 60, 6000., 3),
+        (60, 40, 4000., 2),
+        (80, 20, 2000., 1),
+        (81, 19, 1900., 0),
+    ];
+    let mut prev_s3 = f64::INFINITY;
+    let mut prev_s1 = f64::INFINITY;
+    for (lost, current_pct, consumed, tiers) in cases {
+        goal.battle = Battle {
+            template: true,
+            self_lost_hp: (lost > 0).then_some(lost),
+            ..Default::default()
+        };
+        let state = blue_blood_state(stats[1], goal.battle);
+        assert_eq!(state.current_hp_pct, current_pct);
+        assert!((state.consumed_hp - consumed).abs() < 1e-6);
+        assert_eq!(state.tiers, tiers);
+        assert_eq!(state.self_buffs, tiers);
+
+        let f3 = goal.template_formula(hero, 3).unwrap();
+        let f1 = goal.template_formula(hero, 1).unwrap();
+        assert_eq!(
+            f3.before_hit_effects_for(stats),
+            blue_blood_before_hit(tiers)
+        );
+        let eff = effective_stats(hero, 3, stats, goal.battle);
+        if tiers >= 4 {
+            assert!((eff[0] - 3000. * 1.75).abs() < 1e-6);
+        } else {
+            assert!((eff[0] - 3000.).abs() < 1e-6);
+        }
+        let d3 = f3.score(stats, false, 0, false);
+        let d1 = f1.score(stats, false, 0, false);
+        assert!(
+            d3 < prev_s3,
+            "S3 should drop with tiers={tiers}: {d3} vs {prev_s3}"
+        );
+        assert!(
+            d1 < prev_s1,
+            "S1 should drop with tiers={tiers}: {d1} vs {prev_s1}"
+        );
+        prev_s3 = d3;
+        prev_s1 = d1;
+    }
+
+    // 2. 吃满 5 档后，手动再勾选暴击/暴伤/大攻不重复叠加；50% 面板暴击 + S2 暴击率提升 = 必暴（期望 == 暴击）。
+    goal.battle = Battle {
+        template: true,
+        ..Default::default()
+    };
+    let s3 = goal.template_formula(hero, 3).unwrap();
+    let base_preview = s3.preview(stats, std::iter::empty());
+    assert_eq!(base_preview[0], base_preview[1]);
+    let mut dup = goal.clone();
+    dup.battle.toggle(15); // 暴击率提升
+    dup.battle.toggle(6); // 暴击伤害提升
+    dup.battle.toggle(1); // 攻击力大幅提升
+    dup.battle.toggle(16); // 普通穿透提升不覆盖穿透大幅提升
+    assert_eq!(
+        dup.template_formula(hero, 3)
+            .unwrap()
+            .score(stats, false, 0, false),
+        s3.score(stats, false, 0, false)
+    );
+
+    // 3. S3 对英雄无视目标伤害减少。
+    let mut reduced = goal.clone();
+    reduced.battle.reduction = 30;
+    assert_eq!(
+        reduced
+            .template_formula(hero, 3)
+            .unwrap()
+            .score(stats, false, 0, false),
+        s3.score(stats, false, 0, false)
+    );
+
+    // 4. S1 烧魂倍率 1.2（常规 0.8，比例 1.5），且额外外部强化（速度提升）使强化计数 5 -> 6（+35% -> +42%）。
+    let s1_base = goal
+        .template_formula(hero, 1)
+        .unwrap()
+        .score(stats, false, 0, false);
+    let mut s1_burn = goal.clone();
+    s1_burn.battle.soulburn = true;
+    let s1_burn_dmg = s1_burn
+        .template_formula(hero, 1)
+        .unwrap()
+        .score(stats, false, 0, false);
+    assert!((s1_burn_dmg / s1_base - 1.5).abs() < 0.002);
+    let mut s1_extra_buff = goal.clone();
+    s1_extra_buff.battle.toggle(5); // 速度提升
+    let s1_extra_dmg = s1_extra_buff
+        .template_formula(hero, 1)
+        .unwrap()
+        .score(stats, false, 0, false);
+    assert!((s1_extra_dmg / s1_base - 1.42 / 1.35).abs() < 0.002);
+
+    // 5. 穿透大幅提升（单体 70%）在穿透抗性 50% 时按剩余 35% 结算，且与穿透套独立相乘。
+    assert!((Battle::default().armor_factor_with(0., false, true, true) - 0.30).abs() < 1e-9);
+    assert!(
+        (Battle {
+            pen_resist: 50,
+            ..Default::default()
+        }
+        .armor_factor_with(0., true, true, true)
+            - 0.65 * 0.925)
+            .abs()
+            < 1e-9
+    );
 }

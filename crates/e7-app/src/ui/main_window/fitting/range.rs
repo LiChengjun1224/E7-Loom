@@ -4,42 +4,54 @@ use gear::Stats;
 use gear::battle::{self, Battle, EFFECT_COUNT};
 use iced::widget::column;
 
-const EFFECTS: [(&str, &str); EFFECT_COUNT] = [
-    ("攻击力提升", "effect/stic_att_up"),
-    ("攻击力大幅提升", "effect/stic_att_up2"),
-    ("攻击力降低", "effect/stic_att_dn"),
-    ("魄力（无法解除）", "effect/stic_haki"),
-    ("防御力提升", "effect/stic_def_up"),
-    ("速度提升", "effect/stic_speed_up"),
-    ("暴击伤害提升", "effect/stic_cridmg_up"),
-    ("属性克制", ""),
-    ("防御力降低", "effect/stic_def_dn"),
-    ("防御力提升", "effect/stic_def_up"),
-    ("标靶", "effect/stic_target"),
-    ("魄力（无法解除）", "effect/stic_haki"),
-    ("狂气", "effect/stic_madness"),
-    ("魔剑解放", "effect/stic_unleashed_aura"),
-    ("超载", "effect/stic_overload_aura"),
-    ("暴击率提升", "effect/stic_cri_up"),
-    ("穿透提升", "effect/stic_pen_up"),
-    ("命中提升", "effect/stic_increase_hit"),
-    ("命中降低", "effect/stic_blind"),
-    ("防护罩", "effect/stic_protect"),
-    ("暴击抗性提升", "effect/stic_crires_up"),
-    ("穿透抗性提升", "effect/stic_penres_up"),
-    ("回避提升", "effect/stic_dodge_up"),
-    ("挑衅", "effect/stic_provoke"),
-    ("晕眩", "effect/stic_stun"),
-    ("睡眠", "effect/stic_sleep"),
-    ("隐身", "effect/stic_hide"),
+// 索引与 Battle 位图保持一致。名称直接来自技能图鉴，属性克制不属于状态词条。
+const EFFECT_ICONS: [&str; EFFECT_COUNT] = [
+    "effect/stic_att_up",
+    "effect/stic_att_up2",
+    "effect/stic_att_dn",
+    "effect/stic_haki",
+    "effect/stic_def_up",
+    "effect/stic_speed_up",
+    "effect/stic_cridmg_up",
+    "",
+    "effect/stic_def_dn",
+    "effect/stic_def_up",
+    "effect/stic_target",
+    "effect/stic_haki",
+    "effect/stic_madness",
+    "effect/stic_unleashed_aura",
+    "effect/stic_overload_aura",
+    "effect/stic_cri_up",
+    "effect/stic_pen_up",
+    "effect/stic_increase_hit",
+    "effect/stic_blind",
+    "effect/stic_protect",
+    "effect/stic_crires_up",
+    "effect/stic_penres_up",
+    "effect/stic_dodge_up",
+    "effect/stic_provoke",
+    "effect/stic_stun",
+    "effect/stic_sleep",
+    "effect/stic_hide",
+    "effect/stic_att_inc",
+    "effect/stic_pen_up2",
 ];
 
+fn battle_effect(index: usize) -> Option<&'static gear::skills::Effect> {
+    gear::skills::effect_by_icon(EFFECT_ICONS[index].strip_prefix("effect/")?)
+}
+
+pub(super) fn effect_full_name(index: usize) -> &'static str {
+    battle_effect(index).map_or_else(|| effect_info(index).0, |e| e.name.as_str())
+}
+
 pub(super) fn effect_info(index: usize) -> (&'static str, &'static str) {
-    if index == 3 {
-        ("魄力", EFFECTS[3].1)
+    let name = if index == 7 {
+        "属性克制"
     } else {
-        EFFECTS[index]
-    }
+        battle_effect(index).map_or("未知效果", |effect| effect.short_name())
+    };
+    (name, EFFECT_ICONS[index])
 }
 
 pub(super) fn effect_allowed(hero: &Hero, alternate: bool, index: usize) -> bool {
@@ -85,6 +97,7 @@ pub enum Edit {
     AllyAttack(String),
     LostHp(String),
     SelfLostHp(String),
+    SelfCurrentHp(String),
     TargetDebuffs(String),
     TargetCount(u8),
     Focus(u8),
@@ -125,6 +138,7 @@ pub(super) struct Range {
     ally_health: String,
     lost_hp: String,
     self_lost_hp: String,
+    self_current_hp: String,
     target_debuffs: String,
     injury: String,
     target_stat: String,
@@ -166,6 +180,11 @@ impl Range {
             .fight
             .self_lost_hp
             .map(|n| n.to_string())
+            .unwrap_or_default();
+        self.self_current_hp = self
+            .fight
+            .self_lost_hp
+            .map(|lost| 100u8.saturating_sub(lost.min(100)).to_string())
             .unwrap_or_default();
         self.target_debuffs = self
             .fight
@@ -290,6 +309,21 @@ impl Range {
             Edit::SelfLostHp(v) if valid(&v, 100) => {
                 self.fight.self_lost_hp = v.parse().ok();
                 self.self_lost_hp = v;
+                self.self_current_hp = self
+                    .fight
+                    .self_lost_hp
+                    .map(|lost| 100u8.saturating_sub(lost.min(100)).to_string())
+                    .unwrap_or_default();
+            }
+            Edit::SelfCurrentHp(v) if valid(&v, 100) => {
+                let current = v.parse::<u8>().ok();
+                self.fight.self_lost_hp = current.map(|pct| 100u8.saturating_sub(pct));
+                self.self_lost_hp = self
+                    .fight
+                    .self_lost_hp
+                    .map(|n| n.to_string())
+                    .unwrap_or_default();
+                self.self_current_hp = v;
             }
             Edit::TargetDebuffs(v) if valid(&v, 10) => {
                 self.fight.target_debuffs = v.parse().ok();
@@ -351,6 +385,7 @@ impl Range {
                 if !self.has_custom_fight()
                     && self.lost_hp.is_empty()
                     && self.self_lost_hp.is_empty()
+                    && self.self_current_hp.is_empty()
                     && self.target_debuffs.is_empty()
                     && self.injury.is_empty()
                     && self.target_stat.is_empty()
@@ -367,6 +402,7 @@ impl Range {
                 self.defense.clear();
                 self.lost_hp.clear();
                 self.self_lost_hp.clear();
+                self.self_current_hp.clear();
                 self.target_debuffs.clear();
                 self.injury.clear();
                 self.target_stat.clear();
@@ -483,14 +519,14 @@ pub(super) fn burn_control(
     }
     let trigger = button(
         container(
-            row![soul_icon(), text("烧魂").size(12)]
+            row![soul_icon(), text("灵魂燃烧").size(12)]
                 .spacing(4)
                 .align_y(Center),
         )
         .center_x(Length::Fill)
         .center_y(Length::Fill),
     )
-    .width(60)
+    .width(82)
     .height(26)
     .padding([0, 4])
     .style(effect_style(enabled, false))
@@ -507,6 +543,14 @@ impl Fitting {
     pub(super) fn damage_problem(&self) -> Option<String> {
         let goal = self.goal();
         if let Some(number) = goal.damage_skill {
+            if self
+                .current()
+                .is_some_and(|hero| battle::non_attack_burn(hero, number, goal.battle))
+            {
+                return Some(format!(
+                    "S{number} 灵魂燃烧后不造成伤害，请关闭灵魂燃烧或更换排序目标"
+                ));
+            }
             let Some(formula) = self
                 .current()
                 .and_then(|hero| goal.equipped_formula(hero, number, self.inventory.as_deref()))
@@ -631,20 +675,32 @@ impl Fitting {
         };
         let range = &self.range;
         let goal = self.goal();
-        let shown = self.plans.get(self.selected).or(self.equipped.as_ref());
-        let worn = self.partial_worn.as_ref().filter(|_| shown.is_none());
-        let stats = panel_preview(hero, self, shown, worn).0;
+        let shown = self
+            .plans
+            .get(self.selected)
+            .or(self.equipped.as_ref())
+            .map(|build| self.preview_build(build, hero));
+        let worn = self
+            .partial_worn
+            .as_ref()
+            .filter(|_| shown.is_none())
+            .map(|pieces| {
+                std::array::from_fn(|slot| {
+                    pieces[slot].as_ref().map(|piece| self.preview_piece(piece))
+                })
+            });
+        let stats = panel_preview(hero, self, shown.as_ref(), worn.as_ref()).0;
         let pieces = shown
-            .into_iter()
+            .iter()
             .flat_map(|plan| plan.pieces.iter())
-            .chain(worn.into_iter().flatten().flatten());
+            .chain(worn.iter().flatten().flatten());
         let focus = range.inspected.max(1);
         let hits = [
             ("期望", 0),
             ("暴击", 1),
             ("强击", 3),
             ("普通", 2),
-            ("闪避", 4),
+            ("回避", 4),
         ];
         let equipped = gear::skills::exclusive(hero, self.inventory.as_deref());
         let mut header = row![Space::new().width(54)].spacing(2).align_y(Center);
@@ -655,7 +711,12 @@ impl Fitting {
         let mut table = column![header].spacing(2);
         for slot in 1..=3 {
             let formula = goal.equipped_formula(hero, slot, self.inventory.as_deref());
-            let (_, reason) = battle::caption(hero, slot);
+            let non_attack = battle::non_attack_burn(hero, slot, goal.battle);
+            let reason = if non_attack {
+                "灵魂燃烧后无直接伤害"
+            } else {
+                battle::caption(hero, slot).1
+            };
             let alternate = range.fight.alternate && battle::form(hero, slot).is_some();
             let picture = if alternate {
                 alternate_picture(&hero.id, slot)
@@ -669,11 +730,13 @@ impl Fitting {
                     } else {
                         skills::icon(hero, slot, 22)
                     },
-                    text(if formula.is_some_and(|value| value.burned()) {
-                        format!("S{slot}⁺")
-                    } else {
-                        format!("S{slot}")
-                    })
+                    text(
+                        if non_attack || formula.is_some_and(|value| value.burned()) {
+                            format!("S{slot}⁺")
+                        } else {
+                            format!("S{slot}")
+                        }
+                    )
                     .size(12)
                 ]
                 .spacing(3)
@@ -693,7 +756,8 @@ impl Fitting {
                 formula,
                 Some(alternate),
                 applied,
-                equipped
+                equipped,
+                Some(stats),
             )]
             .align_y(Center)
             .spacing(2);
@@ -1153,7 +1217,7 @@ impl Fitting {
                     ));
                 }
                 battle::Mechanic::TargetShield { bonus, pen } => rows.push(condition(
-                    "目标护盾",
+                    "目标防护罩",
                     b.target_shield,
                     Edit::TargetShield,
                     if pen > 0. {
@@ -1162,6 +1226,95 @@ impl Fitting {
                         format!("增伤 +{:.0}%", bonus * 100.)
                     },
                 )),
+                battle::Mechanic::BlueBloodConsume => {
+                    let state = battle::blue_blood_state(eff_stats[1], b);
+                    let tiers = [
+                        (1, "2k", 15, "+50%"),
+                        (2, "4k", 6, "+70%"),
+                        (3, "6k", 27, "伤害 +20%"),
+                        (4, "8k", 1, "+75%"),
+                        (5, "10k", 28, "单一攻击穿透 70%"),
+                    ];
+                    let badges = tiers.into_iter().fold(
+                        row![].spacing(4),
+                        |r, (tier, label, index, detail)| {
+                            let (name, key) = effect_info(index);
+                            let hint_text = format!(
+                                "耗血 ≥{}：{name}（{detail}）",
+                                grouped(u64::from(tier) * 2000)
+                            );
+                            let active = state.tiers >= tier;
+                            let badge = container(
+                                row![]
+                                    .extend(artwork(key, 15).map(Into::into))
+                                    .push(text(label).size(11).color(if active {
+                                        iced::Color::from_rgb8(0x91, 0xf5, 0xde)
+                                    } else {
+                                        epic::SUBTLE
+                                    }))
+                                    .spacing(3)
+                                    .align_y(Center),
+                            )
+                            .center_x(Length::Fill)
+                            .center_y(24)
+                            .padding([0, 3])
+                            .style(move |_| container::Style {
+                                background: Some(
+                                    if active {
+                                        iced::Color::from_rgb8(0x17, 0x3b, 0x36)
+                                    } else {
+                                        iced::Color::from_rgb8(0x1a, 0x20, 0x23)
+                                    }
+                                    .into(),
+                                ),
+                                border: iced::Border::default().rounded(5).width(1).color(
+                                    if active {
+                                        iced::Color::from_rgb8(0x50, 0xbe, 0xa8)
+                                    } else {
+                                        iced::Color::from_rgb8(0x2a, 0x32, 0x36)
+                                    },
+                                ),
+                                ..Default::default()
+                            });
+                            r.push(tip(badge, &hint_text, tooltip::Position::Top))
+                        },
+                    );
+                    let mut block = column![
+                        percent(
+                            "当前血量%",
+                            &range.self_current_hp,
+                            Edit::SelfCurrentHp,
+                            100,
+                            100,
+                            &[100, 80, 60, 40, 20],
+                            format!("耗血 {:.0} · {}/5 强化", state.consumed_hp, state.tiers),
+                        ),
+                        badges,
+                    ]
+                    .spacing(5);
+                    if focus == 1 {
+                        block = block.push(
+                            row![
+                                caption("S1 强化数"),
+                                result(format!(
+                                    "{} 项强化 · 增伤 +{:.0}%",
+                                    state.self_buffs,
+                                    7. * f64::from(state.self_buffs)
+                                ))
+                            ]
+                            .align_y(Center),
+                        );
+                    } else if focus == 3 {
+                        block = block.push(
+                            row![
+                                caption("S3 对英雄"),
+                                result("无视伤害降低与伤害分配".into())
+                            ]
+                            .align_y(Center),
+                        );
+                    }
+                    rows.push(block.into());
+                }
                 battle::Mechanic::TargetLowHp { bonus } => rows.push(condition(
                     "目标生命 <30%",
                     b.target_low_hp,
@@ -1257,7 +1410,7 @@ impl Fitting {
             let label = if battle::uses_current_hp(&hero.id, focus) {
                 "目标当前生命"
             } else {
-                "目标最大生命"
+                "目标最大生命值"
             };
             let input = stepper(
                 label,
@@ -1327,7 +1480,7 @@ impl Fitting {
             }
             ("c2103", 1) if b.soulburn && equipped.is_some_and(|(_, i, _)| i == 1) => {
                 rows.push(condition(
-                    "首次烧魂",
+                    "首次灵魂燃烧",
                     b.first_burn,
                     Edit::FirstBurn,
                     "倍率 ×1.5".into(),

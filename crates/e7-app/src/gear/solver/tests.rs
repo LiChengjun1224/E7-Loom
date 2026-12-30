@@ -1,6 +1,56 @@
 use super::*;
 
 #[test]
+fn hero_notes_distinguish_skill_hits_forms_and_battle_effects() {
+    let db = Catalog::embedded().unwrap();
+    let aria = &db.heroes["c2129"];
+    let note = aria.scoring_note().unwrap();
+    assert!(note.contains("S3 与体罚命中必暴") && note.contains("普通 S1 按面板暴击率"));
+    assert_eq!(aria.skill_crit_chance(1, 42.), 42.);
+    assert_eq!(aria.skill_crit_chance(3, 42.), 100.);
+    let notos = db.heroes["c2181"].scoring_note().unwrap();
+    assert!(
+        notos.contains("斗神使自身所有能力值翻倍") && notos.contains("决斗圣域中所有英雄不应用")
+    );
+    assert!(
+        db.heroes["c1179"]
+            .scoring_note()
+            .unwrap()
+            .contains("烧伤与激爆")
+    );
+    assert!(
+        !db.heroes["c1099"]
+            .scoring_note()
+            .unwrap_or_default()
+            .contains("烧伤")
+    );
+}
+
+#[test]
+fn utility_roles_keep_hit_secondary_and_respect_manual_masks() {
+    let catalog = Catalog::embedded().unwrap();
+    let goal = Goal::default();
+    for id in ["c5001", "c5082", "c5175", "c1032", "c1054", "c1156"] {
+        let hero = &catalog.heroes[id];
+        assert!(goal.effective_attributes(hero)[6], "{id}");
+        assert!(!goal.core_attributes(hero)[6], "{id}");
+        assert!(hero.position_name().contains("干扰"));
+    }
+    let mut ras = catalog.heroes["c5001"].clone();
+    ras.gear_sets.clear();
+    assert!(goal.effective_attributes(&ras)[6]);
+    assert!(goal.core_attributes(&ras)[3]);
+    assert!(!goal.effective_attributes(&catalog.heroes["c1128"])[6]);
+    assert!(
+        !Goal {
+            useful: Some([false; 9]),
+            ..Goal::default()
+        }
+        .effective_attributes(&ras)[6]
+    );
+}
+
+#[test]
 fn tags_change_scoring_without_changing_skill_stats() {
     use Tag::*;
     let catalog = Catalog::embedded().unwrap();
@@ -675,9 +725,108 @@ fn special_crit_and_defense_scoring_does_not_change_stats() {
             > guaranteed_scorer(guaranteed_with_rate, &[0; 24], true)
     );
     let hero = &db.heroes["c2016"];
-    assert_eq!(hero.score_multiplier(1999.), 0.95);
-    assert_eq!(hero.score_multiplier(2000.), 1.);
+    let mut low_def = hero.base;
+    low_def[2] = 1999.;
+    let mut ok_def = hero.base;
+    ok_def[2] = 2000.;
+    assert_eq!(hero.score_multiplier(low_def), 0.95);
+    assert_eq!(hero.score_multiplier(ok_def), 1.);
+
+    // 青血演舞萝菲（c5019）：高速核爆定位、25000 生命门槛、50% 暴击率满标、280% 暴伤满标、避开激流套。
+    let ravi = &db.heroes["c5019"];
+    assert_eq!(ravi.recommended(), Style::Fast);
+    assert_eq!(ravi.crit_rate_score_cap(), 50.);
+    let default_goal = Goal::default();
+    let ravi_useful = default_goal.effective_attributes(ravi);
+    let ravi_core = default_goal.core_attributes(ravi);
+    assert!(ravi_core[0] && ravi_core[1] && ravi_core[3] && ravi_core[4] && ravi_core[5]);
+    assert!(default_goal.inactive_set(ravi, 17, &ravi_useful)); // TorrentSet 避开
+    assert!(!default_goal.inactive_set(ravi, 3, &ravi_useful)); // SpeedSet
+    assert!(!default_goal.inactive_set(ravi, 13, &ravi_useful)); // PenetrationSet
+    assert!(!default_goal.inactive_set(ravi, 7, &ravi_useful)); // LifestealSet
+    let mut low_hp = ravi.base;
+    low_hp[1] = 24999.;
+    let mut ok_hp = ravi.base;
+    ok_hp[1] = 25000.;
+    assert_eq!(ravi.score_multiplier(low_hp), 0.95);
+    assert_eq!(ravi.score_multiplier(ok_hp), 1.);
+    for with_cd_buff in [false, true] {
+        let mut goal = Goal::default();
+        if with_cd_buff {
+            goal.battle.toggle(6);
+        }
+        assert_eq!(ravi.crit_damage_score_cap(goal.battle), 280.);
+        let parts = score_parts(&goal, ravi, ravi.base, None);
+        let eval = |hp, cr, cd| {
+            let mut panel = ravi.base;
+            panel[0] = 2800.;
+            panel[1] = hp;
+            panel[4] = cr;
+            panel[5] = cd;
+            parts(panel, &[0; 24], true)
+        };
+        let exact = eval(25000., 50., 280.);
+        assert_eq!(exact.threshold, 3.);
+        assert!(exact.detail(ravi).contains("生命达到 25000"));
+        assert!(!exact.detail(ravi).contains("触发额外回合"));
+        assert!(exact.total > eval(24999., 50., 280.).total);
+        assert!(
+            eval(24999., 50., 280.)
+                .detail(ravi)
+                .contains("生命不足 25000")
+        );
+        assert!(exact.total > eval(25000., 48., 280.).total);
+        assert!(exact.total > eval(25000., 55., 280.).total);
+        assert!(exact.total > eval(25000., 50., 285.).total);
+        assert!(eval(25000., 50., 280.).total > eval(25000., 50., 270.).total);
+    }
 }
+#[test]
+fn damage_audit_skill_goal_uses_panel_not_preferred_crit_caps() {
+    let catalog = Catalog::embedded().unwrap();
+    for (id, slot, rate, cd, resist) in [
+        ("c2181", 1, 50., 175., false),
+        ("c1119", 3, 50., 250., true),
+    ] {
+        let hero = &catalog.heroes[id];
+        let mut goal = Goal::default();
+        goal.tags.insert(Tag::Skill(slot));
+        goal.battle.crit_resist_up = resist;
+        let score = score_parts(&goal, hero, hero.base, None);
+        let formula = goal.template_formula(hero, slot).unwrap();
+        let mut stats = hero.base;
+        stats[4] = rate;
+        stats[5] = cd;
+        let mut improved = stats;
+        improved[4] += 25.;
+        improved[5] = if resist { cd } else { 250. };
+        assert!(formula.score(improved, false, 0, false) > formula.score(stats, false, 0, false));
+        assert!(
+            score(improved, &[0; 24], true).target > score(stats, &[0; 24], true).target,
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn blue_blood_skill_tag_uses_actual_crit_before_buffs() {
+    let catalog = Catalog::embedded().unwrap();
+    let hero = &catalog.heroes["c5019"];
+    let mut goal = Goal::default();
+    goal.tags.insert(Tag::Skill(3));
+    goal.battle.self_lost_hp = Some(90);
+    let evaluate = score_parts(&goal, hero, hero.base, None);
+    let target = |cr, cd| {
+        let mut panel = hero.base;
+        panel[1] = 25000.;
+        panel[4] = cr;
+        panel[5] = cd;
+        evaluate(panel, &[0; 24], true).target
+    };
+    assert!(target(80., 280.) > target(50., 280.));
+    assert!(target(80., 320.) > target(80., 280.));
+}
+
 #[test]
 fn smart_recommendation_follows_table_for_defense_knight() {
     let catalog = Catalog::embedded().unwrap();
@@ -909,7 +1058,7 @@ fn unity_stacks_and_self_imprint_are_capped_and_legacy_goals_still_load() {
     assert_eq!(goal.minimum[8], 0.);
     assert_eq!(goal.weights[8], 0);
     assert_eq!(goal.maximum[8], None);
-    assert!(goal.useful.unwrap()[8]);
+    assert!(!goal.useful.unwrap()[8]);
     let inventory =
         Inventory {
             audit: Default::default(),
@@ -962,6 +1111,91 @@ fn unity_stacks_and_self_imprint_are_capped_and_legacy_goals_still_load() {
     assert!(goal.validate().is_ok());
     goal.maximum[8] = Some(100.);
     assert!(solve(&inventory, hero, &goal).is_ok());
+}
+
+#[test]
+fn strict_only_enables_dual_attack_when_hero_or_goal_relates_to_dual() {
+    let catalog = Catalog::embedded().unwrap();
+    let default_goal = Goal::default();
+    let unity_piece = Piece::parse(
+        &json!({
+            "id": "u0", "gear": "Weapon", "set": "UnitySet", "level": 90, "enhance": 15,
+            "main": {"type": "Attack", "value": 525},
+            "substats": [
+                {"type": "AttackPercent", "value": 16},
+                {"type": "Speed", "value": 8},
+                {"type": "CriticalHitChancePercent", "value": 12},
+                {"type": "CriticalHitDamagePercent", "value": 14}
+            ]
+        }),
+        0,
+    )
+    .unwrap();
+
+    // 普通英雄默认不纳入夹攻率，纯净模式下过滤夹攻套。
+    for id in ["c2007", "c1001", "c1002", "c5001"] {
+        let hero = &catalog.heroes[id];
+        let useful = default_goal.effective_attributes(hero);
+        assert!(!useful[8], "{id} should exclude dual attack by default");
+        assert!(default_goal.inactive_set(hero, UNITY_SET, &useful), "{id}");
+        let strict_goal = Goal {
+            strict: true,
+            ..Default::default()
+        };
+        assert!(!strict_goal.accepts(&unity_piece, hero, None), "{id}");
+    }
+
+    // 技能机制、转职符文（未触顶）、自阵夹攻刻印或推荐夹攻套的英雄自动纳入夹攻率。
+    for id in [
+        "c3032", // 塔拉诺尔禁卫队员（技能 + 推荐夹攻套）
+        "c5009", // 暑假夏绿蒂（技能 + 推荐夹攻套）
+        "c1097", // 暴击型卡农（S2 强袭架势夹攻率提升）
+        "c1178", // 赫卡特（S1 夹攻额外使用终结审判）
+        "c4062", // 缪斯黎玛（转职 +2% 夹攻率）
+        "c4103", // 自卫队队长格伦（转职 +2% 夹攻率）
+        "c1028", // 克莱莉莎（自阵夹攻率）
+        "c3024", // 坤特（自阵夹攻率）
+    ] {
+        let hero = &catalog.heroes[id];
+        let useful = default_goal.effective_attributes(hero);
+        assert!(useful[8], "{id} should enable dual attack by default");
+        assert!(!default_goal.inactive_set(hero, UNITY_SET, &useful), "{id}");
+    }
+
+    // c4035 指挥官萝里娜转职自带 +27% 已触顶 30% 上限，穿夹攻套纯溢出，默认不纳入。
+    let lorina = &catalog.heroes["c4035"];
+    assert_eq!(lorina.base[8], DUAL_CAP);
+    assert!(!default_goal.effective_attributes(lorina)[8]);
+
+    // 普通英雄指定/偏好夹攻套或设夹攻目标时，纯净模式自动纳入夹攻率并放行夹攻套。
+    let vildred = &catalog.heroes["c2007"];
+    for goal in [
+        Goal {
+            strict: true,
+            sets: vec!["UnitySet".into()],
+            ..Default::default()
+        },
+        Goal {
+            strict: true,
+            tags: [Tag::Prefer(UNITY_SET)].into(),
+            ..Default::default()
+        },
+        Goal {
+            strict: true,
+            tags: [Tag::Dual].into(),
+            ..Default::default()
+        },
+        Goal {
+            strict: true,
+            minimum: [0., 0., 0., 0., 0., 0., 0., 0., 11.],
+            ..Default::default()
+        },
+    ] {
+        let useful = goal.effective_attributes(vildred);
+        assert!(useful[8]);
+        assert!(!goal.inactive_set(vildred, UNITY_SET, &useful));
+        assert!(goal.accepts(&unity_piece, vildred, None));
+    }
 }
 
 #[test]
@@ -2131,7 +2365,7 @@ fn purification_hints_follow_single_invalid_substat_and_build_rules() {
         stats: [0.; 9],
         overflow: Default::default(),
         score: 0.,
-        score_detail: String::new(),
+        score_detail: Default::default(),
         sets: vec![],
         pieces,
         approximate: false,
@@ -2346,7 +2580,7 @@ fn conversion_hints_handle_overflow_and_threshold_repair() {
         stats,
         overflow,
         score: 0.,
-        score_detail: String::new(),
+        score_detail: Default::default(),
         sets: vec![],
         pieces,
         approximate: false,
@@ -2365,7 +2599,7 @@ fn conversion_hints_handle_overflow_and_threshold_repair() {
         needs_crit: true,
         minimum: [0.; 9],
         maximum: [None; 9],
-        abyssal_yufine: false,
+        stat_threshold: None,
     };
     let clean_pieces = |w_cr: f64, h_cr: f64, a_cr: f64, w_extra: &str| {
         vec![
@@ -2626,7 +2860,7 @@ fn conversion_hints_handle_overflow_and_threshold_repair() {
 
     // 11. 深渊优芬妮 2000 防御达标修复（缺 80 防）。
     let mut yufine_ctx = dps_ctx(100.);
-    yufine_ctx.abyssal_yufine = true;
+    yufine_ctx.stat_threshold = Some((2, 2000.));
     yufine_ctx.core = [false, false, true, false, true, true, false, false, false];
     let mut yufine_pieces = clean_pieces(5., 5., 5., "CriticalHitDamagePercent");
     yufine_pieces[3].subs[3] = GearStat {
@@ -2714,7 +2948,7 @@ fn conversion_hints_enforce_enhance_and_value_caps_slot_rules_and_targets() {
         stats,
         overflow: Default::default(),
         score: 0.,
-        score_detail: String::new(),
+        score_detail: Default::default(),
         sets: vec![],
         pieces,
         approximate: false,
@@ -2733,7 +2967,7 @@ fn conversion_hints_enforce_enhance_and_value_caps_slot_rules_and_targets() {
         needs_crit: false,
         minimum: [0.; 9],
         maximum: [None; 9],
-        abyssal_yufine: false,
+        stat_threshold: None,
     };
     let base_tank_pieces = || {
         vec![
@@ -2945,7 +3179,7 @@ fn conversion_hints_enforce_enhance_and_value_caps_slot_rules_and_targets() {
         needs_crit: false,
         minimum: [0.; 9],
         maximum: [None; 9],
-        abyssal_yufine: false,
+        stat_threshold: None,
     };
     let mut armor_only_atk = base_tank_pieces();
     armor_only_atk[2] = make(
@@ -3251,4 +3485,162 @@ fn single_effect_sets_cannot_be_recommended_twice_even_with_scattered_pieces() {
         goal.full_sets = true;
         assert!(solve(&inventory, hero, &goal).is_ok());
     }
+}
+
+#[test]
+fn borrow_locked_blocks_single_hero_borrow_only() {
+    let catalog = Catalog::embedded().unwrap();
+    let hero_a = &catalog.heroes["c1001"];
+    let hero_b = &catalog.heroes["c1002"];
+    let gears = [
+        ("Weapon", "Attack", 500),
+        ("Helmet", "Health", 2700),
+        ("Armor", "Defense", 300),
+        ("Necklace", "CriticalHitDamagePercent", 65),
+        ("Ring", "AttackPercent", 60),
+        ("Boots", "Speed", 40),
+    ];
+    let mut items = Vec::new();
+    // 英雄 A 的 6 件高分装备（闭锁后单人借装不能借给 B）
+    for (slot, (gear, main, val)) in gears.iter().enumerate() {
+        let sub = if slot == 5 {
+            json!([{"type": "AttackPercent", "value": 25}, {"type": "HealthPercent", "value": 15}])
+        } else if slot == 4 {
+            json!([{"type": "Speed", "value": 20}, {"type": "HealthPercent", "value": 15}])
+        } else {
+            json!([{"type": "Speed", "value": 20}, {"type": "AttackPercent", "value": 15}])
+        };
+        items.push(json!({
+            "gear": gear,
+            "id": format!("a-{slot}"),
+            "set": if slot < 4 { "SpeedSet" } else { "HealthSet" },
+            "level": 90,
+            "enhance": 15,
+            "equippedBy": hero_a.english,
+            "main": {"type": main, "value": val},
+            "substats": sub
+        }));
+    }
+    // 备选的 6 件未佩戴装备（速度较低，用于验证 B 回退到闲置装备）
+    for (slot, (gear, main, val)) in gears.iter().enumerate() {
+        let sub = if slot == 5 {
+            json!([{"type": "AttackPercent", "value": 5}])
+        } else {
+            json!([{"type": "Speed", "value": 5}])
+        };
+        items.push(json!({
+            "gear": gear,
+            "id": format!("f-{slot}"),
+            "set": "HealthSet",
+            "level": 85,
+            "enhance": 15,
+            "main": {"type": main, "value": val},
+            "substats": sub
+        }));
+    }
+    let doc = json!({
+        "heroes": [
+            {"code": hero_a.id, "id": "h-a"},
+            {"code": hero_b.id, "id": "h-b"}
+        ],
+        "items": items
+    });
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let inv = Inventory::from_export(Path::new("borrow-lock.json"), &bytes, &doc)
+        .unwrap()
+        .unwrap();
+    let locked_plan = vault::Plan {
+        hero: hero_a.id.clone(),
+        instance: None,
+        pieces: std::array::from_fn(|s| format!("a-{s}")),
+        stats: None,
+        overflow: Overflow::default(),
+        goal: None,
+        role: vault::PlanRole::Primary,
+        borrow_locked: true,
+    };
+    let mut goal = Goal {
+        include_equipped: true,
+        only_current: false,
+        ..Default::default()
+    };
+    goal.assume_reforge = false;
+    goal.weights[3] = 10;
+
+    // 1. 单人求解：B 启用借装但受 A 闭锁限制，无法借到 a-* 任一件，只能穿 f-*
+    let reserved_b = vault::borrow_reserved(std::slice::from_ref(&locked_plan), &inv, hero_b);
+    let plans_b = solve_available(&inv, hero_b, &goal, &reserved_b).unwrap();
+    assert!(plans_b[0].pieces.iter().all(|p| p.id.starts_with("f-")));
+
+    // 2. 单人分析（前沿）：同样受闭锁掩码排除
+    let analyzed_b = analyze_available(
+        &inv,
+        hero_b,
+        &goal,
+        &reserved_b,
+        Analysis {
+            axis: 3,
+            target: Objective::Score,
+        },
+    )
+    .unwrap();
+    assert!(
+        analyzed_b
+            .iter()
+            .all(|b| b.pieces.iter().all(|p| p.id.starts_with("f-")))
+    );
+
+    // 3. 单人求解：A 本人不受自己闭锁主配装影响（reserved_a 全为 false；若 A 当前穿 f-*，求解仍会选回 a-*）
+    let reserved_a = vault::borrow_reserved(std::slice::from_ref(&locked_plan), &inv, hero_a);
+    assert!(reserved_a.iter().all(|&r| !r));
+    let mut inv_a_swapped = inv.clone();
+    inv_a_swapped.worn.clear();
+    for p in &mut inv_a_swapped.items {
+        if p.id.starts_with("a-") {
+            p.owner.clear();
+        } else {
+            p.owner = hero_a.english.clone();
+        }
+    }
+    let plans_a = solve_available(&inv_a_swapped, hero_a, &goal, &reserved_a).unwrap();
+    assert!(plans_a[0].pieces.iter().all(|p| p.id.starts_with("a-")));
+
+    // 4. 解除闭锁后，B 启用借装可立即借到 a-*
+    let mut unlocked_plan = locked_plan;
+    unlocked_plan.borrow_locked = false;
+    let reserved_b_open = vault::borrow_reserved(&[unlocked_plan], &inv, hero_b);
+    let plans_b_open = solve_available(&inv, hero_b, &goal, &reserved_b_open).unwrap();
+    assert!(
+        plans_b_open[0]
+            .pieces
+            .iter()
+            .all(|p| p.id.starts_with("a-"))
+    );
+
+    // 5. 批量配装批内互借不受 vault::Plan::borrow_locked 影响：B 排在首位时仍可借用 A 的装备
+    let report = crate::gear::roster::Request {
+        scope: crate::gear::roster::Scope::Listed,
+        priority: vec![hero_b.id.clone(), hero_a.id.clone()],
+        include_equipped: true,
+        pool_selected: true,
+        strict: false,
+        ..Default::default()
+    }
+    .run(&catalog, &inv)
+    .unwrap();
+    let b_entry = report
+        .assigned
+        .iter()
+        .find(|e| e.hero == hero_b.id)
+        .unwrap_or_else(|| {
+            panic!(
+                "c1002 not assigned: assigned={:?}, skipped={:?}",
+                report.assigned.iter().map(|e| &e.hero).collect::<Vec<_>>(),
+                report.skipped
+            )
+        });
+    assert!(
+        b_entry.plan.pieces.iter().any(|p| p.id.starts_with("a-")),
+        "批量配装批内互借应不受单人闭锁影响"
+    );
 }

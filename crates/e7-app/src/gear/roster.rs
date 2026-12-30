@@ -1183,7 +1183,7 @@ mod tests {
             stats: [0.; 9],
             overflow: Default::default(),
             score: 0.,
-            score_detail: String::new(),
+            score_detail: Default::default(),
             sets: vec![],
             pieces: vec![],
             approximate: false,

@@ -29,12 +29,15 @@ pub use catalog::{Catalog, Hero};
 pub use imprint::{GRADES as IMPRINT_GRADES, Imprint, ImprintChoice};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-pub use solver::{
-    Analysis, Build, ConversionHint, ConversionKind, ConversionLoss, ConversionTarget, Goal,
-    Objective, Overflow, PLAN_LIMIT, PLAN_LIMIT_MAX, PLAN_LIMIT_MIN, Style, analyze, effective_hp,
-    solve,
+#[cfg(test)]
+pub use solver::analyze;
+pub(crate) use solver::{
+    Affinity, ConversionTarget, EquipmentIndex, analyze_available, set_shortage, solve_available,
 };
-pub(crate) use solver::{EquipmentIndex, set_shortage};
+pub use solver::{
+    Analysis, Build, ConversionHint, ConversionKind, ConversionLoss, Goal, Objective, Overflow,
+    PLAN_LIMIT, PLAN_LIMIT_MAX, PLAN_LIMIT_MIN, Style, effective_hp, solve,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -65,7 +68,7 @@ where
 
 fn read_useful<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<[bool; 9]>, D::Error> {
     Option::<Vec<bool>>::deserialize(input)?
-        .map(|mask| stat_array(mask, true))
+        .map(|mask| stat_array(mask, false))
         .transpose()
         .map_err(serde::de::Error::custom)
 }
@@ -100,8 +103,20 @@ pub const LABELS: [&str; 9] = [
     "速度",
     "暴击",
     "暴伤",
-    "命中",
-    "抗性",
+    "效命",
+    "效抗",
+    "夹攻率",
+];
+/// 完整属性名用于说明和详情；紧凑字段用 LABELS。套装名与攻击命中率不使用此表。
+pub const STAT_NAMES: [&str; 9] = [
+    "攻击力",
+    "生命值",
+    "防御力",
+    "速度",
+    "暴击率",
+    "暴击伤害",
+    "效果命中",
+    "效果抗性",
     "夹攻率",
 ];
 pub const ROLES: [&str; 6] = [
@@ -626,6 +641,16 @@ impl Inventory {
     }
 }
 
+// CLI 和 MCP 没有常驻的库快照。每次求解和复核推荐时读取同一库存的最新闭锁。
+fn solve_single(inventory: &Inventory, hero: &Hero, goal: &Goal) -> Result<Vec<Build>, String> {
+    let (plans, _) = vault::saved(&vault::folder(), inventory.key())?;
+    if plans.is_empty() {
+        return solve(inventory, hero, goal);
+    }
+    let reserved = vault::borrow_reserved(&plans, inventory, hero);
+    solve_available(inventory, hero, goal, &reserved)
+}
+
 pub fn cli(args: &[String]) -> Result<(), String> {
     if matches!(args, [command] if command == "mcp") {
         return mcp::serve();
@@ -788,7 +813,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                 .map_err(|error| error.to_string())?
                 .unwrap_or_default();
             let inventory = Inventory::load(Path::new(path))?;
-            let results = solve(&inventory, hero, &goal)?;
+            let results = solve_single(&inventory, hero, &goal)?;
             let damage = goal
                 .damage_skill
                 .and_then(|n| goal.formula(&inventory, hero, n))

@@ -84,7 +84,8 @@ impl ShopBotApp {
             | Event::Analysis(_)
             | Event::Range(_)
             | Event::Maximum(..)
-            | Event::ToggleReforgePreview(_) => false,
+            | Event::ToggleReforgePreview(_)
+            | Event::TogglePlanLock => false,
             Event::Weight(..) | Event::Minimum(..) => state.strict && state.useful.is_none(),
             Event::ToggleTag(_) | Event::ClearTags(_) | Event::ResetTags | Event::Useful(_) => {
                 state.strict
@@ -119,6 +120,7 @@ impl ShopBotApp {
                 | Event::Solved(..)
                 | Event::RosterReady(..)
                 | Event::ToggleReforgePreview(_)
+                | Event::TogglePlanLock
         ) {
             state.reset_confirm = false;
             if !matches!(
@@ -317,6 +319,9 @@ impl ShopBotApp {
                         state.accessories.artifact = item.map(|entry| entry.code.clone());
                         state.accessories.level = item.map(|_| current_level.unwrap_or(30));
                         state.accessories.imported = item.is_none();
+                        if item.is_none() {
+                            state.accessories.without_exclusive = false;
+                        }
                     }
                     Event::UnequipArtifact => {
                         if state.batch.return_to_refine {
@@ -639,6 +644,16 @@ impl ShopBotApp {
                     state.refresh_counts();
                 } else {
                     state.invalidate();
+                }
+                return Task::none();
+            }
+            Event::TogglePlanLock => {
+                state.borrow_lock_on_install = !state.borrow_lock_on_install;
+                #[cfg(not(test))]
+                if let Err(error) =
+                    Source::save_borrow_lock_on_install(state.borrow_lock_on_install)
+                {
+                    state.notify(Notice::Failure, error);
                 }
                 return Task::none();
             }

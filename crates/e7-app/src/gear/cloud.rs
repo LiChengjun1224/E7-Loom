@@ -7,7 +7,25 @@
 //! 云端和采集快照独立保存。只读云端数据，不上传。
 
 mod network;
-pub(crate) use network::{Route, proxy_for_url, recent_requests};
+pub(super) use network::TRAILER;
+
+// curl -f 对 3xx 仍返回成功，上传不能把重定向正文当成解析结果。
+pub(super) fn upload_response(stdout: &str) -> Result<&str, String> {
+    let reply = network::Transfer::parse(stdout, Some(0));
+    match reply.status {
+        200..=299 => Ok(reply.body),
+        0 => Err("抓包上传响应缺少 HTTP 状态码".into()),
+        status => Err(format!("抓包上传失败（HTTP {status}）")),
+    }
+}
+
+pub(super) fn upload_can_retry(stdout: &str, code: Option<i32>) -> bool {
+    let reply = network::Transfer::parse(stdout, code);
+    reply.can_switch() || reply.can_fallback_transport()
+}
+#[cfg(windows)]
+pub(crate) mod winhttp;
+pub(crate) use network::{Route, describe_curl_error, proxy_for_url, recent_requests};
 
 use super::*;
 use capture::Report;
@@ -56,12 +74,15 @@ impl Failure {
 
     fn render(&self) -> String {
         let mapped = match self.code.as_str() {
-            "INVALID_CODE" => "验证码无效或已过期",
-            "INVALID_EMAIL" => "邮箱格式不正确",
+            "INVALID_CODE" => "验证码无效或已过期，请核对后重试或重新获取",
+            "CODE_EXPIRED" => "验证码已过期，请重新获取验证码",
+            "INVALID_EMAIL" => "邮箱格式不正确，请检查是否有多余空格或拼写错误",
+            "RATE_LIMITED" | "TOO_MANY_REQUESTS" => "操作过于频繁，请等待 1 分钟后再试",
+            "EMAIL_SEND_FAILED" => "百里邮件服务发送失败，请检查邮箱地址是否正确或稍后重试",
             "INVALID_CREDENTIALS" => "百里帐号凭证无效，请重新登录",
             "ACCESS_EXPIRED" => "百里帐号登录已过期，请重新登录",
             "SESSION_EXPIRED" | "SESSION_REVOKED" => "百里帐号登录已失效，请重新登录",
-            "USER_DISABLED" => "百里帐号已被停用",
+            "USER_DISABLED" => "百里帐号已被停用，请联系百里支持",
             "SYNC_GENERATION_CHANGED" => "云端快照已更新，请重试",
             _ => "",
         };
@@ -364,14 +385,166 @@ enum Request<'a> {
     Post(Value),
 }
 
+const MAX_API_BYTES: u64 = 32 * 1024 * 1024;
+
+#[cfg(windows)]
+fn api_via_winhttp(
+    base: &str,
+    path: &str,
+    request: &Request<'_>,
+    initial_route: network::Route,
+) -> Result<Value, Failure> {
+    let mut route = initial_route;
+    loop {
+        let started = std::time::Instant::now();
+        // 不将 HTTPS 代理降级成明文；由 curl 保留代理协议和业务错误码。
+        if winhttp::winhttp_proxy_for_route(&route).is_err() {
+            return transfer_compat_without_write_out(base, path, request, &route);
+        }
+        match winhttp::send(base, path, request, &route) {
+            Ok(reply) => {
+                network::record_winhttp(path, &route, started.elapsed(), reply.status, 0);
+                return decode_response(reply.status, &reply.body);
+            }
+            Err(error) => {
+                network::record_winhttp(path, &route, started.elapsed(), 0, error.code);
+                if base == API_BASE
+                    && matches!(route, network::Route::Direct)
+                    && error.can_switch()
+                    && let Some(proxy) = network::proxy()
+                {
+                    route = proxy;
+                    continue;
+                }
+                return Err(error.into_failure(path, &route));
+            }
+        }
+    }
+}
+
+/// 精简兼容通道：不传 `-w` 与 `--ssl-revoke-best-effort`，改用 `-i` 解析状态行与正文。
+/// 用于在非 Windows 平台或 Windows 纯 SOCKS 代理下绕开 `curl 8.8.0` 的 `-w` 回归（curl 43）。
+fn parse_http_response_with_headers(raw: &str) -> Option<(u16, &str)> {
+    let mut rest = raw;
+    loop {
+        let (head, body) = rest
+            .split_once("\r\n\r\n")
+            .or_else(|| rest.split_once("\n\n"))?;
+        let status_line = head.lines().next()?.strip_prefix("HTTP/")?;
+        let status = status_line.split_whitespace().nth(1)?.parse::<u16>().ok()?;
+        // CONNECT 成功的原因短语不固定。JSON 正文不会以 HTTP 状态行开头。
+        if (100..200).contains(&status) || (status == 200 && body.starts_with("HTTP/")) {
+            rest = body;
+            continue;
+        }
+        return Some((status, body));
+    }
+}
+
+fn transfer_compat_without_write_out(
+    base: &str,
+    path: &str,
+    request: &Request<'_>,
+    route: &network::Route,
+) -> Result<Value, Failure> {
+    use std::io::Read;
+    let mut command = capture::curl_command_no_revoke().map_err(Failure::local)?;
+    command.args([
+        "-sS",
+        "-i",
+        "--connect-timeout",
+        "6",
+        "--max-time",
+        network::timeout(path),
+        "-H",
+        "Accept: application/json",
+    ]);
+    route.configure(&mut command);
+    if base.starts_with("https://") {
+        command.args(["--proto", "=https"]);
+    }
+    let input = match request {
+        Request::Get(token) => {
+            if !valid_token(token) {
+                return Err(Failure::local("本地登录令牌无效，请重新登录"));
+            }
+            command.args(["-H", "@-"]);
+            format!("Authorization: Bearer {token}\n")
+        }
+        Request::Post(body) => {
+            command.args([
+                "-H",
+                "Content-Type: application/json; charset=utf-8",
+                "--data-binary",
+                "@-",
+            ]);
+            body.to_string()
+        }
+    };
+    let mut child = command
+        .args(["--", &format!("{base}{path}")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Failure::local("系统 curl 不可用"))?;
+    let written = child
+        .stdin
+        .take()
+        .expect("已配置管道")
+        .write_all(input.as_bytes());
+    let mut stdout_bytes = Vec::new();
+    let read_res = child
+        .stdout
+        .take()
+        .expect("已配置管道")
+        .take(MAX_API_BYTES + 1)
+        .read_to_end(&mut stdout_bytes);
+    let status_exit = child.wait().map_err(|_| Failure::local("请求失败"))?;
+    if !status_exit.success() {
+        return Err(Failure::local(network::describe_curl_error(
+            status_exit.code(),
+            route,
+            stdout_bytes.is_empty(),
+            "百里云端",
+        )));
+    }
+    written.map_err(|_| Failure::local("请求数据写入失败"))?;
+    read_res.map_err(|_| Failure::local("读取响应失败"))?;
+    if stdout_bytes.len() as u64 > MAX_API_BYTES {
+        return Err(Failure::local("云端响应内容过大，已中止读取"));
+    }
+    let stdout = String::from_utf8(stdout_bytes).map_err(|_| Failure::local("云端响应编码无效"))?;
+    let (status, body) = parse_http_response_with_headers(&stdout)
+        .ok_or_else(|| Failure::local("云端响应格式异常，请稍后重试"))?;
+    decode_response(status, body)
+}
+
 fn api_at(base: &str, path: &str, request: Request<'_>) -> Result<Value, Failure> {
     let mut route = network::Route::Direct;
     let mut skip_revoke = false;
     loop {
         let started = std::time::Instant::now();
-        let (output, exit) = transfer(base, path, &request, &route, skip_revoke)?;
+        let (output, exit) = match transfer(base, path, &request, &route, skip_revoke) {
+            Ok(result) => result,
+            Err(failure) => {
+                #[cfg(windows)]
+                if failure.message == "系统 curl 不可用" {
+                    return api_via_winhttp(base, path, &request, route);
+                }
+                return Err(failure);
+            }
+        };
         let reply = network::Transfer::parse(&output, exit);
         network::record(path, &route, started.elapsed(), &reply);
+        #[cfg(windows)]
+        if reply.can_fallback_transport() {
+            return api_via_winhttp(base, path, &request, route);
+        }
+        #[cfg(not(windows))]
+        if reply.can_fallback_transport() {
+            return transfer_compat_without_write_out(base, path, &request, &route);
+        }
         if !skip_revoke
             && base.starts_with("https://")
             && capture::can_retry_without_revoke()
@@ -389,6 +562,10 @@ fn api_at(base: &str, path: &str, request: Request<'_>) -> Result<Value, Failure
             skip_revoke = false;
             continue;
         }
+        #[cfg(windows)]
+        if reply.can_fallback_after_tls_failure() {
+            return api_via_winhttp(base, path, &request, route);
+        }
         if exit != Some(0) || reply.status == 0 {
             return Err(reply.error(path, &route));
         }
@@ -404,7 +581,6 @@ fn transfer(
     skip_revoke: bool,
 ) -> Result<(String, Option<i32>), Failure> {
     use std::io::Read;
-    const MAX_API_BYTES: u64 = 32 * 1024 * 1024;
     let mut command = if skip_revoke {
         capture::curl_command_no_revoke()
     } else {
@@ -477,32 +653,84 @@ fn transfer(
     Ok((stdout, status_exit.code()))
 }
 
+fn looks_like_html(payload: &str) -> bool {
+    let head = payload.trim_start();
+    head.len() >= 5
+        && (head
+            .get(..15)
+            .is_some_and(|prefix| prefix.to_ascii_lowercase().starts_with("<!doctype html"))
+            || head
+                .get(..5)
+                .is_some_and(|prefix| prefix.to_ascii_lowercase().starts_with("<html"))
+            || head
+                .get(..6)
+                .is_some_and(|prefix| prefix.to_ascii_lowercase().starts_with("<head>")))
+}
+
 fn decode_response(status: u16, payload: &str) -> Result<Value, Failure> {
+    if status == 407 {
+        return Err(Failure::local(
+            "当前代理需要身份认证（HTTP 407），请关闭代理认证或切换为本地免认证代理",
+        ));
+    }
     if status == 429 {
-        return Err(Failure::local("请求过于频繁，请稍后再试（HTTP 429）"));
+        return Err(Failure::local(
+            "请求过于频繁，请等待 1 分钟后再试（HTTP 429）",
+        ));
+    }
+    if matches!(status, 502..=504) {
+        return Err(Failure::local(format!(
+            "百里云端服务暂时繁忙或维护中（HTTP {status}），请稍后几分钟再试"
+        )));
     }
     if status >= 500 {
-        return Err(Failure::local(format!("云端暂时不可用（HTTP {status}）")));
+        return Err(Failure::local(format!(
+            "百里云端服务异常（HTTP {status}），请稍后重试"
+        )));
     }
     if status == 204 {
         return Ok(Value::Null);
     }
-    let json: Value = serde_json::from_str(payload)
-        .map_err(|_| Failure::local(format!("云端返回无法识别（HTTP {status}）")))?;
+    let json: Value = serde_json::from_str(payload).map_err(|_| {
+        if looks_like_html(payload) {
+            Failure::local(format!(
+                "收到网页而非百里接口数据（HTTP {status}），可能处于校园网/公共 Wi-Fi 认证页或被代理/安全软件拦截，请先在浏览器确认网络正常后重试"
+            ))
+        } else if status == 403 {
+            Failure::local(
+                "请求被服务器拒绝（HTTP 403），可能触发节点风控拦截，请切换直连或更换代理节点后重试",
+            )
+        } else if status == 404 {
+            Failure::local("百里云端接口不可用（HTTP 404），请检查 E7-Loom 是否为最新版本")
+        } else {
+            Failure::local(format!(
+                "云端返回无法识别（HTTP {status}），请检查网络或代理设置后重试"
+            ))
+        }
+    })?;
     if !(200..300).contains(&status) {
         let error = json.get("error");
-        return Err(Failure {
-            code: error
-                .and_then(|error| error.get("code"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            message: error
-                .and_then(|error| error.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-        });
+        let code = error
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let message = error
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if code.is_empty() && message.is_empty() {
+            let hint = match status {
+                400 => "请求参数有误，请检查邮箱或验证码格式后重试（HTTP 400）",
+                401 => "百里帐号登录已失效，请重新获取验证码登录（HTTP 401）",
+                403 => "请求被服务器拒绝（HTTP 403），请切换直连或更换代理节点后重试",
+                404 => "百里云端接口不可用（HTTP 404），请检查是否为最新版本",
+                _ => "云端请求失败，请稍后重试",
+            };
+            return Err(Failure::local(hint));
+        }
+        return Err(Failure { code, message });
     }
     Ok(json)
 }
@@ -758,7 +986,52 @@ mod tests {
             code: "INVALID_CODE".into(),
             message: "The code is invalid or expired.".into(),
         };
-        assert_eq!(failure.render(), "验证码无效或已过期");
+        assert!(failure.render().contains("验证码无效或已过期"));
+    }
+
+    #[test]
+    fn upload_requires_successful_http_status_even_when_curl_succeeds() {
+        assert_eq!(upload_response("{}\n\n200 123 0.2 0.1").unwrap(), "{}\n");
+        assert!(
+            upload_response("{}\n307 123 0.2 0.1")
+                .unwrap_err()
+                .contains("307")
+        );
+        assert!(upload_response("{}").is_err());
+    }
+
+    #[test]
+    fn decode_response_explains_html_captive_portal_and_http_statuses() {
+        let html = decode_response(200, "<!DOCTYPE html><html><body>Campus Login</body></html>")
+            .unwrap_err()
+            .render();
+        assert!(
+            html.contains("收到网页") && html.contains("校园网"),
+            "{html}"
+        );
+
+        let proxy_auth = decode_response(407, "").unwrap_err().render();
+        assert!(proxy_auth.contains("代理需要身份认证"), "{proxy_auth}");
+
+        let forbidden = decode_response(403, "Forbidden").unwrap_err().render();
+        assert!(
+            forbidden.contains("403") && forbidden.contains("节点"),
+            "{forbidden}"
+        );
+
+        let gateway = decode_response(502, "Bad Gateway").unwrap_err().render();
+        assert!(
+            gateway.contains("502") && gateway.contains("繁忙或维护"),
+            "{gateway}"
+        );
+
+        let raw = "HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}";
+        assert_eq!(
+            parse_http_response_with_headers(raw),
+            Some((200, "{\"ok\":true}"))
+        );
+        let raw = "HTTP/1.1 200 OK\r\n\r\nHTTP/2 401\r\n\r\n{}";
+        assert_eq!(parse_http_response_with_headers(raw), Some((401, "{}")));
     }
 
     #[test]
@@ -1064,5 +1337,242 @@ mod tests {
         let saved: Session = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(saved.refresh_token, "refresh-2");
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_download_validates_resume_and_final_cancellation() {
+        use winhttp::StreamOutcome;
+        let path = temp_session_file();
+        for (range, cancel) in [
+            ("bytes 1-4/5", false),
+            ("bytes 2-4/5", false),
+            ("bytes 2-4/5", true),
+        ] {
+            std::fs::write(&path, b"he").unwrap();
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let base = serve_once(
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: {range}\r\nContent-Length: 3\r\nConnection: close\r\n\r\nllo"
+                ),
+                seen.clone(),
+            );
+            let mut completed = false;
+            let outcome = winhttp::download_to_file(
+                &format!("{base}/data"),
+                &path,
+                1024,
+                10,
+                "test",
+                "测试",
+                |n, total| {
+                    if n == 5 && total == 5 {
+                        if completed && cancel {
+                            return false;
+                        }
+                        completed = true;
+                    }
+                    true
+                },
+            );
+            assert!(
+                seen.lock()
+                    .unwrap()
+                    .to_lowercase()
+                    .contains("range: bytes=2-")
+            );
+            if range.starts_with("bytes 1") {
+                assert!(outcome.is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), b"he");
+            } else {
+                assert!(completed);
+                assert!(matches!(
+                    (cancel, outcome.unwrap()),
+                    (false, StreamOutcome::Done) | (true, StreamOutcome::Cancelled)
+                ));
+                assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winhttp_fallback_handles_post_get_errors_redirects_and_truncation() {
+        // 1. POST /auth/send-code -> 204 No Content
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let base = serve_once(
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            seen.clone(),
+        );
+        let reply = api_via_winhttp(
+            &base,
+            "/auth/send-code",
+            &Request::Post(json!({"email": "a@b.c"})),
+            network::Route::Direct,
+        )
+        .unwrap();
+        assert!(confirm_code_sent(reply).is_ok());
+        let request = seen.lock().unwrap().clone();
+        assert!(request.starts_with("POST /auth/send-code "), "{request}");
+        assert!(request.contains("\"email\":\"a@b.c\""), "{request}");
+
+        // 2. GET + Bearer token -> 401 错误码映射
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let body = r#"{"error":{"code":"INVALID_CREDENTIALS","message":"bad"}}"#;
+        let base = serve_once(
+            format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+            seen.clone(),
+        );
+        let failure = api_via_winhttp(
+            &base,
+            "/sync/account",
+            &Request::Get("secret-token"),
+            network::Route::Direct,
+        )
+        .unwrap_err();
+        assert_eq!(failure.code, "INVALID_CREDENTIALS");
+        let request = seen.lock().unwrap().clone();
+        assert!(
+            request.contains("Authorization: Bearer secret-token"),
+            "{request}"
+        );
+
+        // 3. 302 重定向不得自动跟随（避免跨站泄露令牌）
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let base = serve_once(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            seen,
+        );
+        assert!(
+            api_via_winhttp(
+                &base,
+                "/sync/account",
+                &Request::Get("secret-token"),
+                network::Route::Direct,
+            )
+            .is_err()
+        );
+
+        // 4. 截断响应必须被拒绝
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 120\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+        });
+        assert!(
+            api_via_winhttp(
+                &base,
+                "/sync/account",
+                &Request::Get("test"),
+                network::Route::Direct,
+            )
+            .is_err()
+        );
+        server.join().unwrap();
+
+        // 5. WinHTTP 原生 GET、HEAD、multipart 上传与流式文件下载端到端验证
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let base = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".into(),
+            seen,
+        );
+        let got = winhttp::fetch_get(
+            &format!("{base}/data"),
+            1024,
+            10,
+            "E7-Loom/test",
+            false,
+            "测试",
+        )
+        .unwrap();
+        assert_eq!(got, b"hello");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let base = serve_once(
+            "HTTP/1.1 302 Found\r\nLocation: https://github.com/demo/releases/tag/v0.2.2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            seen,
+        );
+        let loc =
+            winhttp::head_location(&format!("{base}/latest"), 10, "E7-Loom/test", "测试").unwrap();
+        assert_eq!(
+            loc.as_deref(),
+            Some("https://github.com/demo/releases/tag/v0.2.2")
+        );
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let base = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}".into(),
+            seen.clone(),
+        );
+        let uploaded = winhttp::post_multipart(
+            &format!("{base}/upload"),
+            &[("client_version", "0.2.1".into())],
+            "file",
+            "capture.pcap",
+            "application/vnd.tcpdump.pcap",
+            b"PCAPDATA",
+            1024,
+            10,
+            "测试解析",
+        )
+        .unwrap();
+        assert_eq!(uploaded, br#"{"ok":true}"#);
+        let req = seen.lock().unwrap().clone();
+        assert!(req.contains("multipart/form-data; boundary="), "{req}");
+        assert!(req.contains("PCAPDATA"), "{req}");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let base = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nINSTALLER".into(),
+            seen,
+        );
+        let dest = temp_session_file();
+        let mut last_seen = (0u64, 0u64);
+        let stream = winhttp::download_to_file(
+            &format!("{base}/setup.exe"),
+            &dest,
+            1024,
+            10,
+            "E7-Loom/test",
+            "测试下载",
+            |done, total| {
+                last_seen = (done, total);
+                true
+            },
+        )
+        .unwrap();
+        assert!(matches!(stream, winhttp::StreamOutcome::Done));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"INSTALLER");
+        assert_eq!(last_seen, (9, 9));
+        let _ = std::fs::remove_file(&dest);
+
+        // 6. 复杂 WinHTTP 错误建议覆盖
+        assert!(
+            winhttp::describe_winhttp_error(12037, &network::Route::Direct, true, "百里云端")
+                .contains("系统日期与时间")
+        );
+        assert!(
+            winhttp::describe_winhttp_error(
+                12029,
+                &network::Route::Windows("127.0.0.1:7890".into()),
+                true,
+                "百里云端"
+            )
+            .contains("代理软件")
+        );
+        assert!(
+            winhttp::describe_winhttp_error(12015, &network::Route::Environment, true, "百里云端")
+                .contains("代理需要身份认证")
+        );
     }
 }

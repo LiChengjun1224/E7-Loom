@@ -3874,6 +3874,11 @@
         "set_att": 9.6
       }
     },
+    "c5019": {
+      "role": "assassin",
+      "element": "ice",
+      "sets": {}
+    },
     "c5024": {
       "role": "ranger",
       "element": "fire",
@@ -14110,6 +14115,29 @@
         "name": "攻击辅",
         "sets": "攻击",
         "stats": [3345, 15256, 1346, 238, null, null, null, null]
+      }
+    ],
+    "c5019": [
+      {
+        "source": "社区参考",
+        "rank": 0,
+        "name": "速血核爆",
+        "sets": "速度＋生命",
+        "stats": [2800, 25000, 1000, 230, 50, 265, null, null]
+      },
+      {
+        "source": "社区参考",
+        "rank": 0,
+        "name": "速穿核爆",
+        "sets": "速度＋穿透",
+        "stats": [2900, 25000, 950, 235, 50, 265, null, null]
+      },
+      {
+        "source": "社区参考",
+        "rank": 0,
+        "name": "吸血穿",
+        "sets": "吸血＋穿透",
+        "stats": [2700, 25000, 1050, 195, 50, 265, null, null]
       }
     ],
     "c5024": [

@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const SOURCE: &str = "https://e7bot.top/api/client/account-heroes";
 const SECONDARY: &str = "https://raw.githubusercontent.com/fribbels/Fribbels-Epic-7-Optimizer/main/data/cache/herodata.json";
-pub(super) const UPDATED: &str = "2026-12-10";
+pub(super) const UPDATED: &str = "2026-12-30";
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const WEEK: u64 = 7 * 24 * 60 * 60;
 const EXCLUDED_IDS: [&str; 2] = ["m0063", "m0171"];
@@ -50,10 +50,64 @@ pub struct Hero {
     #[serde(skip)]
     pub avoid_sets: Vec<String>,
     #[serde(skip)]
-    pub(super) growth: Stats,
+    pub(crate) growth: Stats,
     /// 官方字段仅为职业、属性。这里单独记录配装建议所用的公开样本。
     #[serde(default)]
     pub evidence: String,
+    /// 未正式上线的前瞻角色标记（来自 `assets/hero-beta.json`），正式库包含同名或同 ID 角色时自动退位。
+    #[serde(default)]
+    pub beta: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct BetaHero {
+    pub id: String,
+    #[serde(default)]
+    pub family: String,
+    pub name: String,
+    pub english: String,
+    pub stars: u8,
+    pub role: String,
+    pub element: String,
+    pub zodiac: String,
+    #[serde(default)]
+    pub imprints: Value,
+    pub base: Stats,
+    #[serde(default)]
+    pub passive: Stats,
+    pub scaling: String,
+    pub crit: bool,
+    pub positioning: Option<Style>,
+    #[serde(default)]
+    pub crit_need: bool,
+    #[serde(default)]
+    pub crit_damage_only: bool,
+    #[serde(default)]
+    pub gear_sets: Vec<String>,
+    #[serde(default)]
+    pub avoid_sets: Vec<String>,
+    #[serde(default)]
+    pub growth: Stats,
+    #[serde(default)]
+    pub evidence: String,
+    #[serde(default)]
+    pub builds: Vec<RankedBuild>,
+    pub skills: [skills::Skill; 3],
+}
+
+pub(crate) fn beta_entries() -> &'static [BetaHero] {
+    static ENTRIES: OnceLock<Vec<BetaHero>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../../assets/hero-beta.json"))
+            .expect("embedded beta heroes")
+    })
+}
+
+pub(crate) fn beta_stars(id: &str) -> Option<u8> {
+    beta_entries()
+        .iter()
+        .find(|entry| entry.id == id)
+        .map(|entry| entry.stars)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -290,6 +344,7 @@ fn primary(bytes: &[u8], date: &str) -> Result<Catalog, String> {
             avoid_sets: Vec::new(),
             growth: [0.; 9],
             evidence: String::new(),
+            beta: false,
         };
         if !hero.valid() || info["code"] != *id || !panel["permanentPassive"].is_object() {
             return Err(format!("英雄记录异常 {id}"));
@@ -370,6 +425,7 @@ impl Catalog {
                 avoid_sets: Vec::new(),
                 growth: [0.; 9],
                 evidence: String::new(),
+                beta: false,
             };
             if !hero.valid() {
                 return Err(format!("补录数据异常 {id}"));
@@ -387,10 +443,53 @@ impl Catalog {
                 .iter()
                 .all(|(id, hero)| id == &hero.id && hero.valid())
             && old.heroes.iter().all(|(id, prior)| {
-                self.heroes
-                    .get(id)
-                    .is_some_and(|hero| prior.skills == 0 || hero.skills > 0)
+                prior.beta
+                    || self
+                        .heroes
+                        .get(id)
+                        .is_some_and(|hero| prior.skills == 0 || hero.skills > 0)
             })
+    }
+
+    fn apply_beta(&mut self) {
+        self.heroes.retain(|_, hero| !hero.beta);
+        for entry in beta_entries() {
+            if self.heroes.contains_key(&entry.id)
+                || self
+                    .heroes
+                    .values()
+                    .any(|hero| !hero.beta && hero.name == entry.name)
+            {
+                continue;
+            }
+            let hero = Hero {
+                id: entry.id.clone(),
+                instance: None,
+                name: entry.name.clone(),
+                english: entry.english.clone(),
+                role: entry.role.clone(),
+                element: entry.element.clone(),
+                zodiac: entry.zodiac.clone(),
+                imprints: imprint::Imprints::read(&entry.imprints),
+                base: entry.base,
+                passive: entry.passive,
+                scaling: entry.scaling.clone(),
+                skills: entry.skills.len(),
+                mechanics: Vec::new(),
+                crit: entry.crit,
+                positioning: entry.positioning,
+                crit_need: entry.crit && entry.crit_need,
+                crit_damage_only: entry.crit && entry.crit_need && entry.crit_damage_only,
+                gear_sets: entry.gear_sets.clone(),
+                avoid_sets: entry.avoid_sets.clone(),
+                growth: entry.growth,
+                evidence: entry.evidence.clone(),
+                beta: true,
+            };
+            if hero.valid() {
+                self.heroes.insert(entry.id.clone(), hero);
+            }
+        }
     }
 
     /// STOVE 角色表和配装建议按 ID 关联；没有的新英雄仍用资料库与技能回退。
@@ -483,6 +582,18 @@ impl Catalog {
                     groups.insert(id.clone(), group);
                 }
             }
+            for entry in beta_entries() {
+                let group = if entry.family.is_empty() {
+                    entry.id.clone()
+                } else {
+                    entry.family.clone()
+                };
+                stars
+                    .entry(group.clone())
+                    .and_modify(|cur: &mut u8| *cur = (*cur).max(entry.stars))
+                    .or_insert(entry.stars);
+                groups.insert(entry.id.clone(), group);
+            }
             (groups, stars)
         });
         let group = groups.get(hero_id).map_or(hero_id, String::as_str);
@@ -516,6 +627,7 @@ impl Catalog {
         for hero in catalog.heroes.values_mut() {
             specialty::apply_base_bonuses(hero);
         }
+        catalog.apply_beta();
         Ok(catalog)
     }
 
@@ -547,6 +659,7 @@ impl Catalog {
         }
         active.apply_recommendations();
         active.localize();
+        active.apply_beta();
         Ok(active)
     }
 
@@ -616,6 +729,7 @@ impl Catalog {
         for hero in next.heroes.values_mut() {
             specialty::apply_base_bonuses(hero);
         }
+        next.apply_beta();
         next.checked = attempted;
         let message = if !issues.is_empty() {
             issues.join(" · ")
@@ -656,7 +770,7 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
             super::capture::curl_command()?
         };
         route.configure(&mut command);
-        let mut child = command
+        let mut child = match command
             .args([
                 "-fsS",
                 "--proto",
@@ -673,33 +787,80 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .map_err(|_| "系统 curl 不可用")?;
+        {
+            Ok(child) => child,
+            Err(_) => {
+                #[cfg(windows)]
+                {
+                    return super::cloud::winhttp::fetch_get(
+                        url,
+                        MAX_FETCH_BYTES,
+                        18,
+                        "E7-Loom/0.2",
+                        false,
+                        "图鉴数据源",
+                    );
+                }
+                #[cfg(not(windows))]
+                return Err("系统 curl 不可用，请检查系统环境".into());
+            }
+        };
         let mut bytes = Vec::new();
         if let Some(out) = child.stdout.take() {
             out.take(MAX_FETCH_BYTES + 1)
                 .read_to_end(&mut bytes)
-                .map_err(|_| "读取网络响应失败")?;
+                .map_err(|_| "读取图鉴网络响应失败，请稍后重试")?;
         }
-        let status = child.wait().map_err(|_| "网络不可用或请求超时")?;
+        let status = child.wait().map_err(|_| "图鉴请求异常中断，请稍后重试")?;
         if !status.success() {
             let code = status.code();
-            if !skip_revoke && code == Some(35) && super::capture::can_retry_without_revoke() {
+            #[cfg(windows)]
+            if matches!(code, Some(2 | 4 | 43 | 48)) {
+                return super::cloud::winhttp::fetch_get(
+                    url,
+                    MAX_FETCH_BYTES,
+                    18,
+                    "E7-Loom/0.2",
+                    false,
+                    "图鉴数据源",
+                );
+            }
+            if !skip_revoke
+                && matches!(code, Some(35 | 43 | 48))
+                && super::capture::can_retry_without_revoke()
+            {
                 skip_revoke = true;
                 continue;
             }
             if matches!(route, super::cloud::Route::Direct)
-                && matches!(code, Some(6 | 7 | 28 | 35))
+                && matches!(code, Some(6 | 7 | 28 | 35 | 56 | 60 | 77))
                 && let Some(proxy) = super::cloud::proxy_for_url(url)
             {
                 route = proxy;
                 skip_revoke = false;
                 continue;
             }
+            #[cfg(windows)]
+            if matches!(code, Some(35 | 60 | 77)) {
+                return super::cloud::winhttp::fetch_get(
+                    url,
+                    MAX_FETCH_BYTES,
+                    18,
+                    "E7-Loom/0.2",
+                    false,
+                    "图鉴数据源",
+                );
+            }
             if !skip_revoke && code == Some(28) && super::capture::can_retry_without_revoke() {
                 skip_revoke = true;
                 continue;
             }
-            return Err("网络不可用或请求超时".into());
+            return Err(super::cloud::describe_curl_error(
+                code,
+                &route,
+                bytes.is_empty(),
+                "图鉴数据源",
+            ));
         }
         if bytes.len() as u64 > MAX_FETCH_BYTES {
             return Err("数据体积超过 4 MiB 上限".into());
@@ -869,7 +1030,8 @@ mod tests {
         let source: Value =
             serde_json::from_str(include_str!("../../../../assets/hero-sources.json")).unwrap();
         let heroes = source["heroes"].as_object().unwrap();
-        assert_eq!(heroes.len(), catalog.heroes.len());
+        let official_count = catalog.heroes.values().filter(|hero| !hero.beta).count();
+        assert_eq!(heroes.len(), official_count);
         for (id, row) in heroes {
             let hero = &catalog.heroes[id];
             assert_eq!(row["role"], hero.role, "{id}");
@@ -938,11 +1100,12 @@ mod tests {
         }
         let missing: Vec<_> = catalog
             .heroes
-            .keys()
-            .map(String::as_str)
-            .filter(|key| !matched.contains(key))
+            .values()
+            .filter(|hero| !hero.beta && !matched.contains(hero.id.as_str()))
+            .map(|hero| hero.id.as_str())
             .collect();
-        assert_eq!(missing, ["c1005"]);
+        // c1005 与刚实装的 c5019 尚未收录于上游 Fribbels hero-supplement.json.gz。
+        assert_eq!(missing, ["c1005", "c5019"]);
     }
 
     #[test]
@@ -1007,8 +1170,9 @@ mod tests {
     #[test]
     fn embedded_roster_has_skills_and_rejects_regression() {
         let catalog = Catalog::embedded().unwrap();
-        assert_eq!(catalog.complete(), 395);
-        assert_eq!(catalog.heroes.len(), 395);
+        let beta_count = beta_entries().len();
+        assert_eq!(catalog.complete(), 396 + beta_count);
+        assert_eq!(catalog.heroes.len(), 396 + beta_count);
         assert!(
             EXCLUDED_IDS
                 .iter()
@@ -1021,6 +1185,34 @@ mod tests {
                 .all(|hero| !hero.name.chars().any(|ch| ch.is_ascii_alphabetic()))
         );
         assert_eq!(catalog.heroes["c1140"].english, "ae-NINGNING");
+        assert!(!catalog.heroes.contains_key("beta1019"));
+        let ravi = &catalog.heroes["c5019"];
+        assert!(!ravi.beta);
+        assert_eq!(ravi.name, "青血演舞萝菲");
+        assert_eq!(ravi.english, "Azure Blood Ravi");
+        assert_eq!(ravi.role, "assassin");
+        assert_eq!(ravi.element, "ice");
+        assert_eq!(ravi.zodiac, "scorpion");
+        assert_eq!(ravi.base, [1228., 6266., 473., 113., 23., 150., 0., 0., 3.]);
+        assert_eq!(battle::stars(ravi), 5);
+        assert_eq!(catalog.hero_sort_key("c5019").1, "c1019");
+        let team_sss = ravi
+            .imprints
+            .get(ImprintChoice {
+                team: true,
+                grade: 7,
+            })
+            .unwrap();
+        assert_eq!(team_sss.description(), "攻击 +12%");
+        assert_eq!(team_sss.slots, 1234);
+        let self_sss = ravi
+            .imprints
+            .get(ImprintChoice {
+                team: false,
+                grade: 7,
+            })
+            .unwrap();
+        assert_eq!(self_sss.description(), "生命 +21%");
         let mut legacy = catalog.clone();
         let mut removed = legacy.heroes["c5002"].clone();
         removed.id = "m0171".into();

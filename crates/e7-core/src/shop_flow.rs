@@ -104,14 +104,7 @@ pub struct ShopFlow {
 impl ShopFlow {
     pub fn new(config: &BotConfig) -> Self {
         let stop = &config.stop_conditions;
-        let cost = config.profile.refresh_cost_skystones.max(1);
-        let max_refreshes = stop.max_refreshes.unwrap_or_else(|| {
-            stop.max_skystones
-                .and_then(|stones| stones.checked_div(cost))
-                .map_or(DEFAULT_REFRESH_CAP, |allowed| {
-                    allowed.max(DEFAULT_REFRESH_CAP)
-                })
-        });
+        let max_refreshes = stop.refresh_budget(config.profile.refresh_cost_skystones);
         let max_cycles = max_refreshes.saturating_mul(2).max(MAX_CYCLES);
         Self {
             pending_purchase: None,

@@ -167,7 +167,7 @@ pub(super) fn condition(
     output: String,
 ) -> Element<'static, Message> {
     let label = label.split(['·', '（']).next().unwrap().trim();
-    let pair = if label == "目标护盾" {
+    let pair = if matches!(edit, Edit::TargetShield) {
         ["无", "有"]
     } else {
         ["否", "是"]

@@ -193,6 +193,7 @@ impl ShopBotApp {
                 let mut updated = None;
                 let (saved, message) = if matches!(command, Command::Install) {
                     plan.role = PlanRole::Primary;
+                    plan.borrow_locked = state.borrow_lock_on_install;
                     let mut next = (*inventory).clone();
                     if let Err(error) = next.install_plan(&hero, &plan) {
                         state.notify(Notice::Failure, error);
@@ -363,6 +364,43 @@ impl ShopBotApp {
                 state.library.invalidate_matches();
                 state.library.prune_motion(Instant::now());
                 state.notify(Notice::Success, note);
+                Task::none()
+            }
+            Command::TogglePlanBorrowLock(index) => {
+                let Some(active) = state.library.active.as_ref() else {
+                    state.notify(Notice::Warning, "当前数据源未入库，无法设置锁定");
+                    return Task::none();
+                };
+                if active
+                    .plans
+                    .get(index)
+                    .is_none_or(|p| p.role != PlanRole::Primary)
+                {
+                    return Task::none();
+                }
+                let key = active.entry.key.clone();
+                let expected_digest = active.plans_digest.clone();
+                let mut saved = active.plans.clone();
+                let locked = !saved[index].borrow_locked;
+                saved[index].borrow_locked = locked;
+                if let Err(error) =
+                    vault::write_saved_checked(&dir, &key, expected_digest.as_deref(), &saved)
+                {
+                    state.notify(Notice::Failure, error);
+                    return Task::none();
+                }
+                if let Some(active) = state.library.active.as_mut() {
+                    Arc::make_mut(active).activate(&dir, catalog.as_ref(), saved);
+                }
+                state.invalidate();
+                state.notify(
+                    Notice::Success,
+                    if locked {
+                        "已锁定：该主配装的 6 件装备不会被借装"
+                    } else {
+                        "已解除锁定：该主配装的装备可被借装"
+                    },
+                );
                 Task::none()
             }
             Command::ReapplyPrimary(index) => {

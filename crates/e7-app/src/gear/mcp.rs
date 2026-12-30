@@ -128,7 +128,7 @@ pub fn recommendation(
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or("尚无 Agent 推荐")?;
     let hero = catalog.heroes.get(&message.hero).ok_or("英雄资料已更新")?;
-    let plans = solve(inventory, hero, &message.goal)?;
+    let plans = solve_single(inventory, hero, &message.goal)?;
     let plan = plans.get(message.selected).ok_or("方案已失效")?;
     if !is_shared(inventory) || token(inventory, hero, &message.goal, plan)? != message.token {
         return Err("推荐与当前装备档不符，请让 Agent 重新配装".into());
@@ -141,12 +141,12 @@ fn tools() -> Value {
     let numbers = |kind: &str| json!({"type":"array","minItems":8,"maxItems":9,"items":{"type":kind,"minimum":0}});
     let goal = json!({
         "type":"object","additionalProperties":false,
-        "description":"数组顺序为攻击、生命、防御、速度、暴击、暴伤、命中、抗性、夹攻率。百分比按百分数。兼容省略末项的旧版数组。只传需要更改的条件。",
+        "description":"数组顺序为攻击、生命、防御、速度、暴击、暴伤、效命、效抗、夹攻率。百分比按百分数。兼容省略末项的旧版数组。只传需要更改的条件。",
         "properties":{
             "style":{"enum":Style::ALL},
             "damage_skill":{"enum":[1,2,3],"description":"只接受面板和技能校验通过的导出记录"},
             "target_defense":{"type":"integer","minimum":0,"maximum":9999},
-            "battle":{"type":"object","description":"使用离线技能库需 template=true；hit=0 命中期望、1 暴击、2 普通、3 强击、4 闪避；reduction 为敌方百分比减伤","properties":{"template":{"type":"boolean"},"hit":{"type":"integer","minimum":0,"maximum":4},"pen_resist":{"type":"integer","minimum":0,"maximum":100},"base":{"type":"boolean"},"soulburn":{"type":"boolean"},"reduction":{"type":"integer","minimum":0,"maximum":100},"flags":{"type":"integer","minimum":0,"maximum":4095}}},
+            "battle":{"type":"object","description":"使用离线技能库需 template=true；hit=0 命中期望、1 暴击、2 普通、3 强击、4 回避；reduction 为敌方伤害降低百分比","properties":{"template":{"type":"boolean"},"hit":{"type":"integer","minimum":0,"maximum":4},"pen_resist":{"type":"integer","minimum":0,"maximum":100},"base":{"type":"boolean"},"soulburn":{"type":"boolean"},"reduction":{"type":"integer","minimum":0,"maximum":100},"flags":{"type":"integer","minimum":0,"maximum":4095}}},
             "minimum":numbers("integer"),
             "maximum":{"type":"array","minItems":8,"maxItems":9,"items":{"type":["integer","null"],"minimum":0},"description":format!("显式填写才按含溢出的合计值筛选；留空不设固定上限，暴击率、暴伤、夹攻率超过 {rate}%、{damage}%、{DUAL_CAP}% 的部分越多，有效分折减越多。stats 按生效上限封顶，overflow 单列溢出百分点。")},
             "weights":{"type":"array","minItems":8,"maxItems":9,"items":{"type":"integer","minimum":0,"maximum":10}},
@@ -312,7 +312,7 @@ impl Server {
                     serde_json::from_value(args.get("goal").cloned().unwrap_or_else(|| json!({})))
                         .map_err(|error| error.to_string())?;
                 validate_ui_goal(&goal)?;
-                let plans = solve(&inventory, hero, &goal)?;
+                let plans = solve_single(&inventory, hero, &goal)?;
                 let record = Worn::for_hero(&inventory.worn, hero);
                 self.candidates.clear();
                 let mut results = Vec::new();
@@ -347,7 +347,7 @@ impl Server {
                     .find(|candidate| args["token"] == candidate.token)
                     .ok_or("候选编号无效，请重新求解")?;
                 let hero = catalog.heroes.get(&choice.hero).ok_or("英雄数据已更新")?;
-                let plans = solve(&inventory, hero, &choice.goal)?;
+                let plans = solve_single(&inventory, hero, &choice.goal)?;
                 let plan = plans.get(choice.selected).ok_or("候选已过期")?;
                 if token(&inventory, hero, &choice.goal, plan)? != choice.token {
                     return Err("当前装备已改变，请重新求解".into());

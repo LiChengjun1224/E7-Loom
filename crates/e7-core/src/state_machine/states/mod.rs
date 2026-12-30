@@ -19,7 +19,7 @@ use std::sync::Arc;
 use super::{State, StateId, context::RunnerContext};
 use crate::detection::Detection;
 use crate::item::ItemKind;
-use crate::ports::ActionOutcome;
+use crate::ports::{ActionOutcome, Detector};
 use crate::shop_flow::{
     PURCHASE_SETTLE_MS, PURCHASE_VERIFY_MS, PendingPurchase, PendingRefresh, REFRESH_RETRY_MS,
     REFRESH_VERIFY_MS, same_row,
@@ -111,20 +111,44 @@ fn icon_only(hit: &Detection) -> bool {
     hit.decision == crate::detection::Decision::Probable && hit.buy_point().is_none()
 }
 
-fn pending_item_visible(ctx: &mut RunnerContext, pending: PendingPurchase) -> bool {
+// 颜色快扫命中另一行时会跳过模板搜索。点击前和购买后都不能据此判定目标消失。
+fn scan_for_row(
+    detector: &mut dyn Detector,
+    image: &RgbImage,
+    kind: ItemKind,
+    y: u32,
+) -> Arc<ScanOutcome> {
+    let mut scan = detector.scan_shared(image);
+    if !scan.is_invalid_frame()
+        && !scan.detections.is_empty()
+        && !scan
+            .confirmed()
+            .any(|d| d.item_kind == kind && same_row(d.y, y))
+    {
+        detector.complete_scan(image, Arc::make_mut(&mut scan));
+    }
+    scan
+}
+
+// None 表示没有可靠证据，既不能计作成交，也不能回到入口重试。
+fn pending_item_visible(ctx: &mut RunnerContext, pending: PendingPurchase) -> Option<bool> {
     let consecutive = std::mem::take(&mut ctx.verifying_icon_only);
-    let Some(image) = &ctx.last_image else {
-        return true;
-    };
-    let scan = ctx.detector.scan_shared(image);
+    let image = ctx.last_image.as_ref()?;
+    let scan = scan_for_row(
+        ctx.detector.as_mut(),
+        image,
+        pending.item_kind,
+        pending.entry_y,
+    );
     let signals = ctx.detector.page_signals(image);
     if scan.is_invalid_frame()
+        || (!scan.reliable_empty && scan.detections.is_empty())
         || signals.screen == Some(false)
         || signals.obtained == Some(true)
         || signals.rows_ready == Some(false)
         || signals.anchor == Some(false)
     {
-        return true;
+        return None;
     }
     let mut residual = false;
     for hit in scan
@@ -133,12 +157,12 @@ fn pending_item_visible(ctx: &mut RunnerContext, pending: PendingPurchase) -> bo
         .filter(|hit| same_pending_item(hit, pending))
     {
         if !icon_only(hit) {
-            return true;
+            return Some(true);
         }
         residual = true;
     }
     if !residual {
-        return false;
+        return Some(false);
     }
     // 只有确认过购买、货架就绪且原按钮连续两帧显示售罄，才接受残留图标。
     if !pending.confirmed
@@ -147,10 +171,10 @@ fn pending_item_visible(ctx: &mut RunnerContext, pending: PendingPurchase) -> bo
             .buy_y
             .is_some_and(|y| ctx.detector.sold_at(image, y))
     {
-        return true;
+        return None;
     }
     ctx.verifying_icon_only = !consecutive;
-    !consecutive
+    consecutive.then_some(false)
 }
 
 fn shelf_changed(ctx: &RunnerContext, image: &RgbImage) -> bool {
@@ -578,7 +602,10 @@ impl State for PurchasingState {
                 if !shop_still_visible(ctx) {
                     return poll_page(ctx);
                 }
-                scan = ctx.detector.scan_shared(image);
+                scan = scan_for_row(ctx.detector.as_mut(), image, stored.item_kind, stored.y);
+                if scan.is_invalid_frame() {
+                    return poll_page(ctx);
+                }
                 scan.confirmed()
                     .filter(|detection| {
                         detection.item_kind == stored.item_kind && same_row(detection.y, stored.y)
@@ -762,6 +789,11 @@ impl State for ConfirmingPurchaseState {
         }
 
         let before_hash = ctx.frame_hash_now();
+        // 弹窗稳定、商品校验和帧哈希都可能跨过截止时间。
+        if ctx.now_ms() >= dialog_deadline {
+            log::warn!("[状态机] 购买弹窗校验已超时，取消");
+            return Some(StateId::CancelingPurchase);
+        }
         let outcome = {
             let Some(image) = ctx.last_image.as_ref() else {
                 return Some(StateId::CancelingPurchase);
@@ -844,12 +876,10 @@ impl State for VerifyingPurchaseState {
             return Some(StateId::VerifyingPurchase);
         }
 
-        let completed = {
-            let Some(image) = ctx.last_image.as_ref() else {
-                return Some(StateId::VerifyingPurchase);
-            };
-            ctx.actions.purchase_completed(image)
-        };
+        let completed = ctx
+            .last_image
+            .as_ref()
+            .is_some_and(|image| ctx.actions.purchase_completed(image));
         if !completed {
             ctx.verifying_icon_only = false;
             if ctx.now_ms() >= ctx.flow.purchase_verify_deadline_ms {
@@ -878,10 +908,13 @@ impl State for VerifyingPurchaseState {
             return Some(StateId::Detecting);
         }
 
-        if ctx.last_image.is_none() {
-            return Some(StateId::VerifyingPurchase);
+        let visible = pending_item_visible(ctx, pending);
+        // 慢抓帧或补扫可能跨过硬截止时间，过期结果不能记账或触发重试。
+        if ctx.now_ms() >= ctx.flow.purchase_verify_deadline_ms {
+            ctx.stop_with("purchase_unverified_disappearance");
+            return Some(StateId::Idle);
         }
-        if !pending_item_visible(ctx, pending) {
+        if visible == Some(false) {
             ctx.complete_purchase(pending.item_kind);
             log::info!(
                 "[状态机] 购买验证成功: {} 已从原行消失",
@@ -890,7 +923,7 @@ impl State for VerifyingPurchaseState {
             return Some(StateId::Detecting);
         }
 
-        if !pending.confirmed {
+        if !pending.confirmed && visible == Some(true) {
             // 没点过确认、但物品仍在：本次入口点击没有形成购买，回到检测重试。
             log::debug!("[状态机] 购买入口未形成购买，重新选择目标");
             ctx.flow.pending_purchase = None;
@@ -900,11 +933,6 @@ impl State for VerifyingPurchaseState {
             return Some(StateId::Detecting);
         }
 
-        if ctx.now_ms() >= ctx.flow.purchase_verify_deadline_ms {
-            // 已确认、但物品仍然在：不能把这次购买算成功，也不能重复点确认。
-            ctx.stop_with("purchase_unverified_disappearance");
-            return Some(StateId::Idle);
-        }
         Some(StateId::VerifyingPurchase)
     }
 
@@ -978,7 +1006,7 @@ impl State for RefreshingState {
             log::info!("[状态机] 准备刷新商店 (已验证 {} 次)", ctx.stats.refreshes);
             ctx.remember_shelf();
             ctx.begin_operation();
-            ctx.flow.pending_refresh = Some(PendingRefresh { confirmed: false });
+            // 准备刷新不代表点击已送达。只有入口派发成功后才能认领随后的确认弹窗。
             ctx.flow.refresh_entry_attempts = 0;
             ctx.flow.refresh_intents = ctx.flow.refresh_intents.saturating_add(1);
             ctx.flow.refresh_deadline_ms = ctx.now_ms().saturating_add(REFRESH_VERIFY_MS);
@@ -989,12 +1017,23 @@ impl State for RefreshingState {
     }
 
     fn execute(&mut self, ctx: &mut RunnerContext) -> Option<StateId> {
-        if !shop_still_visible(ctx) {
-            // 只在本轮确实发过入口点击时接回迟到的弹窗，不能接管用户已打开的弹窗。
-            if ctx.flow.refresh_entry_attempts > 0 && ctx.now_ms() < ctx.flow.refresh_deadline_ms {
+        let dialog = !ctx.config.fake_mode
+            && ctx.last_image.as_ref().is_some_and(|image| {
+                ctx.actions.refresh_dialog_open(image) || ctx.actions.purchase_dialog_open(image)
+            });
+        if dialog || !shop_still_visible(ctx) {
+            if ctx.flow.pending_refresh.is_some() && ctx.now_ms() < ctx.flow.refresh_deadline_ms {
                 return Some(StateId::ConfirmingRefresh);
             }
-            ctx.stop_with("page_observation_timeout");
+            ctx.stop_with(if dialog {
+                "unowned_confirmation_denied"
+            } else {
+                "page_observation_timeout"
+            });
+            return Some(StateId::Idle);
+        }
+        if ctx.now_ms() >= ctx.flow.refresh_deadline_ms {
+            ctx.stop_with("refresh_dialog_unverified");
             return Some(StateId::Idle);
         }
         if ctx.flow.refresh_cap_reached(&ctx.stats) {
@@ -1026,6 +1065,7 @@ impl State for RefreshingState {
 
         match outcome {
             ActionOutcome::Succeeded => {
+                ctx.flow.pending_refresh = Some(PendingRefresh { confirmed: false });
                 // 第一次入口点击成功后，给弹窗 400ms 出现时间；
                 // 超时才允许第二次入口点击（Android 版的重试间隔）。
                 ctx.flow.refresh_retry_at_ms = ctx.now_ms().saturating_add(REFRESH_RETRY_MS);
@@ -1040,15 +1080,18 @@ impl State for RefreshingState {
                 ctx.stop_with("effect_outcome_unknown");
                 Some(StateId::Idle)
             }
-            _ => {
+            ActionOutcome::Rejected if !ctx.flow.refresh_retry_exhausted() => {
+                ctx.flow.refresh_retry_at_ms = ctx.now_ms().saturating_add(REFRESH_RETRY_MS);
+                Some(StateId::Refreshing)
+            }
+            // 首次点击成功，重试被拒绝：只等第一次派发的弹窗，不能再点入口。
+            ActionOutcome::Rejected if ctx.flow.pending_refresh.is_some() => {
+                Some(StateId::ConfirmingRefresh)
+            }
+            ActionOutcome::Rejected | ActionOutcome::WindowChanged => {
                 ctx.record_refresh_failure("refresh_click_failed");
-                if ctx.flow.refresh_retry_exhausted() {
-                    begin_natural_wait(ctx);
-                    Some(StateId::WaitingRefreshComplete)
-                } else {
-                    ctx.flow.refresh_retry_at_ms = ctx.now_ms().saturating_add(REFRESH_RETRY_MS);
-                    Some(StateId::Refreshing)
-                }
+                ctx.stop_with("refresh_click_failed");
+                Some(StateId::Idle)
             }
         }
     }
@@ -1086,7 +1129,7 @@ impl State for ConfirmingRefreshState {
         };
         let ready = ctx.refresh_dialog_detector.check_ready(found);
 
-        if !ready {
+        if !ready || ctx.now_ms() >= ctx.flow.refresh_deadline_ms {
             // 文字尚未稳定或弹窗正在淡入时，不能把遮挡的货架当作入口点击失败。
             let dialog = found
                 || ctx
@@ -1112,6 +1155,10 @@ impl State for ConfirmingRefreshState {
         }
 
         let before_hash = ctx.frame_hash_now();
+        if ctx.now_ms() >= ctx.flow.refresh_deadline_ms {
+            ctx.stop_with("refresh_dialog_unverified");
+            return Some(StateId::Idle);
+        }
         let outcome = {
             let Some(image) = ctx.last_image.as_ref() else {
                 begin_natural_wait(ctx);

@@ -367,6 +367,10 @@ impl StateMachine {
     }
 
     fn is_stalled(&self, current_id: StateId, ctx: &RunnerContext) -> bool {
+        // 已派发的购买不能因慢抓帧被普通停滞重启抹掉；验证阶段有独立硬截止时间。
+        if current_id == StateId::VerifyingPurchase && ctx.flow.pending_purchase.is_some() {
+            return false;
+        }
         if ctx.state_entered_ms == 0 || is_stall_exempt(current_id) {
             return false;
         }

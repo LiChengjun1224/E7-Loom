@@ -40,6 +40,10 @@ impl StopConditions {
     }
 
     pub fn refresh_budget(&self, cost: u32) -> u32 {
+        // 异常配置不能把付费刷新视为免费，仍允许购买当前货架的商品。
+        if cost == 0 {
+            return 0;
+        }
         let skystone_cap = self
             .max_skystones
             .and_then(|stones| stones.checked_div(cost));
@@ -123,6 +127,7 @@ pub fn reason_label(reason: &str) -> &str {
         "scroll_verification_timeout" => "滚动后未确认到底",
         "scroll_failed" => "滚动输入失败",
         "dry_run_scroll" => "空跑到达滚动步骤，未发送输入",
+        "refresh_click_failed" => "未能点击刷新入口，请检查游戏窗口及按钮位置",
         "confirm_refresh_failed" => "刷新确认输入被拒绝，未重新点击入口",
         "refresh_dialog_unverified" => "刷新弹窗未通过提示语和按钮校验，未点击确认",
         "page_observation_timeout" => "长时间无法识别商店页面",

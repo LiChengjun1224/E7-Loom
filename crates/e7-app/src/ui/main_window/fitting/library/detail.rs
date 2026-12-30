@@ -11,17 +11,23 @@ impl ShopBotApp {
         let Some(data) = state.display_data(catalog) else {
             return (Space::new().into(), 0, 0);
         };
-        let (title, width, height) = match state.tab {
-            0 => ("英雄详情", 936, 616),
-            1 => ("装备详情", 358, 344),
-            2 => ("神器详情", 596, 464),
-            _ => ("配装详情", 920, 600),
-        };
         let Some(index) = state
             .selected
             .filter(|index| *index < data.counts()[state.tab])
         else {
             return (Space::new().into(), 0, 0);
+        };
+        let item = data
+            .inventory
+            .as_ref()
+            .filter(|_| state.tab == 1)
+            .and_then(|inv| inv.items.get(index));
+        let (title, width, height) = match state.tab {
+            0 => ("英雄详情", 936, 616),
+            1 if item.is_some_and(gear::Piece::can_recommend) => ("装备详情", 736, 442),
+            1 => ("装备详情", 336, 390),
+            2 => ("神器详情", 596, 464),
+            _ => ("配装详情", 920, 600),
         };
         let body = self.entry_detail(data, catalog, index);
         let panel = if state.tab == 0 {
@@ -33,12 +39,24 @@ impl ShopBotApp {
                 .into()
         } else {
             let gear = state.tab == 1;
-            let heading = row![
-                text(title).size(18).font(title_font()),
-                Space::new().width(Length::Fill),
-            ]
-            .spacing(8)
-            .align_y(Center);
+            let heading = row![text(title).size(18).font(title_font())]
+                .extend(item.map(|piece| {
+                    let (label, color) = if !piece.owner.is_empty() {
+                        ("已佩戴", epic::GREEN)
+                    } else if piece.stored {
+                        ("库存", epic::BLUE)
+                    } else {
+                        ("未佩戴", epic::MUTED)
+                    };
+                    container(text(label).size(11))
+                        .center_x(54)
+                        .center_y(20)
+                        .style(move |_| epic::pill_style(color))
+                        .into()
+                }))
+                .push(Space::new().width(Length::Fill))
+                .spacing(8)
+                .align_y(Center);
             container(
                 column![heading.push(close_button(ButtonKind::Ghost)), body]
                     .spacing(if gear { 8 } else { 12 })
@@ -119,6 +137,33 @@ impl ShopBotApp {
                         ButtonKind::Danger,
                     ));
             } else {
+                if !is_copy && can_delete {
+                    let locked = data.plans[index].borrow_locked;
+                    let kind = if locked {
+                        ButtonKind::Info
+                    } else {
+                        ButtonKind::Secondary
+                    };
+                    actions = actions.push(tip(
+                        button(
+                            row![
+                                batch_lock_icon(locked, 15),
+                                text(if locked { "已锁定" } else { "未锁定" }).size(12),
+                            ]
+                            .spacing(5)
+                            .align_y(Center),
+                        )
+                        .padding([7, 12])
+                        .on_press(message(Command::TogglePlanBorrowLock(index)))
+                        .style(move |_, status| epic::button_style(kind, status)),
+                        if locked {
+                            "已锁定：方案内的 6 件装备不会被借装（不影响批量配装组内互借）"
+                        } else {
+                            "未锁定：点击锁定，6 件装备不会被借装（不影响批量配装组内互借）"
+                        },
+                        tooltip::Position::Top,
+                    ));
+                }
                 if can_equip {
                     actions = actions.push(tip(
                         action_button(
@@ -186,11 +231,7 @@ impl ShopBotApp {
                     "切换此数据源去配装"
                 },
                 message(Command::UseCurrent),
-                if already_active {
-                    ButtonKind::Secondary
-                } else {
-                    ButtonKind::Primary
-                },
+                ButtonKind::Primary,
             );
             right = right.push(container(action).align_right(Length::Fill));
         }
@@ -252,6 +293,19 @@ fn hero_detail(
         true,
         |id, instance| Event::Library(Command::Instance(id, instance)),
     );
+    let status_pill = if hero.beta {
+        Some(pill("Beta", BETA_COLOR))
+    } else if inventory
+        .and_then(|inv| Worn::for_hero(&inv.worn, &hero))
+        .is_some_and(|w| w.stored)
+    {
+        Some(pill("库存", epic::BLUE))
+    } else if index >= data.heroes.len() {
+        Some(pill("未拥有", epic::MUTED))
+    } else {
+        // 已拥有状态默认隐藏，仅保留星级与非常态标识，避免挤压多号机按钮。
+        None
+    };
     let mut name_row = row![text(record.name).size(20).font(title_font())]
         .spacing(10)
         .align_y(Center);
@@ -259,23 +313,12 @@ fn hero_detail(
         name_row = name_row.push(buttons);
     }
     let identity = column![
-        hero_traits(&hero, 17, 4),
+        row![stars(gear::battle::stars(&hero), false)]
+            .extend(status_pill)
+            .spacing(7)
+            .align_y(Center),
         name_row,
-        row![
-            stars(gear::battle::stars(&hero), false),
-            if inventory
-                .and_then(|inv| Worn::for_hero(&inv.worn, &hero))
-                .is_some_and(|w| w.stored)
-            {
-                pill("库存", epic::BLUE)
-            } else if index < data.heroes.len() {
-                pill("已拥有", epic::GOLD)
-            } else {
-                pill("未拥有", epic::MUTED)
-            }
-        ]
-        .spacing(7)
-        .align_y(Center)
+        hero_traits(&hero, 17, 4),
     ]
     .spacing(5)
     .width(Length::FillPortion(4));
@@ -380,10 +423,7 @@ fn plan_detail(
     let mut imprint: Option<Imprint> = None;
     let mut resolved_goal: Option<Goal> = None;
     if let (Some(hero), Some(inventory)) = (hero, inventory) {
-        let goal = plan
-            .goal
-            .clone()
-            .unwrap_or_else(|| Plan::imported_goal(hero, inventory));
+        let goal = plan.saved_goal(hero, inventory);
         let resolved = goal.accessories.resolve(hero, Some(inventory)).ok();
         accessories = Some(accessory_pair(
             plan_artifact_card(resolved.as_ref()),
@@ -726,6 +766,7 @@ fn plan_skill_row(hero: &Hero, inventory: Option<&Inventory>) -> Element<'static
                 None,
                 [0; 3],
                 gear::skills::exclusive(hero, inventory),
+                None,
             )
         }))
         .into()
@@ -789,140 +830,204 @@ fn gear_detail(
     let shown = projected.as_ref().unwrap_or(piece);
     let previewing = projected.is_some();
     let owner = Worn::wearer(&inventory.worn, catalog, piece);
-    let (quality, quality_color) = match piece.grade {
-        5 => ("传说", epic::RED),
-        4 => ("史诗", iced::Color::from_rgb8(0xB0, 0x7D, 0xF0)),
-        3 => ("稀有", epic::BLUE),
-        2 => ("精良", epic::GREEN),
-        _ => ("普通", epic::TEXT),
-    };
-    let score_display: Element<'static, Message> = if piece.can_reforge_preview() {
-        let label = text(format!("{} 分 ↑", shown.equipment_score()))
-            .size(18)
+    let score = column![
+        text(shown.equipment_score().to_string())
+            .size(34)
+            .line_height(1.)
             .font(title_font())
-            .color(if previewing { epic::GOLD } else { AMBER });
+            .color(epic::GREEN),
+        text(if previewing {
+            "重铸预览"
+        } else {
+            "装备分"
+        })
+        .size(12)
+        .color(if previewing { epic::GOLD } else { epic::MUTED })
+    ]
+    .align_x(Center)
+    .spacing(2);
+    let score_display: Element<'static, Message> = if piece.can_reforge_preview() {
         reforge_score(
             piece,
             previewing,
-            button(label)
-                .padding([2, 6])
+            button(score)
+                .padding(0)
                 .on_press(message(Command::ToggleReforgePreview(piece.id.clone())))
-                .style(move |_, status| {
-                    let hovered =
-                        matches!(status, button::Status::Hovered | button::Status::Pressed);
-                    button::Style {
-                        background: if previewing {
-                            Some(
-                                epic::GOLD
-                                    .scale_alpha(if hovered { 0.22 } else { 0.14 })
-                                    .into(),
-                            )
-                        } else if hovered {
-                            Some(epic::SURFACE_HI.into())
-                        } else {
-                            None
-                        },
-                        border: iced::Border {
-                            width: if previewing || hovered { 1. } else { 0. },
-                            color: if previewing {
-                                epic::GOLD.scale_alpha(0.6)
-                            } else {
-                                AMBER.scale_alpha(0.45)
-                            },
-                            radius: 6.into(),
-                        },
-                        text_color: if previewing { epic::GOLD } else { AMBER },
-                        ..Default::default()
-                    }
-                }),
+                .style(|_, _| button::Style::default()),
         )
     } else {
-        text(record.value.clone())
-            .size(19)
-            .font(title_font())
-            .color(epic::GOLD)
-            .into()
+        score.into()
     };
     let header = row![
-        record.image(58),
-        column![
-            text(record.name.clone()).size(16).font(title_font()),
-            row![
-                icon(20 + piece.set, 16),
-                text(SETS[piece.set].1).size(12).color(epic::MUTED),
-                text(format!("Lv.{}", shown.level))
-                    .size(12)
-                    .color(if previewing { epic::GOLD } else { epic::MUTED }),
-                text(format!("+{}", piece.enhance)).size(12).color(AMBER)
-            ]
-            .align_y(Center)
-            .spacing(5),
-            row![
-                text(quality).size(12).color(quality_color),
-                text(format!("{} 件套", SETS[piece.set].2))
-                    .size(12)
-                    .color(epic::MUTED)
-            ]
-            .extend(piece.stored.then(|| pill("库存", epic::BLUE)))
-            .spacing(6)
-            .align_y(Center)
-        ]
-        .spacing(2)
+        piece_thumbnail(piece, shown, previewing, artwork),
+        container(
+            text(record.name)
+                .size(15)
+                .font(title_font())
+                .line_height(1.25)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        )
+        .center_y(PIECE_FACE_WIDTH)
         .width(Length::Fill),
-        score_display
+        container(score_display).center_x(64)
     ]
-    .spacing(9)
+    .spacing(8)
     .align_y(Center);
-    let main_boosted = previewing && shown.main.amount > piece.main.amount + 1e-4;
+    let recommend = piece.can_recommend();
     let mut info = column![
         header,
         separator(),
-        gear_stat(&shown.main, piece.mods, 0, main_boosted)
+        container(gear_stat(
+            &shown.main,
+            piece.mods,
+            0,
+            previewing && shown.main.amount > piece.main.amount
+        ))
+        .center_y(if recommend { 30 } else { 35 }),
+        separator()
     ]
-    .spacing(7);
-    for (pair_index, pair) in shown.subs.chunks(2).enumerate() {
-        let mut line = row![].spacing(14);
-        for (offset, stat) in pair.iter().enumerate() {
-            let sub_idx = pair_index * 2 + offset;
-            let row = sub_idx + 1;
-            let boosted = previewing
-                && piece
-                    .subs
-                    .get(sub_idx)
-                    .is_some_and(|orig| stat.amount > orig.amount + 1e-4);
-            line =
-                line.push(container(gear_stat(stat, piece.mods, row, boosted)).width(Length::Fill));
-        }
-        info = info.push(line);
+    .spacing(if recommend { 13 } else { 8 });
+    for (i, stat) in shown.subs.iter().enumerate() {
+        let boosted = previewing && stat.amount > piece.subs[i].amount;
+        info = info.push(
+            container(gear_stat(stat, piece.mods, i + 1, boosted)).center_y(if recommend {
+                28
+            } else {
+                20
+            }),
+        );
     }
-    let wearer = pictured_field(
-        "佩戴者",
-        &format!(
-            "hero/{}",
-            owner.map_or(piece.owner.as_str(), |hero| hero.id.as_str())
-        ),
-        owner.map_or_else(
-            || {
-                if piece.stored && piece.owner.is_empty() {
-                    "仓库中（未佩戴）".to_owned()
-                } else {
-                    owner_name(catalog, &piece.owner)
-                }
-            },
+    if recommend {
+        return row![
+            info.width(264),
+            container(Space::new().width(1).height(310)).style(epic::divider_style),
+            recommendations(shown, catalog)
+        ]
+        .spacing(17)
+        .into();
+    }
+    if !piece.owner.is_empty() {
+        let name = owner.map_or_else(
+            || owner_name(catalog, &piece.owner),
             |hero| hero.name.clone(),
-        ),
-    );
-    scrollable(
-        info.push(separator())
-            .push(wearer)
-            .push(text(format!("#{}", piece.id)).size(12).color(epic::SUBTLE))
-            .width(Length::Fill),
-    )
-    .direction(scrollable::Direction::Vertical(
-        scrollable::Scrollbar::hidden(),
-    ))
-    .height(Length::Shrink)
-    .into()
+        );
+        info = info.push(separator()).push(
+            row![
+                container(text("佩戴者").size(13).color(epic::MUTED))
+                    .padding(iced::Padding::ZERO.right(6))
+            ]
+            .extend(
+                owner
+                    .and_then(|hero| artwork(&format!("hero/{}", hero.id), 26))
+                    .map(Into::into),
+            )
+            .push(text(name).size(14))
+            .spacing(6)
+            .align_y(Center),
+        );
+    }
+    info.width(Length::Fill).into()
+}
+
+fn recommendations(piece: &gear::Piece, catalog: &Catalog) -> Element<'static, Message> {
+    let ranked = piece.recommended_heroes(catalog);
+    let future = gear::Piece::is_future_potential(&ranked);
+    let mut title_row = row![text("推荐英雄").size(15).font(title_font())]
+        .spacing(8)
+        .align_y(Center);
+    if future {
+        let note = if ranked.is_empty() {
+            "当前版本暂无合适英雄，可留作后续新英雄备选"
+        } else {
+            "当前版本暂无高契合英雄（最高契合度低于 75%），可留作后续新英雄或冷门构筑备选"
+        };
+        title_row = title_row.push(
+            tooltip(
+                pill("未来可期", AMBER),
+                container(
+                    text(note)
+                        .size(12)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                )
+                .max_width(240),
+                tooltip::Position::Bottom,
+            )
+            .delay(epic::TIP_DETAIL)
+            .padding(7)
+            .style(epic::well_style),
+        );
+    }
+    let mut grid = column![
+        title_row
+            .push(Space::new().width(Length::Fill))
+            .push(text("契合度 ↓").size(12).color(epic::MUTED))
+    ]
+    .spacing(10)
+    .width(Length::Fill);
+    if ranked.is_empty() {
+        return grid
+            .push(text("暂无适合这件装备的英雄").size(14).color(epic::MUTED))
+            .into();
+    }
+    for group in ranked.chunks(5) {
+        let mut line = row![].width(Length::Fill);
+        for fit in group {
+            let hero = fit.hero;
+            let color = match fit.percent {
+                90.0.. => iced::Color::from_rgb8(0x68, 0xde, 0x9f),
+                60.0..90.0 => iced::Color::from_rgb8(0xef, 0xc6, 0x6c),
+                _ => iced::Color::from_rgb8(0xed, 0x85, 0x85),
+            };
+            let face: Element<'static, Message> = artwork(&format!("hero/{}", hero.id), 54)
+                .map(|image| image.border_radius(27).into())
+                .unwrap_or_else(|| {
+                    text(hero.name.chars().next().unwrap_or('？').to_string()).into()
+                });
+            let ring = container(face).center(59).style(move |_| container::Style {
+                border: iced::Border {
+                    color: color.scale_alpha(0.29),
+                    width: 2.5,
+                    radius: 30.into(),
+                },
+                ..Default::default()
+            });
+            let mut portrait = stack![container(ring).center_x(66).align_bottom(61)];
+            if let Some(badge) = portrait_element(&hero.element) {
+                portrait = portrait.push(badge);
+            }
+            if let Some(role) = ROLES.iter().position(|r| *r == hero.role) {
+                portrait = portrait.push(container(icon(role, 21)).align_right(66));
+            }
+            let cell = column![
+                portrait,
+                row![
+                    text(fit.percent.to_string())
+                        .size(17)
+                        .font(title_font())
+                        .color(color),
+                    text("%").size(13).font(title_font()).color(color)
+                ]
+                .align_y(iced::Alignment::End)
+            ]
+            .spacing(3)
+            .align_x(Center);
+            line = line.push(
+                container(
+                    tooltip(cell, hints::affinity(piece, fit), tooltip::Position::Top)
+                        .delay(epic::TIP_PREVIEW)
+                        .padding(0)
+                        .snap_within_viewport(true)
+                        .style(epic::well_style),
+                )
+                .center_x(Length::Fill),
+            );
+        }
+        for _ in group.len()..5 {
+            line = line.push(Space::new().width(Length::Fill));
+        }
+        grid = grid.push(line);
+    }
+    grid.into()
 }
 
 fn gear_stat(
@@ -939,15 +1044,16 @@ fn gear_stat(
     };
 
     row![
-        stat_icon(stat.index, if main { 19 } else { 16 }),
+        stat_icon(stat.index, if main { 23 } else { 16 }),
         text(STAT_NAMES[stat.index])
-            .size(if main { 14 } else { 13 })
-            .color(if main { epic::TEXT } else { epic::MUTED }),
+            .size(if main { 17 } else { 13 })
+            .color(if main { epic::GOLD } else { epic::MUTED }),
     ]
     .extend(conversion_icon(mods, row).map(Into::into))
+    .push(Space::new().width(Length::Fill))
     .push(
         text(gear_amount(stat))
-            .size(if main { 18 } else { 14 })
+            .size(if main { 24 } else { 14 })
             .font(title_font())
             .color(normal),
     )
@@ -1118,13 +1224,4 @@ pub(super) fn stat_grid(
         grid = grid.push(cells);
     }
     grid.into()
-}
-
-fn pictured_field(label: &'static str, key: &str, value: String) -> Element<'static, Message> {
-    row![text(label).size(13).color(epic::MUTED)]
-        .extend(artwork(key, 32).map(Into::into))
-        .push(text(value).size(14))
-        .align_y(Center)
-        .spacing(8)
-        .into()
 }

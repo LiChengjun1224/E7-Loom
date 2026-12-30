@@ -160,36 +160,7 @@ pub(super) fn inline_svg(
 
 pub(super) fn specialty_badge(hero: &Hero, size: u32) -> Option<Element<'static, Message>> {
     let sc = gear::specialty::info(&hero.id)?;
-    let mut body = column![
-        row![
-            text("转职树").size(12).font(title_font()).color(epic::GOLD),
-            text(format!("由 {} 转职", sc.from_name))
-                .size(11)
-                .color(epic::MUTED),
-        ]
-        .spacing(8)
-        .align_y(Center),
-        row![
-            text("属性").size(11).color(epic::MUTED),
-            text(sc.stats.join(" · "))
-                .size(12)
-                .wrapping(text::Wrapping::WordOrGlyph),
-        ]
-        .spacing(6)
-        .align_y(Center),
-    ]
-    .spacing(5)
-    .max_width(330);
-    let mut changes = column![].spacing(3);
-    for line in sc.changes {
-        changes = changes.push(
-            text(format!("· {line}"))
-                .size(11)
-                .color(epic::MUTED)
-                .wrapping(text::Wrapping::WordOrGlyph),
-        );
-    }
-    body = body.push(separator()).push(changes);
+    let body = hints::specialty::view(sc, hero.name.clone());
     Some(
         tooltip(
             container(tinted_classchange_icon(size + 1))
@@ -198,7 +169,7 @@ pub(super) fn specialty_badge(hero: &Hero, size: u32) -> Option<Element<'static,
             tooltip::Position::Bottom,
         )
         .gap(6)
-        .padding(10)
+        .padding(0)
         .delay(epic::TIP_ICON)
         .snap_within_viewport(true)
         .style(epic::well_style)
@@ -378,14 +349,14 @@ pub(super) fn hint_body(title: &str, body: &str) -> Element<'static, Message> {
                 .font(title_font())
                 .wrapping(text::Wrapping::WordOrGlyph),
         )
-        .max_width(280),
+        .max_width(348),
         container(
             text(body.to_owned())
                 .size(12)
                 .color(epic::MUTED)
                 .wrapping(text::Wrapping::WordOrGlyph),
         )
-        .max_width(280),
+        .max_width(348),
     ]
     .spacing(4)
     .into()
@@ -525,6 +496,20 @@ pub(super) fn equipment_artwork(key: &str, size: u32) -> Option<iced::widget::Im
     })
 }
 
+pub(super) fn portrait_element(element: &str) -> Option<iced::widget::Image> {
+    let badges = art!(
+        "cm_icon_promfire",
+        "cm_icon_promice",
+        "cm_icon_promwind",
+        "cm_icon_promlight",
+        "cm_icon_promdark"
+    );
+    let index = ["fire", "ice", "wind", "light", "dark"]
+        .iter()
+        .position(|e| *e == element)?;
+    Some(image(badges[index]().clone()).width(21).height(21))
+}
+
 pub(super) fn element_info(element: &str) -> (&'static str, &'static str) {
     match element {
         "fire" => ("fire", "火焰"),
@@ -564,39 +549,46 @@ pub(super) fn hero_traits_sized(
         .extend(specialty_badge(hero, size))
 }
 
-pub(super) fn recommendation_hint(hero: &Hero) -> String {
-    let sets = hero
-        .gear_sets
-        .iter()
-        .filter_map(|key| SETS.iter().find(|set| set.0 == key).map(|set| set.1))
-        .collect::<Vec<_>>()
-        .join("、");
-    let mut lines = vec![format!("推荐定位：{}", hero.recommended().name())];
-    if !sets.is_empty() {
-        lines.push(format!("常用套装：{sets}"));
+pub(super) fn set_icon_elements(sets: &str, size: u32) -> Vec<Element<'static, Message>> {
+    let mut items = Vec::new();
+    for part in sets.split('＋') {
+        if part == "散件" {
+            items.push(text("散件").size(11).color(epic::MUTED).into());
+            continue;
+        }
+        let (name, count) = match part.split_once('×') {
+            Some((name, "2")) => (name, 2),
+            Some((name, "3")) => (name, 3),
+            _ => (part, 1),
+        };
+        if let Some(index) = SETS.iter().position(|set| set.1 == name) {
+            for _ in 0..count {
+                items.push(icon(20 + index, size).into());
+            }
+        }
     }
+    items
+}
+
+pub(super) fn recommendation_groups(hero: &Hero) -> [Vec<usize>; 2] {
     let goal = gear::Goal::default();
     let useful = goal.effective_attributes(hero);
     let core = goal.core_attributes(hero);
-    let show_dual = hero.gear_sets.iter().any(|key| key == "UnitySet") || hero.id == "c3032";
-    for (label, primary) in [("核心属性", true), ("次要属性", false)] {
-        let names = gear::LABELS
-            .iter()
-            .enumerate()
-            .filter_map(|(i, name)| {
-                (useful[i] && core[i] == primary && (primary || i != 8 || show_dual))
-                    .then_some(*name)
-            })
-            .collect::<Vec<_>>();
-        if !names.is_empty() {
-            lines.push(format!("{label}：{}", names.join("、")));
+    let mut groups: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    for i in 0..LABELS.len() {
+        if !useful[i] {
+            continue;
+        }
+        if core[i] {
+            groups[0].push(i);
+        } else {
+            groups[1].push(i);
         }
     }
-    if let Some(note) = hero.scoring_note() {
-        lines.push(format!("机制提示：{note}"));
-    }
-    lines.join("\n")
+    groups
 }
+
+pub(super) use super::hints::recommendation_hint_view;
 
 pub(super) use epic::{slim_scroll, slim_scrollbar};
 

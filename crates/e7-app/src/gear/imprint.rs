@@ -111,6 +111,10 @@ impl Bonus {
 }
 
 impl Imprints {
+    pub(crate) fn self_is_dual(&self) -> bool {
+        self.personal.as_ref().is_some_and(|bonus| bonus.attr == 11)
+    }
+
     pub(super) fn read(info: &Value) -> Self {
         Self {
             personal: Bonus::read(&info["devotionSkillSelf"])

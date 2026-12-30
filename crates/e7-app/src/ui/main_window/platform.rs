@@ -322,7 +322,19 @@ pub(super) fn resolve_main_window_geometry(
 pub(super) fn install_cjk_font() -> Option<String> {
     // 幂等：启动自检与正常运行都会调用，避免重复把字体塞进字体库。
     static INSTALLED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    INSTALLED.get_or_init(load_cjk_font).clone()
+    INSTALLED
+        .get_or_init(|| {
+            let family = load_cjk_font();
+            // 标题子集单独注册，不覆盖正文的默认中文字体。
+            iced::advanced::graphics::text::font_system()
+                .write()
+                .expect("font system lock")
+                .load_font(std::borrow::Cow::Borrowed(include_bytes!(
+                    "../../../../../assets/ui/loom-hint-bold.otf"
+                )));
+            family
+        })
+        .clone()
 }
 
 pub(super) fn load_cjk_font() -> Option<String> {

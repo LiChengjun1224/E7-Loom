@@ -698,6 +698,37 @@ pub(super) fn plan_is_stored(data: &Snapshot, catalog: &Catalog, plan: &Plan) ->
     Worn::for_hero(&inventory.worn, &hero).is_some_and(|record| record.stored)
 }
 
+pub(in super::super) const BETA_COLOR: iced::Color = iced::Color::from_rgb8(0xB0, 0x7D, 0xF0);
+
+pub(in super::super) fn beta_portrait(
+    portrait: Element<'static, Message>,
+    compact: bool,
+) -> Element<'static, Message> {
+    let tag = container(
+        text("Beta")
+            .size(if compact { 10 } else { 11 })
+            .font(title_font())
+            .color(iced::Color::from_rgb8(0xEB, 0xDD, 0xFF)),
+    )
+    .padding(if compact { [1, 4] } else { [2, 5] })
+    .style(|_| container::Style {
+        background: Some(epic::SURFACE_HI.into()),
+        border: iced::Border {
+            width: 1.,
+            color: BETA_COLOR,
+            radius: 5.into(),
+        },
+        ..Default::default()
+    });
+    stack![
+        portrait,
+        container(tag)
+            .align_bottom(Length::Fill)
+            .center_x(Length::Fill)
+    ]
+    .into()
+}
+
 pub(in super::super) fn storage_portrait(
     portrait: Element<'static, Message>,
     compact: bool,
@@ -981,6 +1012,9 @@ pub(super) fn search_text(data: &Snapshot, catalog: &Catalog, tab: usize, index:
                 .unwrap();
             }
             if let Some(hero) = hero {
+                if hero.beta {
+                    text.push_str(" Beta beta 测试 未上线");
+                }
                 write!(text, " {}", hero.english).unwrap();
             }
         }

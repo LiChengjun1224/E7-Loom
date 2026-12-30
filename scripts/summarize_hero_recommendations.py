@@ -5,7 +5,7 @@
 - 技能数据库：`assets/heroes.json.gz`（百里线上库 e7bot.top
   `/api/client/account-heroes` 的快照，manifest 日期 2026-12-10）。
   每位英雄的技能变体含 bonusAtt/damageIncrease 成长系数、canCrit、
-  defPen、isAoe、status/tags，基础面板含速度/命中/抗性。
+  defPen、isAoe、status/tags，基础面板含速度/效命/效抗。
 - Fribbels herodata 快照按英雄代码和技能槽核对目标数、穿透与成长。
 - 百里图鉴 `assets/hero-skills.json.gz` 提供技能效果类型和技能说明。
 
@@ -465,7 +465,7 @@ CRIT_DAMAGE_ONLY = {
     'c1183': 'bruiser',
     'c1191': 'fast',
     'c2009': 'damage',
-    'c2047': 'damage',
+    'c2047': 'counter',
     'c2071': 'damage',
     'c2076': 'bruiser',
     'c2127': 'damage',
@@ -475,7 +475,24 @@ CRIT_DAMAGE_ONLY = {
 }
 
 
-def cross_check(s, initial, shares, mean):
+def has_self_counter_kit(skills):
+    text = ' '.join(skill.get('description', '') for skill in skills)
+    for phrase in (
+        '不会触发反击',
+        '不触发反击',
+        '无法触发反击',
+        '无法反击',
+        '无法发动反击',
+        '反击不可',
+        '不会反击',
+        '不发动反击',
+        '免疫反击',
+    ):
+        text = text.replace(phrase, '')
+    return '反击' in text
+
+
+def cross_check(s, initial, shares, mean, skills=()):
     """Require corroborating signals before changing a skill-based recommendation."""
     code = s['code']
     if code in CRIT_DAMAGE_ONLY and s['crit_yes']:
@@ -515,7 +532,7 @@ def cross_check(s, initial, shares, mean):
         return 'attack', False
     if code == 'c1148' and resist >= 150 and shares.get('set_res', 0) >= 20:
         return 'resist', False
-    # 宝剑君主伊赛丽亚（c6024）：反击翻倍 + 攻击护盾/额外伤害，实际为攻血坦打而非纯承伤。
+    # 宝剑君主伊赛丽亚（c6024）：反击翻倍 + 攻击防护罩/额外伤害，实际为攻血坦打而非纯承伤。
     if code == 'c6024' and atk >= 3500 and hp >= 17000 and shares.get('set_counter', 0) >= 20:
         return 'bulky_attack', False
     # 扭曲亡灵凯隆（c2023）：低速吸血高抗反击，并非高速输出。
@@ -556,6 +573,22 @@ def cross_check(s, initial, shares, mean):
             and shares.get('set_att', 0) >= 15
         ):
             return 'attack', False
+    # 自带反击机制或社区以反击/回击套为主的输出多为中低速或沉底，不按高速输出评分；
+    # 盗贼职业默认初判 fast，若社区均速偏低且并非速度套主流，也回收为常规暴击输出。
+    if crit and style in {'fast', 'damage'}:
+        cnt = shares.get('set_counter', 0)
+        rip = shares.get('set_riposte', 0)
+        spd_share = shares.get('set_speed', 0)
+        vamp = shares.get('set_vampire', 0)
+        if (cnt >= 20 or rip >= 20) and speed < 205:
+            return 'counter', True
+        if style == 'fast':
+            if (cnt >= 13 and cnt > spd_share and speed < 185) or (
+                has_self_counter_kit(skills) and vamp >= 30 and speed < 190
+            ):
+                return 'counter', True
+            if speed < 205 and spd_share < 20:
+                return 'damage', True
     return initial
 
 
@@ -601,7 +634,7 @@ def skill_fit(skills, style, code):
     if '进行伤害分配' in text:
         growth[1] += 0.15
         growth[2] += 0.1
-        notes.append('分摊重视生存')
+        notes.append('伤害分配重视生存')
     if '额外使用' in text and offense:
         growth[3] += 0.08
         notes.append('追击重视循环，不重复累计同槽倍率')
@@ -619,7 +652,10 @@ def skill_fit(skills, style, code):
         notes.append('暴击触发额外回合')
     if '发动夹攻时，使全体我军人员' in text:
         growth[8] = 0.6
-        notes.append('夹攻触发团队拉条')
+        notes.append('夹攻触发全队速攻值提升')
+    elif '在夹攻状态下发动时' in text:
+        growth[8] = 0.25
+        notes.append('夹攻触发全体攻击与全队拉条')
     if re.search(r'造成[^。]{0,14}(?:出血|烧伤|炸弹)', text):
         growth[0] += 0.25
         # 无条件「无视效果抗性」的异常不加命中权重（如该隐 c1152）。
@@ -727,7 +763,7 @@ def main():
         shares = tags['sets']
         mean = community.get(code)
         initial = recommend(s)
-        style, crit_need = cross_check(s, initial, shares, mean)
+        style, crit_need = cross_check(s, initial, shares, mean, guide['heroes'][code])
         max_crit = any(
             '暴击率、暴击伤害提升至最高' in effect['description']
             for skill in guide['heroes'][code]
@@ -755,11 +791,15 @@ def main():
                 if ratio >= 0.2:
                     sample_rates[set_key(key)] = ratio
         if damage_only:
-            evidence.append('主力技能命中必暴，优先暴伤')
+            evidence.append(
+                'S3 和体罚命中必暴，普通 S1 按面板暴击率计算'
+                if code == 'c2129'
+                else '主力技能命中必暴，优先暴伤'
+            )
         if max_crit:
-            evidence.append('强化形态自带满暴击率和满暴伤，无需双暴')
+            evidence.append('强化形态暴击率、暴击伤害提升至最高，无需双暴')
         elif style == 'defense' and not crit_need:
-            evidence.append('按防御追加伤害，无需双暴')
+            evidence.append('额外伤害随防御力提升，无需双暴')
         candidates = list(SETS_BY_STYLE[style])
         if style == 'defense' and not crit_need:
             candidates = ['DefenseSet', 'SpeedSet', 'ImmunitySet', 'ResistSet', 'HealthSet']
@@ -788,9 +828,11 @@ def main():
         if s3_starts_on_cooldown(guide['heroes'][code]):
             bonus_sets.append('WarfareSet')
             evidence.append('S3 开局处于冷却，有效分足够时推荐开战套')
+        if code == 'c5009' and official_by_key.get('UnitySet', 0) >= 5:
+            bonus_sets.append('UnitySet')
         if code == 'c1179':
             avoid.append('LifestealSet')
-            evidence.append('无法恢复生命，排除吸血套')
+            evidence.append('无法恢复生命值，排除吸血套')
 
         growth, detail = skill_fit(guide['heroes'][code], style, code)
         atk_heavy = growth[0] >= 0.25
@@ -893,6 +935,19 @@ def main():
         tail_bonus = [k for k in ordered[6:] if k in bonus_sets]
         sets = head + tail_bonus
 
+        # 青血演舞萝菲的强化档位取决于回合开始时消耗的生命，激流会降低可达档位。
+        if code == 'c5019':
+            growth = [0.35, 0.35, 0.0, 0.25, 0.15, 0.15, 0.0, 0.0, 0.0]
+            sets = [
+                'SpeedSet',
+                'HealthSet',
+                'PenetrationSet',
+                'LifestealSet',
+                'DestructionSet',
+                'ImmunitySet',
+            ]
+            avoid = ['TorrentSet']
+
         if detail:
             evidence.append(detail)
         table[code] = {
@@ -928,8 +983,8 @@ def main():
         '暴击率和暴伤均值代表玩家的原始配装，可能含溢出。点击均值可查看来源。缺样本处以横线标明。',
         '全球服仅保存占比至少 5% 的套装，表中列出前两项。占比至少 10% 且适合该方向的套装优先展示。'
         '社区套装样本至少 30 条且成套率达到 20% 时作为备选。穿透仅推荐给有可受益单体技能的英雄。使用占比不能代替实战胜率。',
-        f'命中套依据 {guide["date"]} 的[百里技能图鉴](https://e7bot.top/)复核。仅有净化、免疫、自身负面效果或无条件无视抗性的弱化时，不主动推荐命中套。'
-        '仅驱散、退条或增加冷却的英雄可按目标手动指定命中需求。无伤害的占位记录不作为穿透依据。',
+        f'命中套依据 {guide["date"]} 的[百里技能图鉴](https://e7bot.top/)复核。仅有净化、免疫、自身弱化效果或无条件无视效果抗性的弱化时，不主动推荐命中套。'
+        '仅解除强化效果、降低速攻值或增加冷却时间的英雄可按目标手动指定效果命中需求。无伤害的占位记录不作为穿透依据。',
         '运行 `python scripts/refresh_hero_sources.py` 和 `python scripts/refresh_hero_skills.py` 更新统计和技能，再运行 `python scripts/summarize_hero_recommendations.py` 离线生成。',
         '',
         '| 代码 | 英雄 | 官方属性 · 职业 | 配装建议 | 双暴需求 | 全球服常见套装 | 社区均值（速 / 暴击% / 暴伤%） | 备选套装 | 技能与配装依据 |',
@@ -949,6 +1004,8 @@ def main():
         if initial[0] != style:
             direction = f'{STYLE_CN[initial[0]]} → **{direction}**'
         need = '仅暴伤' if table[code]['crit_damage_only'] else '双暴' if crit_need else '无'
+        if code == 'c2129':
+            need = 'S3、体罚仅暴伤，普通 S1 双暴'
         if initial[1] != crit_need or table[code]['crit_damage_only']:
             need = f'{"双暴" if initial[1] else "无"} → **{need}**'
         lines.append(

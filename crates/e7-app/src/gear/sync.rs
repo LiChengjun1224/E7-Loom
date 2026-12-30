@@ -38,30 +38,22 @@ impl Source {
     }
 
     pub fn load_plan_limit() -> usize {
-        #[derive(Deserialize)]
-        struct Prefs {
-            plan_limit: usize,
-        }
-        read_limited(&prefs_path(), 16 * 1024)
-            .and_then(|bytes| serde_json::from_slice::<Prefs>(&bytes).ok())
-            .map_or(super::PLAN_LIMIT, |p| {
-                p.plan_limit
-                    .clamp(super::solver::PLAN_LIMIT_MIN, super::solver::PLAN_LIMIT_MAX)
-            })
+        read_prefs(&prefs_path())
+            .plan_limit
+            .clamp(super::solver::PLAN_LIMIT_MIN, super::solver::PLAN_LIMIT_MAX)
     }
 
     pub fn save_plan_limit(limit: usize) -> Result<(), String> {
-        #[derive(Serialize)]
-        struct Prefs {
-            plan_limit: usize,
-        }
         let clamped = limit.clamp(super::solver::PLAN_LIMIT_MIN, super::solver::PLAN_LIMIT_MAX);
-        super::save_json(
-            &prefs_path(),
-            &Prefs {
-                plan_limit: clamped,
-            },
-        )
+        save_plan_limit_to(&prefs_path(), clamped)
+    }
+
+    pub fn load_borrow_lock_on_install() -> bool {
+        read_prefs(&prefs_path()).borrow_lock_on_install
+    }
+
+    pub fn save_borrow_lock_on_install(locked: bool) -> Result<(), String> {
+        save_borrow_lock_on_install_to(&prefs_path(), locked)
     }
 
     pub fn selected(path: PathBuf) -> Result<Self, String> {
@@ -101,8 +93,45 @@ impl Source {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+struct GearPrefs {
+    plan_limit: usize,
+    borrow_lock_on_install: bool,
+}
+
+impl Default for GearPrefs {
+    fn default() -> Self {
+        Self {
+            plan_limit: super::PLAN_LIMIT,
+            borrow_lock_on_install: false,
+        }
+    }
+}
+
 fn prefs_path() -> PathBuf {
     crate::app::default_profile_path().with_file_name("gear-prefs.json")
+}
+
+fn read_prefs(path: &Path) -> GearPrefs {
+    read_limited(path, 16 * 1024)
+        .and_then(|bytes| serde_json::from_slice::<GearPrefs>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn update_prefs(path: &Path, mutate: impl FnOnce(&mut GearPrefs)) -> Result<(), String> {
+    let mut prefs = read_prefs(path);
+    mutate(&mut prefs);
+    super::save_json(path, &prefs)
+}
+
+fn save_plan_limit_to(path: &Path, limit: usize) -> Result<(), String> {
+    let clamped = limit.clamp(super::solver::PLAN_LIMIT_MIN, super::solver::PLAN_LIMIT_MAX);
+    update_prefs(path, |prefs| prefs.plan_limit = clamped)
+}
+
+fn save_borrow_lock_on_install_to(path: &Path, locked: bool) -> Result<(), String> {
+    update_prefs(path, |prefs| prefs.borrow_lock_on_install = locked)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -510,6 +539,57 @@ mod tests {
             ..source
         };
         assert!(paused.poll(Some(&update.stamp)).unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gear_prefs_persist_without_clobbering() {
+        let root = std::env::temp_dir().join(format!(
+            "gear-prefs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("gear-prefs.json");
+
+        // 缺少文件时使用默认值
+        let empty = read_prefs(&path);
+        assert_eq!(empty.plan_limit, super::super::PLAN_LIMIT);
+        assert!(!empty.borrow_lock_on_install);
+
+        // 旧版配置仅含 plan_limit 时，borrow_lock_on_install 默认 false
+        fs::write(&path, r#"{"plan_limit":24}"#).unwrap();
+        let legacy = read_prefs(&path);
+        assert_eq!(legacy.plan_limit, 24);
+        assert!(!legacy.borrow_lock_on_install);
+
+        // 保存锁定开关不覆盖 plan_limit
+        save_borrow_lock_on_install_to(&path, true).unwrap();
+        let after_lock = read_prefs(&path);
+        assert_eq!(after_lock.plan_limit, 24);
+        assert!(after_lock.borrow_lock_on_install);
+
+        // 保存 plan_limit 不覆盖锁定开关
+        save_plan_limit_to(&path, 12).unwrap();
+        let after_limit = read_prefs(&path);
+        assert_eq!(after_limit.plan_limit, 12);
+        assert!(after_limit.borrow_lock_on_install);
+
+        // 关闭锁定开关仍保留 plan_limit
+        save_borrow_lock_on_install_to(&path, false).unwrap();
+        let after_unlock = read_prefs(&path);
+        assert_eq!(after_unlock.plan_limit, 12);
+        assert!(!after_unlock.borrow_lock_on_install);
+
+        // 损坏文件回退默认值
+        fs::write(&path, b"{broken").unwrap();
+        let fallback = read_prefs(&path);
+        assert_eq!(fallback.plan_limit, super::super::PLAN_LIMIT);
+        assert!(!fallback.borrow_lock_on_install);
+
         fs::remove_dir_all(root).unwrap();
     }
 }

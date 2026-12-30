@@ -238,9 +238,11 @@ impl Inventory {
         goal.accessories = plan.accessories.clone();
         goal.accessories.artifact.get_or_insert_with(String::new);
         goal.imprint = Some(plan.imprint.map(|bonus| bonus.choice).unwrap_or_default());
+        goal.accessories.without_exclusive = goal.accessories.exclusive_value.is_none();
         let (stats, overflow) = goal
             .preview_panel(hero, Some(self), &plan.pieces)
             .unwrap_or((plan.stats, plan.overflow));
+        goal.accessories.without_exclusive = false;
         Ok(vault::Plan {
             hero: hero.id.clone(),
             instance,
@@ -249,6 +251,7 @@ impl Inventory {
             overflow,
             goal: Some(goal),
             role: vault::PlanRole::Primary,
+            borrow_locked: false,
         })
     }
 
@@ -353,10 +356,7 @@ impl Inventory {
                 }
                 indices[slot] = index;
             }
-            let goal = plan
-                .goal
-                .clone()
-                .unwrap_or_else(|| vault::Plan::imported_goal(hero, self));
+            let goal = plan.saved_goal(hero, self);
             let accessories = goal.accessories.resolve(hero, Some(self))?;
             let imprint = goal.imprint.unwrap_or_else(|| {
                 goal.selected_imprint(hero, Some(self))
@@ -743,6 +743,7 @@ mod tests {
             overflow: Default::default(),
             goal: Some(Goal::default()),
             role: vault::PlanRole::Primary,
+            borrow_locked: false,
         };
         data.install_plan(&hero, &plan).unwrap();
         assert!(data.items[..6].iter().all(|piece| piece.owner.is_empty()));
@@ -820,11 +821,12 @@ mod tests {
                     artifact: Some("efh15".into()),
                     level: Some(15),
                     exclusive_value: Some(14),
-                    imported: false,
+                    ..Default::default()
                 },
                 ..Default::default()
             }),
             role: vault::PlanRole::Primary,
+            borrow_locked: false,
         };
         let plan2 = vault::Plan {
             hero: "c1123".into(),
@@ -838,11 +840,12 @@ mod tests {
                     artifact: Some(String::new()),
                     level: None,
                     exclusive_value: None,
-                    imported: false,
+                    ..Default::default()
                 },
                 ..Default::default()
             }),
             role: vault::PlanRole::Primary,
+            borrow_locked: false,
         };
         // Mismatched instance must fail.
         assert!(data.install_plan(&unit2, &plan1).is_err());
@@ -860,7 +863,7 @@ mod tests {
                 artifact: Some("efh15".into()),
                 level: Some(15),
                 exclusive_value: Some(14),
-                imported: false,
+                ..Default::default()
             },
         );
         save_json(&path, &data.local).unwrap();

@@ -89,7 +89,7 @@ README_TEXT = """E7-Loom（便携版）
   点「伤害计算」对照各技能的期望、暴击、强击、普通和闪避伤害。点技能图标查看分组倍率。
   点表头选择类型，再点「按此技能排序」并重新生成配装。自身和目标状态默认关闭，目标防御 1500。
   悬停「烧魂」查看灵魂消耗和技能效果。抗穿与减伤可调。伤害按满强化估算，未涵盖全部被动、神器触发和追击。
-  推荐套装会检查弱化与单体攻击机制。需要驱散、退条或增加冷却时，可手动指定命中需求。
+  推荐套装会检查弱化与单体攻击机制。需要驱散、推条或增加冷却时，可手动指定命中需求。
   同名英雄使用号机按钮，空白处选人。完整穿戴自动入配装库，改造数值以金色显示。配装页默认开启「重铸」开关，未重铸 Lv85 装备按重铸后属性参与配装与溢出联动，点击装备底下带 ↑ 的分数可单件切换重铸前后预览（仅预览用，入库及四库界面保持未重铸原效果）。
   属性转换提示在强化次数 <= 1 或数值 <= 阈值时生效，悬停可查看按角色定位与核心属性排序的推荐转换目标及预计亏损。
   悬停库存来源看导入质量，悬停装备分看重铸和改造信息。组合排序依次点击最多三个表头，再点同列反向。
@@ -254,6 +254,8 @@ def package(exe: Path) -> tuple[Path, Path]:
         (ROOT / 'assets/E7M-LICENSE.txt').read_text(encoding='utf-8'),
         'Lucide 0.468.0',
         (ROOT / 'assets/ui/LUCIDE-LICENSE.txt').read_text(encoding='utf-8'),
+        'Loom Hint Bold — 思源黑体简体中文 Bold 2.005 的标题字形子集，已改名。',
+        (ROOT / 'assets/ui/LOOM-HINT-LICENSE.txt').read_text(encoding='utf-8'),
     ]
     (DIST / 'LICENSE.txt').write_text('\n\n'.join(notices), encoding='utf-8', newline='\n')
     cargo_data = tomllib.loads((ROOT / 'Cargo.toml').read_text(encoding='utf-8'))

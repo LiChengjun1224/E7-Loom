@@ -161,7 +161,7 @@ fn saved_copy_only_previews_and_first_copy_promotes_with_equipment() {
         stats: [0.; 9],
         overflow: Default::default(),
         score: 0.,
-        score_detail: String::new(),
+        score_detail: Default::default(),
         sets: Vec::new(),
         pieces: sets[set].clone(),
         approximate: false,
@@ -318,7 +318,7 @@ fn worn_primary_beats_legacy_order_and_copy_can_be_loaded_promoted_and_deleted()
         stats: [0.; 9],
         overflow: Default::default(),
         score: 0.,
-        score_detail: String::new(),
+        score_detail: Default::default(),
         sets: Vec::new(),
         pieces: sets[set].clone(),
         approximate: false,
@@ -1028,7 +1028,7 @@ fn filters_match_personal_records_and_detail_preserves_search() {
             );
             if tab == 1 {
                 assert!(
-                    node.size().width <= 360. && node.size().height <= 345.,
+                    node.size().width == 736. && node.size().height <= 442.,
                     "{:?}",
                     node.size()
                 );
@@ -1052,17 +1052,18 @@ fn filters_match_personal_records_and_detail_preserves_search() {
                 &body.children()[0]
             };
             if tab == 1 {
-                let content = &detail.children()[0];
-                assert!(content.size().height <= detail.size().height + 0.01);
-                let rows = content.children();
-                assert_eq!(rows[3].children().len(), 2);
-                assert_eq!(rows[4].children().len(), 2);
-                let main = rows[2].children();
-                assert!(
-                    (main[2].bounds().x - main[1].bounds().x - main[1].size().width - 6.).abs()
-                        < 0.1
-                );
-                assert!(rows[6].children()[0].size().width < 50.);
+                let [info, divider, grid] = detail.children() else {
+                    panic!("装备详情应左右分栏")
+                };
+                assert_eq!(info.children().len(), 8);
+                assert_eq!(divider.size().width, 1.);
+                assert_eq!(grid.children().len(), 4);
+                assert!(grid.bounds().x + grid.size().width <= detail.size().width + 0.1);
+                for line in &grid.children()[1..] {
+                    assert_eq!(line.children().len(), 5);
+                    assert!(line.size().height >= 80., "推荐被裁剪：{:?}", line.size());
+                    assert!(line.children().iter().all(|cell| cell.size().width >= 66.));
+                }
                 assert!(body.children()[1].size().height >= 28.);
             }
             assert!(
@@ -1652,7 +1653,7 @@ fn motion_fixture(count: usize) -> (ShopBotApp, PathBuf, String) {
         stats: [0.; 9],
         overflow: Default::default(),
         score: 0.,
-        score_detail: String::new(),
+        score_detail: Default::default(),
         sets: Vec::new(),
         pieces: sets[set].clone(),
         approximate: false,
@@ -1843,6 +1844,7 @@ fn hero_catalog_and_plans_sort_by_stars_desc_and_group_families() {
             overflow: Default::default(),
             goal: None,
             role: PlanRole::Primary,
+            borrow_locked: false,
         })
         .collect();
     let mut plan_app = ShopBotApp::default();
@@ -1909,6 +1911,7 @@ fn plan_set_filter_matches_pairs_and_triples_monotonically() {
             overflow: Default::default(),
             goal: None,
             role: PlanRole::Primary,
+            borrow_locked: false,
         });
     }
     let path = std::env::temp_dir().join(format!("plan-set-filter-{}.json", std::process::id()));
@@ -2082,7 +2085,7 @@ fn reapply_primary_restores_multi_copy_hero_ownership() {
         stats: [0.; 9],
         overflow: Default::default(),
         score: 0.,
-        score_detail: String::new(),
+        score_detail: Default::default(),
         sets: Vec::new(),
         pieces: new_pieces,
         approximate: false,
@@ -2165,6 +2168,7 @@ fn install_notice_reports_displaced_primary_hero() {
         overflow: Default::default(),
         goal: Some(Goal::default()),
         role: PlanRole::Primary,
+        borrow_locked: false,
     });
     vault::write_saved(&dir, &key, &plans).unwrap();
     Arc::make_mut(active).activate(&dir, &catalog, plans);
@@ -2222,6 +2226,7 @@ fn equip_at_warns_when_saved_instance_is_missing() {
         overflow: Default::default(),
         goal: Some(Goal::default()),
         role: PlanRole::Primary,
+        borrow_locked: false,
     };
     let saved = vault::save_primary(&dir, &key, Vec::new(), plan).unwrap();
     active.activate(&dir, &catalog, saved);
@@ -2245,7 +2250,7 @@ fn unequip_artifact_keeps_exclusive_value() {
         artifact: Some("efh15".into()),
         level: Some(15),
         exclusive_value: Some(14),
-        imported: false,
+        ..Default::default()
     };
     let _ = app.gear_event(Event::UnequipArtifact);
     assert_eq!(app.fitting.accessories.artifact.as_deref(), Some(""));
@@ -2267,6 +2272,7 @@ fn install_rejects_stale_plans_and_rolls_back_loadout() {
         overflow: Default::default(),
         goal: None,
         role: PlanRole::Copy,
+        borrow_locked: false,
     });
     vault::write_saved(&dir, &key, &external_plans).unwrap();
     let _ = app.saved_plan_action(Command::Install, dir.clone());
@@ -2308,7 +2314,7 @@ fn install_roster_equips_whole_team_and_single_undo_reverts_all() {
         stats: [0.; 9],
         overflow: Default::default(),
         score: 100.,
-        score_detail: String::new(),
+        score_detail: Default::default(),
         sets: Vec::new(),
         pieces,
         approximate: false,
@@ -2468,6 +2474,7 @@ fn ask_delete_plan_through_library_event_opens_confirmation_without_busy_flash()
         overflow: Default::default(),
         goal: Some(Goal::default()),
         role: PlanRole::Copy,
+        borrow_locked: false,
     };
     let saved = vault::save_copy(&dir, &key, snap.plans.clone(), copy).unwrap();
     snap.activate(&dir, &catalog, saved);
@@ -2829,6 +2836,222 @@ fn pref_preview_filters_conflict_toggle_and_renders_offscreen() {
 }
 
 #[test]
+fn gear_detail_and_tooltip_render_offscreen() {
+    use iced::advanced::{
+        Layout, Renderer as _, layout, mouse::Cursor, renderer::Headless as _, widget::Tree,
+    };
+    use iced::window;
+    let catalog = Arc::new(Catalog::embedded().unwrap());
+    let file = std::env::temp_dir().join(format!(
+        "vault-detail-check-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let sample = json!({
+        "id": "neck-1",
+        "itemCode": "eus8n",
+        "gear": "Necklace",
+        "rank": "Epic",
+        "set": "LifestealSet",
+        "level": 90,
+        "enhance": 15,
+        "main": {"type": "HealthPercent", "value": 65},
+        "substats": [
+            {"type": "Speed", "value": 4, "modified": true},
+            {"type": "DefensePercent", "value": 34},
+            {"type": "AttackPercent", "value": 17},
+            {"type": "EffectResistancePercent", "value": 17}
+        ]
+    });
+    let doc = json!({"heroes": [{"code": "c1001"}], "items": [sample]});
+    std::fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let data = Arc::new(Snapshot::read(&file, &catalog).unwrap());
+    std::fs::remove_file(&file).unwrap();
+
+    let piece = &data.inventory.as_ref().unwrap().items[0];
+    let model = piece.model.as_ref().expect("eus8n model");
+    assert_eq!(model.name, "深渊勇士项链");
+    let ranked = piece.recommended_heroes(&catalog);
+    let fit = ranked
+        .iter()
+        .find(|f| f.hero.id == "c2047")
+        .or_else(|| ranked.first())
+        .expect("recommended hero");
+
+    let mut renderer = crate::ui::main_window::tests::test_renderer();
+    let mut app = ShopBotApp::new(e7_core::BotConfig::default());
+    app.fitting.catalog = Some(catalog.clone());
+    app.fitting.inventory.clone_from(&data.inventory);
+    app.fitting.library.initialized = true;
+    app.fitting.library.active = Some(Arc::clone(&data));
+    app.fitting.library.tab = 1;
+    app.fitting.library.selected = Some(0);
+
+    let out_dir = std::env::var_os("E7_UI_RENDER_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &out_dir {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let save_if = |name: &str,
+                   el: &mut Element<'_, Message>,
+                   tree: &mut Tree,
+                   node: &layout::Node,
+                   r: &mut iced::Renderer| {
+        let Some(dir) = &out_dir else {
+            return;
+        };
+        let sz = Size::new(node.size().width.ceil(), node.size().height.ceil());
+        let vp = iced::Rectangle::with_size(sz);
+        el.as_widget_mut().update(
+            tree,
+            &iced::Event::Window(window::Event::RedrawRequested(Instant::now())),
+            Layout::new(node),
+            Cursor::Unavailable,
+            r,
+            &mut iced::advanced::clipboard::Null,
+            &mut iced::advanced::Shell::new(&mut Vec::new()),
+            &vp,
+        );
+        r.reset(vp);
+        el.as_widget().draw(
+            tree,
+            r,
+            &epic::app_theme(),
+            &Default::default(),
+            Layout::new(node),
+            Cursor::Unavailable,
+            &vp,
+        );
+        let px = r.screenshot(Size::new(sz.width as u32, sz.height as u32), 1., epic::BG);
+        ::image::RgbaImage::from_raw(sz.width as u32, sz.height as u32, px)
+            .unwrap()
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+    };
+
+    {
+        let (mut detail_el, w, h) = app.library_detail();
+        let detail_size = Size::new(w as f32, h as f32);
+        let mut tree = Tree::new(detail_el.as_widget());
+        let node = detail_el.as_widget_mut().layout(
+            &mut tree,
+            &mut renderer,
+            &layout::Limits::new(Size::ZERO, detail_size),
+        );
+        assert!(node.size().width <= detail_size.width + 0.5);
+        assert!(node.size().height <= detail_size.height + 0.5);
+        save_if(
+            "gear-detail",
+            &mut detail_el,
+            &mut tree,
+            &node,
+            &mut renderer,
+        );
+    }
+
+    let mut tip_el: Element<'_, Message> = container(hints::affinity(piece, fit))
+        .style(epic::well_style)
+        .into();
+    let tip_max = Size::new(372., 420.);
+    let mut tip_tree = Tree::new(tip_el.as_widget());
+    let tip_node = tip_el.as_widget_mut().layout(
+        &mut tip_tree,
+        &mut renderer,
+        &layout::Limits::new(Size::ZERO, tip_max),
+    );
+    assert!(
+        tip_node.size().width == tip_max.width && tip_node.size().height < tip_max.height,
+        "tooltip {:?} 超出预期尺寸",
+        tip_node.size()
+    );
+    save_if(
+        "rec-tooltip",
+        &mut tip_el,
+        &mut tip_tree,
+        &tip_node,
+        &mut renderer,
+    );
+
+    let tank_hero = catalog
+        .heroes
+        .values()
+        .find(|hero| hero.position_name() == "承伤干扰")
+        .expect("承伤干扰 hero");
+    let tip_max = Size::new(372., 360.);
+    let mut role_el: Element<'_, Message> = container(recommendation_hint_view(tank_hero))
+        .style(epic::well_style)
+        .into();
+    let mut role_tree = Tree::new(role_el.as_widget());
+    let role_node = role_el.as_widget_mut().layout(
+        &mut role_tree,
+        &mut renderer,
+        &layout::Limits::new(Size::ZERO, tip_max),
+    );
+    assert!(
+        role_node.size().width == tip_max.width && role_node.size().height < tip_max.height,
+        "role hint {:?} 超出预期尺寸",
+        role_node.size()
+    );
+    save_if(
+        "role-hint",
+        &mut role_el,
+        &mut role_tree,
+        &role_node,
+        &mut renderer,
+    );
+
+    let ravi_hero = &catalog.heroes["c5019"];
+    let mut ravi_role_el: Element<'_, Message> = container(recommendation_hint_view(ravi_hero))
+        .style(epic::well_style)
+        .into();
+    let mut ravi_role_tree = Tree::new(ravi_role_el.as_widget());
+    let ravi_role_node = ravi_role_el.as_widget_mut().layout(
+        &mut ravi_role_tree,
+        &mut renderer,
+        &layout::Limits::new(Size::ZERO, tip_max),
+    );
+    assert!(
+        ravi_role_node.size().width == tip_max.width && ravi_role_node.size().height <= 300.,
+        "c5019 role hint {:?} 超出预期尺寸",
+        ravi_role_node.size()
+    );
+    save_if(
+        "c5019-role-hint",
+        &mut ravi_role_el,
+        &mut ravi_role_tree,
+        &ravi_role_node,
+        &mut renderer,
+    );
+
+    app.fitting.library.tab = 0;
+    let ravi_pos = data
+        .atlas
+        .iter()
+        .position(|id| id == "c5019")
+        .expect("c5019 in atlas");
+    app.fitting.library.selected = Some(ravi_pos);
+    let (mut ravi_detail, bw, bh) = app.library_detail();
+    let ravi_size = Size::new(bw as f32, bh as f32);
+    let mut ravi_tree = Tree::new(ravi_detail.as_widget());
+    let ravi_node = ravi_detail.as_widget_mut().layout(
+        &mut ravi_tree,
+        &mut renderer,
+        &layout::Limits::new(Size::ZERO, ravi_size),
+    );
+    assert!(ravi_node.size().width <= ravi_size.width + 0.5);
+    assert!(ravi_node.size().height <= ravi_size.height + 0.5);
+    save_if(
+        "c5019-detail",
+        &mut ravi_detail,
+        &mut ravi_tree,
+        &ravi_node,
+        &mut renderer,
+    );
+}
+
+#[test]
 #[ignore = "仅对指定的本地快照做只读校验"]
 fn inspect_all_libraries() {
     let catalog = Catalog::embedded().unwrap();
@@ -2859,4 +3082,250 @@ fn inspect_all_libraries() {
         data.heroes.len(),
         data.counts()
     );
+}
+
+#[test]
+fn plan_borrow_lock_ui_and_persistence() {
+    use iced::advanced::{
+        Layout, Renderer as _, layout, mouse::Cursor, renderer::Headless as _, widget::Tree,
+    };
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("e7-plan-borrow-lock-ui-{nonce}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let catalog = Arc::new(Catalog::embedded().unwrap());
+    let hero = catalog.heroes["c1001"].clone();
+    let gears = [
+        ("Weapon", "Attack", 500),
+        ("Helmet", "Health", 2700),
+        ("Armor", "Defense", 300),
+        ("Necklace", "CriticalHitDamagePercent", 65),
+        ("Ring", "AttackPercent", 60),
+        ("Boots", "Speed", 40),
+    ];
+    let items: Vec<_> = gears
+        .iter()
+        .enumerate()
+        .map(|(s, (g, m, v))| {
+            let sub = if s == 5 {
+                serde_json::json!([{"type": "AttackPercent", "value": 10}])
+            } else {
+                serde_json::json!([{"type": "Speed", "value": 10}])
+            };
+            serde_json::json!({
+                "gear": g,
+                "id": format!("ulock-{nonce}-{s}"),
+                "set": "SpeedSet",
+                "level": 85,
+                "enhance": 15,
+                "main": {"type": m, "value": v},
+                "substats": sub
+            })
+        })
+        .collect();
+    let doc = serde_json::json!({"heroes": [{"code": hero.id, "id": "h-1"}], "items": items});
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let local_dir = dir.join("local");
+    std::fs::create_dir_all(&local_dir).unwrap();
+    let export = dir.join("ui-lock.json");
+    std::fs::write(&export, &bytes).unwrap();
+    let snap = Snapshot::read_without_local(&export, &local_dir, &catalog).unwrap();
+    snap.store(&dir).unwrap();
+    let mut snap = Snapshot::open(&dir, snap.entry, &catalog).unwrap();
+    let inv = {
+        let inventory = Arc::make_mut(snap.inventory.as_mut().unwrap());
+        inventory.set_local_path(local_dir.join(format!("{}.json", snap.entry.key)));
+        snap.inventory.clone().unwrap()
+    };
+
+    let mut app = ShopBotApp::default();
+    app.fitting.catalog = Some(catalog.clone());
+    app.fitting.hero = hero.id.clone();
+    app.fitting.inventory = Some(inv.clone());
+    app.fitting.source = Some(Source::library());
+    app.fitting.applied = Some(app.fitting.goal());
+    app.fitting.library.active = Some(Arc::new(snap));
+
+    let solved = gear::solve(&inv, &hero, &Goal::default()).unwrap();
+    let second = solved[0].clone();
+    app.fitting.plans = Arc::new(vec![solved[0].clone(), second]);
+    app.fitting.selected = 0;
+
+    // 闭锁开关独立于预览方案：无方案、切换选中、重新求解均不影响开关本身
+    assert!(!app.fitting.borrow_lock_on_install);
+    let _ = app.gear_event(Event::TogglePlanLock);
+    assert!(app.fitting.borrow_lock_on_install);
+    let _ = app.gear_event(Event::Select(1));
+    assert!(app.fitting.borrow_lock_on_install);
+    app.fitting.selected = 0;
+
+    // 开关开启时存为备选：副本不得带 borrow_locked，且开关保持开启
+    let _ = app.saved_plan_action(Command::SaveCopy, dir.clone());
+    assert!(
+        !app.fitting
+            .library
+            .active
+            .as_ref()
+            .unwrap()
+            .plans
+            .is_empty(),
+        "SaveCopy 失败 notices={:?}",
+        app.fitting
+            .notices
+            .iter()
+            .map(|n| &n.message)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !app.fitting.library.active.as_ref().unwrap().plans[0].borrow_locked,
+        "存为备选方案不得携带 borrow_locked"
+    );
+    assert!(app.fitting.borrow_lock_on_install);
+
+    // 开关开启时保存为主配装：持久化 borrow_locked = true，开关本身保持原状态
+    let _ = app.saved_plan_action(Command::Install, dir.clone());
+    assert!(app.fitting.borrow_lock_on_install);
+    let primary_idx = app
+        .fitting
+        .library
+        .active
+        .as_ref()
+        .unwrap()
+        .plans
+        .iter()
+        .position(|p| p.role == PlanRole::Primary)
+        .unwrap();
+    let copy_idx = app
+        .fitting
+        .library
+        .active
+        .as_ref()
+        .unwrap()
+        .plans
+        .iter()
+        .position(|p| p.role == PlanRole::Copy)
+        .unwrap();
+    assert!(app.fitting.library.active.as_ref().unwrap().plans[primary_idx].borrow_locked);
+
+    // 只有一个实例时，选中英雄没有显式实例 ID，主配装仍属于本人。
+    assert!(app.fitting.current().unwrap().instance.is_none());
+    let active = app.fitting.library.active.as_ref().unwrap();
+    let inventory = app.fitting.inventory.as_deref().unwrap();
+    let own = vault::borrow_reserved(&active.plans, inventory, &hero);
+    assert_eq!(own, vec![false; 6]);
+    assert_eq!(app.fitting.available, [1; 6]);
+
+    app.fitting.hero = "c1002".into();
+    app.fitting.include_equipped = true;
+    app.fitting.refresh_candidates();
+    assert_eq!(app.fitting.available, [0; 6]);
+    assert!(app.fitting.range_problem().unwrap().contains("主配装锁定"));
+
+    // 详情页连续两次点击切换主配装闭锁（无 digest 冲突），并验证图文按钮在未锁定/已闭锁下离屏布局无溢出
+    app.fitting.library.tab = 3;
+    app.fitting.library.selected = Some(primary_idx);
+    app.fitting.library.initialized = true;
+    let mut renderer = crate::ui::main_window::tests::test_renderer();
+    for (step, expected_locked) in [(0, false), (1, true)] {
+        if expected_locked {
+            app.fitting.plans = Arc::new(vec![solved[0].clone()]);
+        }
+        let _ = app.saved_plan_action(Command::TogglePlanBorrowLock(primary_idx), dir.clone());
+        assert_eq!(app.fitting.available, [usize::from(!expected_locked); 6]);
+        assert!(app.fitting.plans.is_empty());
+        assert_eq!(
+            app.fitting.library.active.as_ref().unwrap().plans[primary_idx].borrow_locked,
+            expected_locked
+        );
+        let (mut detail, w, h) = app.library_detail();
+        let size = Size::new(w as f32, h as f32);
+        let mut tree = Tree::new(detail.as_widget());
+        let node = detail.as_widget_mut().layout(
+            &mut tree,
+            &mut renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        assert!(node.size().width <= size.width + 0.5);
+        assert!(node.size().height <= size.height + 0.5);
+        if let Some(out) = std::env::var_os("E7_UI_RENDER_DIR") {
+            let vp = iced::Rectangle::with_size(size);
+            detail.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Window(iced::window::Event::RedrawRequested(
+                    std::time::Instant::now(),
+                )),
+                Layout::new(&node),
+                Cursor::Unavailable,
+                &mut renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut iced::advanced::Shell::new(&mut Vec::new()),
+                &vp,
+            );
+            renderer.reset(vp);
+            detail.as_widget().draw(
+                &tree,
+                &mut renderer,
+                &epic::app_theme(),
+                &Default::default(),
+                Layout::new(&node),
+                Cursor::Unavailable,
+                &vp,
+            );
+            let px = renderer.screenshot(Size::new(w, h), 1., epic::BG);
+            let out = std::path::PathBuf::from(out);
+            std::fs::create_dir_all(&out).unwrap();
+            ::image::RgbaImage::from_raw(w, h, px)
+                .unwrap()
+                .save(out.join(format!("plan-detail-lock-{step}.png")))
+                .unwrap();
+        }
+    }
+
+    // 对备选方案与越界索引调用切换：安全忽略
+    let _ = app.saved_plan_action(Command::TogglePlanBorrowLock(copy_idx), dir.clone());
+    assert!(!app.fitting.library.active.as_ref().unwrap().plans[copy_idx].borrow_locked);
+    let _ = app.saved_plan_action(Command::TogglePlanBorrowLock(999), dir.clone());
+
+    // 重新从磁盘读取仍为 true
+    let reloaded = vault::saved(
+        &dir,
+        &app.fitting.library.active.as_ref().unwrap().entry.key,
+    )
+    .unwrap()
+    .0;
+    assert!(reloaded[primary_idx].borrow_locked);
+
+    // 关闭开关后再次 Install 同一英雄：覆盖主配装时写入 false
+    app.fitting.hero = hero.id.clone();
+    app.fitting.include_equipped = false;
+    let _ = app.gear_event(Event::TogglePlanLock);
+    assert!(!app.fitting.borrow_lock_on_install);
+    let re_solved = gear::solve(&inv, &hero, &Goal::default()).unwrap();
+    app.fitting.applied = Some(app.fitting.goal());
+    app.fitting.plans = Arc::new(re_solved);
+    app.fitting.selected = 0;
+    let _ = app.saved_plan_action(Command::Install, dir.clone());
+    let primary_after = app
+        .fitting
+        .library
+        .active
+        .as_ref()
+        .unwrap()
+        .plans
+        .iter()
+        .find(|p| p.role == PlanRole::Primary)
+        .unwrap();
+    assert!(!primary_after.borrow_locked);
+
+    // Solved 刷新不改变独立开关状态
+    let _ = app.gear_event(Event::TogglePlanLock);
+    assert!(app.fitting.borrow_lock_on_install);
+    app.fitting.revision += 1;
+    let rev = app.fitting.revision;
+    let _ = app.gear_event(Event::Solved(rev, Ok(Arc::new(Vec::new()))));
+    assert!(app.fitting.borrow_lock_on_install);
+
+    let _ = std::fs::remove_dir_all(dir);
 }

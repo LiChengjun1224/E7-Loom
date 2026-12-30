@@ -107,10 +107,21 @@ impl Frontier {
     }
 }
 
+#[cfg(test)]
 pub fn analyze(
     inventory: &Inventory,
     hero: &Hero,
     goal: &Goal,
+    analysis: Analysis,
+) -> Result<Vec<Build>, String> {
+    analyze_available(inventory, hero, goal, &[], analysis)
+}
+
+pub(crate) fn analyze_available(
+    inventory: &Inventory,
+    hero: &Hero,
+    goal: &Goal,
+    reserved: &[bool],
     analysis: Analysis,
 ) -> Result<Vec<Build>, String> {
     if analysis.axis >= LABELS.len()
@@ -128,7 +139,7 @@ pub fn analyze(
     if analysis.target == Objective::Stat(analysis.axis) {
         return Err("请选两个不同的分析指标".into());
     }
-    search(inventory, hero, goal, &[], Some(analysis))
+    search(inventory, hero, goal, reserved, Some(analysis))
 }
 
 // 同一部位只能分给一个套装。至多三种需求，枚举非空子集即可检查部位争用。
@@ -1072,7 +1083,7 @@ impl Partial {
             stats,
             overflow,
             score: (parts.total * 10.).round() / 10.,
-            score_detail: parts.detail(hero),
+            score_detail: parts.into_detail(hero),
             approximate,
             sets: SETS
                 .iter()

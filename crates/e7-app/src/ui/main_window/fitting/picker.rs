@@ -54,7 +54,13 @@ impl State {
                 name.as_str(),
                 english.as_str(),
                 hero.id.as_str(),
-                hero.recommended().name(),
+                hero.position_name(),
+                if !hero.crit_needed() { "非暴击" } else { "" },
+                if hero.beta {
+                    "beta 未上线 测试"
+                } else {
+                    ""
+                },
             ]
             .into_iter()
             .chain(traits)
@@ -151,7 +157,9 @@ fn card(
             .style(epic::well_style)
             .into(),
     };
-    let portrait = if !owned {
+    let portrait = if hero.beta {
+        library::beta_portrait(portrait, true)
+    } else if !owned {
         library::unowned_portrait(portrait, true)
     } else if stored {
         library::storage_portrait(portrait, true)
@@ -310,6 +318,8 @@ impl ShopBotApp {
                 others.push(entry);
             }
         }
+        owned_matches.sort_by(|a, b| db.hero_sort_key(&a.0).cmp(&db.hero_sort_key(&b.0)));
+        others.sort_by(|a, b| db.hero_sort_key(&a.0).cmp(&db.hero_sort_key(&b.0)));
         selected
             .into_iter()
             .chain(owned_matches)
@@ -1038,5 +1048,57 @@ mod tests {
         assert!(app.fitting.picker.only_selected);
         let _ = app.picker_event(Command::Clear);
         assert!(!app.fitting.picker.only_selected);
+    }
+
+    #[test]
+    fn picker_matches_atlas_sort_order_after_selected_hero() {
+        let mut app = ShopBotApp::default();
+        let catalog = Arc::new(Catalog::embedded().unwrap());
+        app.fitting.catalog = Some(catalog.clone());
+        let doc = serde_json::json!({
+            "heroes": [
+                {"code": "c3001", "id": "u1", "artifact": "ef101"},
+                {"code": "c1001", "id": "u2"},
+                {"code": "c2001", "id": "u3"},
+                {"code": "c1002", "id": "u4"}
+            ],
+            "items": []
+        });
+        app.fitting.inventory = Inventory::from_export(
+            std::path::Path::new("picker-sort.json"),
+            &serde_json::to_vec(&doc).unwrap(),
+            &doc,
+        )
+        .unwrap()
+        .map(Arc::new);
+        app.fitting.hero = "c3001".into();
+
+        let results = app.compute_picker_results();
+        // 第 1 位保持当前选中英雄。
+        assert_eq!(results[0], ("c3001".into(), true));
+
+        let owned_ids: Vec<&str> = results[1..]
+            .iter()
+            .take_while(|(_, owned)| *owned)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        let unowned_ids: Vec<&str> = results[1 + owned_ids.len()..]
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+
+        // 已拥有与未拥有两段均与图鉴 hero_sort_key 完全一致（含同源家族并列与星级降序）。
+        assert_eq!(owned_ids, ["c2001", "c1001", "c1002"]);
+        assert!(
+            owned_ids
+                .windows(2)
+                .all(|w| catalog.hero_sort_key(w[0]) <= catalog.hero_sort_key(w[1]))
+        );
+        assert!(!unowned_ids.is_empty());
+        assert!(
+            unowned_ids
+                .windows(2)
+                .all(|w| catalog.hero_sort_key(w[0]) <= catalog.hero_sort_key(w[1]))
+        );
     }
 }

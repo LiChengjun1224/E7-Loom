@@ -16,29 +16,14 @@ pub(super) fn reference_hint(build: &gear::RankedBuild) -> Element<'_, Message> 
     .size(12)
     .color(epic::GOLD)
     .width(33);
-    let mut hint = row![
+    let hint = row![
         container(text(&build.source).size(12).color(epic::MUTED)).width(66),
         rank,
     ]
-    .height(22)
+    .height(20)
     .align_y(Center)
-    .spacing(6);
-    for part in build.sets.split('＋') {
-        if part == "散件" {
-            hint = hint.push(text("散件").size(11).color(epic::MUTED));
-            continue;
-        }
-        let (name, count) = match part.split_once('×') {
-            Some((name, "2")) => (name, 2),
-            Some((name, "3")) => (name, 3),
-            _ => (part, 1),
-        };
-        if let Some(index) = SETS.iter().position(|set| set.1 == name) {
-            for _ in 0..count {
-                hint = hint.push(icon(20 + index, 19));
-            }
-        }
-    }
+    .spacing(6)
+    .extend(set_icon_elements(&build.sets, 19));
     hint.into()
 }
 
@@ -140,63 +125,13 @@ impl Fitting {
                 text_color: Some(epic::TEXT),
                 ..Default::default()
             });
-        let mut info = column![].spacing(7);
-        if let Some(hero) = self.current() {
-            let active = LABELS
-                .iter()
-                .zip(goal.effective_attributes(hero))
-                .filter_map(|(&name, on)| on.then_some(name))
-                .collect::<Vec<_>>()
-                .join("、");
-            info = info
-                .push(text(recommendation_hint(hero)).size(13).color(epic::GOLD))
-                .push(text(format!("当前计分属性：{active}")).size(12));
-        }
-        let explanation = match self.tag_page {
-            Page::Basics => {
-                "先比较配装目标，再比较属性权重。抢一速先比速度，高速循环兼顾定位，不堆速度会停用速度权重。"
-            }
-            Page::Hero => {
-                "按主力技能的伤害、治疗或护盾评分；也可点选高分参考中的单项面板作为目标。"
-            }
-            Page::Links => {
-                "组合评分可同时兼顾多项属性；帕累托前沿用于对比两项目标的取舍，例如提速与掉伤。"
-            }
-        };
-        info = info
-            .push(separator())
-            .push(text(explanation).size(12))
-            .push(
-                text("配装目标和权重相同时优先成套，再看套装偏好。「套装」过滤散件，必穿哪一套请用「指定套装」。")
-                    .size(12)
-                    .color(epic::MUTED),
-            );
-        if let Some(a) = self.analysis {
-            info = info.push(
-                text(format!(
-                    "当前对比：{} × {}。勾选「有效分」可将其他偏好纳入比较。",
-                    LABELS[a.axis],
-                    analysis::name(a.target)
-                ))
-                .size(12)
-                .color(AMBER),
-            );
-        } else if let Some(slot) = goal.damage_skill {
-            info = info.push(
-                text(format!(
-                    "当前按 S{slot} 伤害排序；取消指定技能后恢复综合评分。"
-                ))
-                .size(12)
-                .color(AMBER),
-            );
-        }
         tooltip(
             container(mark).center(30),
-            container(info).width(300),
+            hints::goals(self, goal),
             tooltip::Position::Bottom,
         )
         .delay(epic::TIP_PREVIEW)
-        .padding(12)
+        .padding(0)
         .gap(6)
         .snap_within_viewport(true)
         .style(epic::well_style)
@@ -381,7 +316,7 @@ impl Fitting {
                 .width(GUTTER)
             ]
             .spacing(GAP)
-            .height(if n == 2 { 40 } else { 39 })
+            .height(31)
             .align_y(Center);
             let name = gear::skills::get(hero, n).map_or("—", |s| s.name.as_str());
             line = line.push(text(name).size(12).width(Length::Fill));
@@ -428,7 +363,9 @@ impl Fitting {
                 .padding(0)
                 .style(|_, status| chip_style(true, status))
                 .on_press(action(Event::ReferenceMenu(!self.reference_menu)));
-                row![trigger].spacing(GAP).align_y(Center)
+                row![hints::reference_tip(trigger, hero, build)]
+                    .spacing(GAP)
+                    .align_y(Center)
             } else {
                 grid_row("暂无参考")
             };
@@ -443,30 +380,9 @@ impl Fitting {
             }
             body = body.push(line);
         }
-        let active = LABELS
-            .iter()
-            .zip(goal.effective_attributes(hero))
-            .filter_map(|(&name, on)| on.then_some(name))
-            .collect::<Vec<_>>()
-            .join("、");
-        let summary_content = column![
-            text("当前英雄参考")
-                .size(12)
-                .font(title_font())
-                .color(epic::GOLD),
-            text(recommendation_hint(hero)).size(12).color(epic::TEXT),
-            text(format!("计分属性：{active}"))
-                .size(11)
-                .color(epic::MUTED),
-        ]
-        .spacing(6);
-        let summary_card = container(summary_content)
-            .padding([10, 12])
-            .width(Length::Fill)
-            .style(epic::well_style);
         // 保持 top_section (Stack) 与 bottom (MouseArea) 标签恒定，避免开关下拉时重建子树。
         let mut top_section = stack![body];
-        let mut bottom = mouse_area(summary_card);
+        let mut bottom = mouse_area(hints::recommendation_summary(hero, goal));
         if self.reference_menu && !builds.is_empty() {
             let mut choices = column![].spacing(2);
             for (i, build) in builds.iter().enumerate() {
@@ -492,17 +408,19 @@ impl Fitting {
                 ]
                 .spacing(5)
                 .align_y(Center);
-                choices = choices.push(
+                choices = choices.push(hints::reference_tip(
                     button(item)
                         .width(Length::Fill)
-                        .padding([2, 6])
+                        .padding([1, 6])
                         .style(|_, status| {
                             let mut style = epic::button_style(ButtonKind::Ghost, status);
                             style.border = iced::Border::default();
                             style
                         })
                         .on_press(action(Event::ReferenceBuild(i))),
-                );
+                    hero,
+                    build,
+                ));
             }
             let menu = container(choices)
                 .width(328)
@@ -521,7 +439,7 @@ impl Fitting {
             bottom = bottom.on_press(dismiss);
         }
         column![top_section, section_rule(), bottom]
-            .spacing(12)
+            .spacing(8)
             .into()
     }
 
@@ -846,7 +764,7 @@ fn with_hint(
                 .size(12)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
         )
-        .max_width(300),
+        .max_width(360),
         tooltip::Position::Top,
     )
     .delay(epic::TIP_DETAIL)
@@ -937,7 +855,21 @@ impl ShopBotApp {
             text("配装目标").size(17).font(title_font()),
             Space::new().width(Length::Fill),
             state.tag_help(&goal),
-            auto,
+            if let Some(hero) = state.current().filter(|_| state.tag_page != Page::Hero) {
+                tooltip(
+                    auto,
+                    recommendation_hint_view(hero),
+                    tooltip::Position::Bottom,
+                )
+                .delay(epic::TIP_PREVIEW)
+                .padding(0)
+                .gap(6)
+                .snap_within_viewport(true)
+                .style(epic::well_style)
+                .into()
+            } else {
+                Element::from(auto)
+            },
             action_button_sized(
                 "完成",
                 Message::Dismiss,

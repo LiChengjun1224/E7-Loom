@@ -48,6 +48,11 @@ fn guide() -> &'static Guide {
         let bytes = include_bytes!("../../../../assets/hero-skills.json.gz");
         let mut data: Guide = serde_json::from_reader(GzDecoder::new(bytes.as_slice()))
             .expect("内置技能图鉴格式异常");
+        for entry in catalog::beta_entries() {
+            data.heroes
+                .entry(entry.id.clone())
+                .or_insert_with(|| entry.skills.clone());
+        }
         for (id, skills) in &mut data.heroes {
             normalize(id, skills);
         }
@@ -81,25 +86,71 @@ impl Skill {
     }
 }
 
-fn effect_index() -> &'static HashMap<&'static str, &'static Effect> {
-    static INDEX: OnceLock<HashMap<&str, &Effect>> = OnceLock::new();
+impl Effect {
+    // 只收起状态标记，不截断名称中的其他括号。
+    pub fn short_name(&self) -> &str {
+        self.name
+            .strip_suffix("（无法解除）")
+            .or_else(|| self.name.strip_suffix("（固有效果）"))
+            .unwrap_or(&self.name)
+    }
+}
+
+struct EffectIndex {
+    full: HashMap<&'static str, &'static Effect>,
+    short: HashMap<&'static str, &'static Effect>,
+    icons: HashMap<&'static str, &'static Effect>,
+}
+
+fn effect_index() -> &'static EffectIndex {
+    static INDEX: OnceLock<EffectIndex> = OnceLock::new();
     INDEX.get_or_init(|| {
-        let mut by_name = HashMap::new();
-        for effect in guide().heroes.values().flatten().flat_map(|s| &s.effects) {
-            let name = effect.name.split('（').next().unwrap();
-            by_name.entry(name).or_insert(effect);
+        let mut full = HashMap::new();
+        let mut short = HashMap::new();
+        let mut icons = HashMap::new();
+        // 同名的随机效果可能有不同候选池，按英雄 ID 固定无上下文查询的顺序。
+        let mut heroes: Vec<_> = guide().heroes.iter().collect();
+        heroes.sort_unstable_by_key(|(id, _)| *id);
+        for effect in heroes
+            .into_iter()
+            .flat_map(|(_, skills)| skills)
+            .flat_map(|s| &s.effects)
+        {
+            full.entry(effect.name.as_str()).or_insert(effect);
+            // 「生命碎片」与「生命碎片（固有效果）」有不同定义，精确匹配优先于简称。
+            if effect.short_name() == effect.name {
+                short.insert(effect.short_name(), effect);
+            } else {
+                short.entry(effect.short_name()).or_insert(effect);
+            }
+            if !effect.icon.is_empty() {
+                icons.entry(effect.icon.as_str()).or_insert(effect);
+            }
         }
-        by_name
+        EffectIndex { full, short, icons }
     })
 }
 
 pub fn effect_by_name(name: &str) -> Option<&'static Effect> {
-    effect_index().get(name).copied()
+    let index = effect_index();
+    index
+        .full
+        .get(name)
+        .or_else(|| index.short.get(name))
+        .copied()
+}
+
+pub fn effect_by_icon(icon: &str) -> Option<&'static Effect> {
+    effect_index().icons.get(icon).copied()
 }
 
 // 专属文本无词条 ID。只识别明确的效果，避开技能名、属性加成和触发条件。
 pub fn exclusive_effects(note: &str) -> Vec<&'static Effect> {
-    let index = effect_index();
+    let EffectIndex {
+        short: index,
+        full: index_full,
+        ..
+    } = effect_index();
     static POWER: OnceLock<Effect> = OnceLock::new();
     if note.contains("魔神之力（无法解除）") {
         return vec![POWER.get_or_init(|| Effect {
@@ -131,10 +182,21 @@ pub fn exclusive_effects(note: &str) -> Vec<&'static Effect> {
             _ => true,
         };
         if applies {
-            result.push(effect);
+            // 同名普通效果和固有效果同时存在时，优先原文明确指向的全名。
+            let qualified = ["（固有效果）", "（无法解除）"]
+                .into_iter()
+                .find_map(|suffix| {
+                    let full = format!("{name}{suffix}");
+                    if note.contains(&full) {
+                        index_full.get(full.as_str()).copied()
+                    } else {
+                        None
+                    }
+                });
+            result.push(qualified.unwrap_or(effect));
         }
     }
-    result.sort_by_key(|e| note.find(e.name.split('（').next().unwrap()));
+    result.sort_by_key(|e| note.find(e.short_name()));
     result
 }
 
@@ -143,6 +205,23 @@ fn normalize(id: &str, [s1, s2, s3]: &mut [Skill; 3]) {
     const BASE: &str = "技能倍率";
     const BURN: &str = "灵魂燃烧倍率";
     for skill in [&mut *s1, &mut *s2, &mut *s3] {
+        if skill.description.contains("闪避") {
+            skill.description = skill.description.replace("闪避", "回避");
+        }
+        for row in skill.multipliers.iter_mut().flat_map(|g| &mut g.rows) {
+            if row.contains("(击杀)") {
+                *row = row.replace("(击杀)", "（消灭目标时）");
+            }
+        }
+        for effect in &mut skill.effects {
+            if matches!(effect.icon.as_str(), "stic_pen_up" | "stic_pen_up2")
+                && effect.description.contains("穿透。发动单一攻击时")
+            {
+                effect.description = effect
+                    .description
+                    .replace("穿透。发动单一攻击时", "穿透。\n发动单一攻击时");
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         skill.multipliers.retain_mut(|g| {
             if matches!(g.rows.as_slice(), [a,b,..] if a=="基础倍率(Attack Rate)：0" && b=="修正倍率(Pow)：1")
@@ -214,6 +293,40 @@ fn normalize(id: &str, [s1, s2, s3]: &mut [Skill; 3]) {
             for g in &mut s2.multipliers {
                 if g.title.strip_suffix("倍率") == Some(&s1.name) {
                     g.title.insert_str(0, "反击 · ");
+                }
+            }
+        }
+        "c5019" => {
+            const BUFF_SCALE: &str = "伤害加成：每 1 个自身强化 +7%";
+            for g in &mut s1.multipliers {
+                if matches!(g.title.as_str(), BASE | BURN)
+                    && !g.rows.iter().any(|r| r == BUFF_SCALE)
+                {
+                    g.rows.push(BUFF_SCALE.into());
+                }
+            }
+            for (name, icon, description) in [
+                ("暴击率提升", "stic_cri_up", "暴击率提升50%。"),
+                ("暴击伤害提升", "stic_cridmg_up", "暴击伤害提升70%。"),
+                (
+                    "突破弱点",
+                    "stic_att_inc",
+                    "攻击时，伤害量提升20%。攻击后解除。",
+                ),
+                ("攻击力大幅提升", "stic_att_up2", "攻击力提升75%。"),
+                (
+                    "穿透大幅提升",
+                    "stic_pen_up2",
+                    "攻击时，对目标造成35%的防御力穿透。\n发动单一攻击时，效果提升为2倍。攻击后解除。",
+                ),
+            ] {
+                if !s2.effects.iter().any(|e| e.name == name) {
+                    s2.effects.push(Effect {
+                        name: name.into(),
+                        kind: "buff".into(),
+                        icon: icon.into(),
+                        description: description.into(),
+                    });
                 }
             }
         }
@@ -366,6 +479,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn qualified_effects_do_not_shadow_plain_names() {
+        let normal = effect_by_name("生命碎片").unwrap();
+        let innate = effect_by_name("生命碎片（固有效果）").unwrap();
+        assert_eq!(normal.kind, "common");
+        assert_eq!(innate.kind, "buff");
+        assert_eq!(normal.name, innate.short_name());
+        assert_eq!(exclusive_effects(&innate.name)[0].name, innate.name);
+        assert_eq!(effect_by_name("魄力").unwrap().name, "魄力（无法解除）");
+        assert_ne!(
+            effect_by_name("命中提升").unwrap().icon,
+            effect_by_name("效果命中提升").unwrap().icon
+        );
+    }
+
+    #[test]
     fn psyche_has_one_s2_rate_and_hit_only_soulburn() {
         let db = Catalog::embedded().unwrap();
         let hero = &db.heroes["c2188"];
@@ -477,6 +605,31 @@ mod tests {
         );
         assert_eq!(first.multipliers[2].title, "拥绞倍率");
         assert!(get(fenne, 2).unwrap().multipliers[0].rows[0].contains("防护罩"));
+        let ravi = &catalog.heroes["c5019"];
+        let ravi_s1 = get(ravi, 1).unwrap();
+        assert_eq!(ravi_s1.multipliers.len(), 2);
+        for g in &ravi_s1.multipliers {
+            assert!(
+                g.rows.iter().any(|r| r == "伤害加成：每 1 个自身强化 +7%"),
+                "c5019 S1 {} 缺少强化增伤倍率",
+                g.title
+            );
+        }
+        let ravi_s2 = get(ravi, 2).unwrap();
+        for name in [
+            "额外回合",
+            "基于生命值消耗量的强化效果",
+            "暴击率提升",
+            "暴击伤害提升",
+            "突破弱点",
+            "攻击力大幅提升",
+            "穿透大幅提升",
+        ] {
+            assert!(
+                ravi_s2.effects.iter().any(|e| e.name == name),
+                "c5019 S2 缺少词条 {name}"
+            );
+        }
         assert!(get(fenne, 0).is_none());
     }
 }

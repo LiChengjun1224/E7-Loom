@@ -48,7 +48,7 @@ fn capped_panel_and_comparison_layout_with_overflow_offscreen() {
         accessories: Default::default(),
         imprint: None,
         score: 0.,
-        score_detail: String::new(),
+        score_detail: Default::default(),
         approximate: false,
     };
     let mut plan = worn.clone();
@@ -898,6 +898,7 @@ fn reset_clears_plans_applied_goal_and_counts() {
         level: Some(15),
         exclusive_value: None,
         imported: true,
+        ..Default::default()
     };
     app.fitting.imprint = Some(ImprintChoice::default());
     app.fitting.excluded[0] = true; // 排除生命套装：六件均为生命套，计数归零
@@ -908,7 +909,7 @@ fn reset_clears_plans_applied_goal_and_counts() {
         accessories: Accessories::default(),
         imprint: None,
         score: 0.,
-        score_detail: String::new(),
+        score_detail: Default::default(),
         sets: vec![],
         pieces: vec![],
         approximate: false,
@@ -948,6 +949,7 @@ fn panel_preview_reflects_draft_accessories_imprint_and_exclusive() {
         level: Some(0),
         exclusive_value: None,
         imported: true,
+        ..Default::default()
     };
     let low = panel_preview(&senya, &app.fitting, None, None).0;
     app.fitting.accessories.level = Some(30);
@@ -1641,12 +1643,19 @@ fn render_tag_pages() {
             &layout::Limits::new(Size::ZERO, size),
         );
         let panel = Layout::new(&node);
-        let body = panel.child(0).child(2).child(0);
+        let scroll = panel.child(0).child(2);
+        let body = scroll.child(0);
         assert_eq!(
             body.children().count(),
             if page == traits::Page::Basics { 3 } else { 1 }
         );
         assert!(body.bounds().width <= size.width);
+        assert!(
+            body.bounds().height <= scroll.bounds().height + 0.5,
+            "page {page:?} overflowed scroll viewport: body={} > scroll={}",
+            body.bounds().height,
+            scroll.bounds().height
+        );
         control.as_widget_mut().update(
             &mut tree,
             &iced::Event::Window(iced::window::Event::RedrawRequested(
@@ -1676,6 +1685,39 @@ fn render_tag_pages() {
                 .filter(|p| p[1] > 200 && p[0] < 150 && p[2] > 160)
                 .count()
                 > 200
+        );
+    }
+
+    // 全部 396 位英雄在「技能与参考」页都应一页展示无滚动条。
+    app.fitting.tag_page = traits::Page::Hero;
+    app.fitting.analysis = None;
+    let size = Size::new(640., TAG_PANEL_HEIGHT as f32);
+    let ids: Vec<String> = app
+        .fitting
+        .catalog
+        .as_ref()
+        .unwrap()
+        .heroes
+        .keys()
+        .cloned()
+        .collect();
+    for id in ids {
+        app.fitting.hero = id.clone();
+        let mut control = app.gear_tags();
+        let mut tree = Tree::new(control.as_widget());
+        let node = control.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        let panel = Layout::new(&node);
+        let scroll = panel.child(0).child(2);
+        let body = scroll.child(0);
+        assert!(
+            body.bounds().height <= scroll.bounds().height + 0.5,
+            "hero {id} overflowed Hero tab: body={} > scroll={}",
+            body.bounds().height,
+            scroll.bounds().height
         );
     }
 }
@@ -2940,7 +2982,7 @@ fn conversion_hints_follow_strict_useful_selection_even_after_turning_strict_off
         stats: [0.; 9],
         overflow: Default::default(),
         score: 0.,
-        score_detail: String::new(),
+        score_detail: Default::default(),
         sets: vec!["速度".into(), "暴击".into()],
         pieces: inventory.items.clone(),
         approximate: false,
@@ -3136,7 +3178,7 @@ fn recommendations_deduplicate_current_gear_regardless_of_order_or_bonuses() {
         stats: [0.; 9],
         overflow: Default::default(),
         score: 0.,
-        score_detail: String::new(),
+        score_detail: Default::default(),
         sets: vec![],
         pieces,
         approximate: false,
@@ -3599,7 +3641,7 @@ fn reforge_toggle_and_piece_score_preview_link_with_conversion_hints() {
     );
     assert_eq!(
         text,
-        "净化转换 · 0次强化\n推荐：暴伤 5-8%\n预计：轻度亏损 -0.6 分"
+        "净化转换 · 0次强化\n推荐：暴伤 5~8%\n预计：轻度亏损 -0.6 分"
     );
 
     // 离屏验证重铸预览开启/关闭时的装备卡片（含可点分数）和整页在窄屏/默认/宽屏下无重叠、无换行溢出。
@@ -3703,6 +3745,8 @@ fn mechanic_panel_keeps_layout_when_values_change() {
         ("c1004", 1, Edit::Focus(2)),
         ("c1009", 3, Edit::SecondaryTarget),
         ("c5110", 1, Edit::AlternateAttack),
+        ("c5019", 1, Edit::SelfCurrentHp("60".into())),
+        ("c5019", 3, Edit::SelfCurrentHp("40".into())),
     ] {
         app.fitting.hero = id.into();
         for width in [338., 460.] {
@@ -3728,6 +3772,25 @@ fn mechanic_panel_keeps_layout_when_values_change() {
             assert_eq!(bounds[0], bounds[1], "{id} {width}");
         }
     }
+}
+
+#[test]
+fn battle_terms_follow_the_skill_catalog() {
+    for i in 0..gear::battle::EFFECT_COUNT {
+        let (short, key) = range::effect_info(i);
+        if i == 7 {
+            assert_eq!(short, "属性克制");
+            continue;
+        }
+        let entry = gear::skills::effect_by_icon(key.strip_prefix("effect/").unwrap()).unwrap();
+        assert_eq!(short, entry.short_name());
+        assert_eq!(range::effect_full_name(i), entry.name);
+    }
+    assert_eq!(range::effect_info(3), range::effect_info(11));
+    assert_eq!(range::effect_info(17).0, "命中提升");
+    assert_eq!(&LABELS[6..8], &["效命", "效抗"]);
+    assert_eq!(&STAT_NAMES[6..8], &["效果命中", "效果抗性"]);
+    assert_eq!((SETS[5].1, SETS[9].1), ("命中", "抵抗"));
 }
 
 #[test]
@@ -3912,7 +3975,7 @@ fn hint_body_wraps_long_unbroken_filename_without_overflowing() {
             .layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
     let bounds = node.bounds();
     assert!(
-        bounds.width <= 300.5,
+        bounds.width <= 368.5,
         "hint card must stay within max_width + padding, got {}",
         bounds.width
     );
@@ -4063,7 +4126,7 @@ fn weight_sliders_sync_with_strict_toggle_and_useful_edits() {
     app.fitting.hero = "c1002".into();
     app.fitting.style = Some(Style::Control);
     let hero = app.fitting.current().unwrap().clone();
-    let excluded = [0usize, 4, 5, 7];
+    let excluded = [0usize, 4, 5, 7, 8];
     let default_useful = app.fitting.goal().effective_attributes(&hero);
     for &i in &excluded {
         assert!(!default_useful[i], "expected stat {i} excluded by default");
@@ -4074,7 +4137,7 @@ fn weight_sliders_sync_with_strict_toggle_and_useful_edits() {
         assert!(weight_has_slider(&app, false, i), "default {i}");
     }
 
-    // 2. 打开纯净（useful = None）：被排除属性立即切换为「已排除」，无需先点击属性名。
+    // 2. 打开纯净（useful = None）：被排除属性（含普通英雄的夹攻率）立即切换为「已排除」。
     let _ = app.gear_event(Event::Strict(true));
     for (i, &expected) in default_useful.iter().enumerate() {
         assert_eq!(
@@ -4083,11 +4146,18 @@ fn weight_sliders_sync_with_strict_toggle_and_useful_edits() {
             "strict on (auto) {i}"
         );
     }
+    assert!(!weight_has_slider(&app, false, 8));
+
+    // 2b. 指定夹攻套时，纯净模式下夹攻率自动纳入并显示滑块；取消指定后恢复排除。
+    app.fitting.sets[0] = Some(gear::UNITY_SET);
+    assert!(weight_has_slider(&app, false, 8));
+    app.fitting.sets[0] = None;
+    assert!(!weight_has_slider(&app, false, 8));
 
     // 3. 点击单个属性名纳入（useful = Some）：仅该属性出现滑块，其余保持同步。
     let _ = app.gear_event(Event::Useful(0));
     assert!(weight_has_slider(&app, false, 0));
-    for &i in &[4usize, 5, 7] {
+    for &i in &[4usize, 5, 7, 8] {
         assert!(!weight_has_slider(&app, false, i), "after toggle {i}");
     }
     // 再次点击排除攻击后，滑块立即收起。
@@ -4241,7 +4311,7 @@ fn plan_limit_uses_stepper_box_and_repeating_steppers() {
                     accessories: Accessories::default(),
                     imprint: None,
                     score: 0.,
-                    score_detail: String::new(),
+                    score_detail: Default::default(),
                     sets: vec![],
                     pieces: vec![],
                     approximate: false,

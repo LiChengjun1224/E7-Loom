@@ -39,6 +39,7 @@ class ReleaseTests(unittest.TestCase):
             exe = root / 'test.exe'
             (root / 'assets/ui').mkdir(parents=True)
             (root / 'assets/ui/LUCIDE-LICENSE.txt').write_text('lucide-license', encoding='utf-8')
+            (root / 'assets/ui/LOOM-HINT-LICENSE.txt').write_text('hint-license', encoding='utf-8')
             (root / 'assets/E7M-LICENSE.txt').write_text('e7m-license', encoding='utf-8')
             exe.write_bytes(b'test executable')
             dist = root / 'release' / 'portable'
@@ -62,6 +63,7 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(version_info['name'], 'E7-Loom')
                 self.assertEqual(version_info['version'], '0.1.0')
                 self.assertIn(b'lucide-license', package.read('LICENSE.txt'))
+                self.assertIn(b'hint-license', package.read('LICENSE.txt'))
                 self.assertIn(b'e7m-license', package.read('LICENSE.txt'))
                 lines = package.read('SHA256SUMS.txt').decode('ascii').splitlines()
                 self.assertEqual(len(lines), 5)

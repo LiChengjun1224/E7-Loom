@@ -4,14 +4,14 @@ use image::RgbImage;
 
 use super::context::RunnerContext;
 use super::states::{IdleState, PurchasingState};
-use super::{state_label, State, StateId, StateMachine, TransitionReason};
+use super::{State, StateId, StateMachine, TransitionReason, state_label};
 use crate::config::{BotConfig, StopConditions};
 
 use crate::item::ItemKind;
 use crate::ports::{ActionOutcome, Detector, PageSignals, ScanOutcome};
 use crate::runner::{AutomationRunner, RunnerEvent};
 use crate::testing::{
-    detection_with_buy, empty_outcome, outcome_with, StubActions, StubCapture, StubDetector,
+    StubActions, StubCapture, StubDetector, detection_with_buy, empty_outcome, outcome_with,
 };
 
 fn context() -> RunnerContext {
@@ -479,6 +479,256 @@ fn unknown_input_outcome_stops_the_workflow() {
     }
 
     assert_eq!(final_reason.as_deref(), Some("effect_outcome_unknown"));
+}
+
+// 首次颜色命中只能看见另一行，补扫才有待购买的圣约书签。
+struct SplitScan;
+
+impl Detector for SplitScan {
+    fn scan(&self, _: &RgbImage) -> ScanOutcome {
+        outcome_with(vec![detection_with_buy(ItemKind::MysticMedal, 100, 100)])
+    }
+
+    fn complete_scan(&self, _: &RgbImage, scan: &mut ScanOutcome) {
+        scan.detections.extend(
+            outcome_with(vec![detection_with_buy(
+                ItemKind::CovenantBookmark,
+                100,
+                240,
+            )])
+            .detections,
+        );
+    }
+
+    fn icon_confidence(&self) -> f32 {
+        0.9
+    }
+}
+
+fn split_scan_context() -> RunnerContext {
+    let mut ctx = context();
+    ctx.config.fake_mode = false;
+    ctx.last_image = Some(RgbImage::new(64, 48));
+    ctx.detector = Box::new(SplitScan);
+    ctx.flow.max_mystery = 0;
+    ctx.reliable_empty_scan_count = 1;
+    assert_eq!(
+        super::states::DetectingState.execute(&mut ctx),
+        Some(StateId::Purchasing)
+    );
+    ctx
+}
+
+#[test]
+fn shop_recheck_finds_target_visible_only_in_full_scan() {
+    let mut ctx = split_scan_context();
+    assert_eq!(
+        PurchasingState.execute(&mut ctx),
+        Some(StateId::ConfirmingPurchase)
+    );
+    let pending = ctx.flow.pending_purchase.unwrap();
+    assert_eq!(pending.item_kind, ItemKind::CovenantBookmark);
+    assert_eq!(pending.buy_y, Some(240));
+}
+
+#[test]
+fn shop_recheck_never_credits_target_hidden_by_fast_scan() {
+    let mut ctx = split_scan_context();
+    ctx.detector = Box::new(StubDetector::new(vec![outcome_with(vec![
+        detection_with_buy(ItemKind::CovenantBookmark, 100, 240),
+    ])]));
+    assert_eq!(
+        PurchasingState.execute(&mut ctx),
+        Some(StateId::ConfirmingPurchase)
+    );
+    ctx.flow.pending_purchase.as_mut().unwrap().confirmed = true;
+    ctx.flow.purchase_settle_until_ms = 0;
+    ctx.flow.purchase_verify_deadline_ms = ctx.now_ms() + 5000;
+    ctx.actions = Box::new(StubActions {
+        purchase_completed_result: true,
+        ..Default::default()
+    });
+    ctx.detector = Box::new(SplitScan);
+    assert_eq!(
+        super::states::VerifyingPurchaseState.execute(&mut ctx),
+        Some(StateId::VerifyingPurchase)
+    );
+    assert_eq!(ctx.stats.covenant_purchases, 0);
+}
+
+#[test]
+fn shop_recheck_unreliable_empty_after_slow_capture_preserves_confirmation() {
+    let mut ctx = split_scan_context();
+    assert_eq!(
+        PurchasingState.execute(&mut ctx),
+        Some(StateId::ConfirmingPurchase)
+    );
+    ctx.flow.pending_purchase.as_mut().unwrap().confirmed = true;
+    ctx.flow.purchase_verify_deadline_ms = ctx.now_ms() + 5000;
+    ctx.actions = Box::new(StubActions {
+        purchase_completed_result: true,
+        ..Default::default()
+    });
+    ctx.detector = Box::new(StubDetector::new(vec![ScanOutcome {
+        reliable_empty: false,
+        ..empty_outcome()
+    }]));
+    let mut machine = StateMachine::with_default_states();
+    machine.transition_to(StateId::VerifyingPurchase, &mut ctx);
+    ctx.advance_clock_ms(2500);
+    machine.tick(&mut ctx);
+    assert_eq!(machine.current_state_id(), Some(StateId::VerifyingPurchase));
+    assert_eq!(ctx.stats.covenant_purchases, 0);
+    assert!(ctx.flow.pending_purchase.unwrap().confirmed);
+    machine.tick(&mut ctx);
+    assert_eq!(ctx.stats.covenant_purchases, 1);
+    assert!(ctx.flow.pending_purchase.is_none());
+}
+
+#[test]
+fn shop_recheck_expired_purchase_cannot_credit_or_retry() {
+    for confirmed in [true, false] {
+        let mut ctx = split_scan_context();
+        assert_eq!(
+            PurchasingState.execute(&mut ctx),
+            Some(StateId::ConfirmingPurchase)
+        );
+        ctx.flow.pending_purchase.as_mut().unwrap().confirmed = confirmed;
+        ctx.flow.purchase_verify_deadline_ms = ctx.now_ms() + 5000;
+        ctx.actions = Box::new(StubActions {
+            purchase_completed_result: true,
+            ..Default::default()
+        });
+        if confirmed {
+            ctx.detector = Box::new(StubDetector::new(vec![empty_outcome()]));
+        }
+        ctx.advance_clock_ms(5001);
+        assert_eq!(
+            super::states::VerifyingPurchaseState.execute(&mut ctx),
+            Some(StateId::Idle)
+        );
+        assert_eq!(
+            ctx.stop_reason.as_deref(),
+            Some("purchase_unverified_disappearance")
+        );
+        assert_eq!(ctx.stats.covenant_purchases, 0);
+        assert_eq!(ctx.action_audit.len(), 1);
+    }
+}
+
+#[test]
+fn shop_recheck_expired_purchase_dialog_cannot_be_confirmed() {
+    let mut ctx = split_scan_context();
+    assert_eq!(
+        PurchasingState.execute(&mut ctx),
+        Some(StateId::ConfirmingPurchase)
+    );
+    ctx.actions = Box::new(StubActions {
+        dialog_open: true,
+        dialog_matches: Some(true),
+        ..Default::default()
+    });
+    let mut confirm = super::states::ConfirmingPurchaseState;
+    confirm.enter(&mut ctx);
+    ctx.advance_clock_ms(crate::shop_flow::PURCHASE_SETTLE_MS);
+    assert_eq!(confirm.execute(&mut ctx), Some(StateId::ConfirmingPurchase));
+    ctx.advance_clock_ms(2_000);
+    assert_eq!(confirm.execute(&mut ctx), Some(StateId::CancelingPurchase));
+    assert!(!ctx.flow.pending_purchase.unwrap().confirmed);
+    assert_eq!(ctx.action_audit.len(), 1);
+}
+
+#[test]
+fn shop_recheck_expired_refresh_is_not_confirmed_even_when_dialog_stabilizes() {
+    let mut ctx = context();
+    ctx.config.fake_mode = false;
+    ctx.last_image = Some(RgbImage::new(64, 48));
+    let mut refresh = super::states::RefreshingState;
+    refresh.enter(&mut ctx);
+    assert_eq!(refresh.execute(&mut ctx), Some(StateId::ConfirmingRefresh));
+    let mut confirm = super::states::ConfirmingRefreshState;
+    confirm.enter(&mut ctx);
+    ctx.actions = Box::new(StubActions {
+        dialog_open: true,
+        ..Default::default()
+    });
+    assert_eq!(confirm.execute(&mut ctx), Some(StateId::ConfirmingRefresh));
+    ctx.advance_clock_ms(crate::shop_flow::REFRESH_VERIFY_MS);
+    assert_eq!(confirm.execute(&mut ctx), Some(StateId::Idle));
+    assert_eq!(
+        ctx.stop_reason.as_deref(),
+        Some("refresh_dialog_unverified")
+    );
+    assert_eq!(ctx.action_audit.len(), 1);
+}
+
+#[test]
+fn shop_recheck_zero_price_cannot_bypass_skystone_budget() {
+    let mut ctx = context();
+    ctx.config.profile.refresh_cost_skystones = 0;
+    ctx.config.stop_conditions.max_skystones = Some(3);
+    assert_eq!(ctx.config.stop_conditions.refresh_budget(0), 0);
+    ctx.flow = crate::ShopFlow::new(&ctx.config);
+    assert!(ctx.flow.refresh_cap_reached(&ctx.stats));
+}
+
+#[test]
+fn shop_recheck_rejected_refresh_cannot_claim_a_late_dialog() {
+    let mut ctx = context();
+    ctx.config.fake_mode = false;
+    ctx.last_image = Some(RgbImage::new(64, 48));
+    ctx.actions = Box::new(StubActions {
+        refresh_shop_result: ActionOutcome::Rejected,
+        ..Default::default()
+    });
+    let mut refresh = super::states::RefreshingState;
+    refresh.enter(&mut ctx);
+    assert_eq!(refresh.execute(&mut ctx), Some(StateId::Refreshing));
+    ctx.actions = Box::new(StubActions {
+        dialog_open: true,
+        ..Default::default()
+    });
+    ctx.detector = Box::new(ScriptedDetector::new(
+        0,
+        ItemKind::MysticMedal,
+        PageSignals {
+            rows_ready: Some(false),
+            ..Default::default()
+        },
+    ));
+    assert_eq!(refresh.execute(&mut ctx), Some(StateId::Idle));
+    assert_eq!(
+        ctx.stop_reason.as_deref(),
+        Some("unowned_confirmation_denied")
+    );
+    assert_eq!(ctx.action_audit.len(), 1);
+    assert_eq!(ctx.stats.skystones_used, 0);
+}
+
+#[test]
+fn shop_recheck_window_change_and_repeated_rejection_do_not_wait_for_natural_refresh() {
+    for (outcome, count) in [
+        (ActionOutcome::WindowChanged, 1),
+        (ActionOutcome::Rejected, 2),
+    ] {
+        let mut ctx = context();
+        ctx.config.fake_mode = false;
+        ctx.last_image = Some(RgbImage::new(64, 48));
+        ctx.actions = Box::new(StubActions {
+            refresh_shop_result: outcome,
+            ..Default::default()
+        });
+        let mut refresh = super::states::RefreshingState;
+        refresh.enter(&mut ctx);
+        for _ in 1..count {
+            assert_eq!(refresh.execute(&mut ctx), Some(StateId::Refreshing));
+            ctx.advance_clock_ms(450);
+        }
+        assert_eq!(refresh.execute(&mut ctx), Some(StateId::Idle));
+        assert_eq!(ctx.action_audit.len(), count);
+        assert!(!ctx.flow.waiting_natural);
+        assert_eq!(ctx.stats.skystones_used, 0);
+    }
 }
 
 #[test]

@@ -96,7 +96,7 @@ impl Range {
     }
 
     fn effect_button(&self, hero: &Hero, index: usize) -> Element<'static, Message> {
-        let (name, key) = EFFECTS[index];
+        let (name, key) = effect_info(index);
         let icon = if index == 7 {
             artwork(&format!("element/{}", element_info(&hero.element).0), 19)
         } else {
@@ -126,19 +126,30 @@ impl Range {
         let hint = match index {
             _ if !allowed => "当前英雄或形态机制下该效果不生效",
             15 => "暴击率提升 50%，影响期望伤害",
-            16 => "单体攻击穿透 50%，其他攻击穿透 25%",
+            16 => "单一攻击穿透 50%，其他攻击穿透 25%",
             17 => "命中提升 50%，影响期望伤害",
             18 => "命中降低 50%，影响期望伤害",
-            19 => "视为目标有防护罩，触发对应技能条件，不扣除护盾吸收量",
+            19 => "视为目标有防护罩，触发对应技能条件，不扣除防护罩吸收量",
             20 => "暴击抗性提升 50%，影响期望伤害",
-            21 => "穿透抗性提升 50%，与输入的抗性合计不超过 100%",
+            21 => "穿透抗性提升 50%，与输入的穿透抗性合计不超过 100%",
             22 => "回避提升 50%，影响期望伤害",
             23 | 24 => "计入自动弱化数，触发对应技能条件",
             25 => "计入自动弱化数，降低目标暴击抗性和回避，触发对应技能条件",
-            26 => "受到群体攻击时减伤 50%，与伤害减免取较高值",
-            _ => return control.into(),
+            26 => "受到全体攻击时伤害降低 50%，与手动设置取较高值",
+            _ => "",
         };
-        tip(control, hint, tooltip::Position::Top)
+        if let Some(effect) = battle_effect(index) {
+            let detail = if hint.is_empty() {
+                effect.description.as_str()
+            } else {
+                hint
+            };
+            toolbar_hint(control, &effect.name, detail)
+        } else if !hint.is_empty() {
+            tip(control, hint, tooltip::Position::Top)
+        } else {
+            control.into()
+        }
     }
 
     fn effects(&self, hero: &Hero, target: bool) -> Element<'static, Message> {
@@ -215,7 +226,7 @@ impl Range {
                 [1000, 1500, 2000, 2500],
             ),
             (
-                "伤害减免",
+                "伤害降低",
                 &self.reduction,
                 Edit::Reduction,
                 0,
@@ -224,7 +235,7 @@ impl Range {
                 [0, 15, 30, 50],
             ),
             (
-                "防御穿透抵抗",
+                "穿透抗性",
                 &self.resist,
                 Edit::Resist,
                 0,

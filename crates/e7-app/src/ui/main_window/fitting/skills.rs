@@ -14,9 +14,12 @@ pub(super) fn icon(hero: &Hero, slot: u8, size: u32) -> Element<'static, Message
 
 fn format_multiplier_row(hero_id: &str, slot: u8, line: &str) -> (Option<String>, String) {
     match (hero_id, slot) {
+        ("c2129" | "c2069", 3) if line.starts_with("防御穿透：") => {
+            (Some("防御穿透".into()), "每层 35%，最多 2 层（70%）".into())
+        }
         ("c5002", 3) if line.starts_with("额外伤害：") => (
             Some("额外伤害".into()),
-            "20% 自身最大生命（每点斗志 +0.5%，最高 70%）".into(),
+            "20% 自身最大生命值（每点斗志 +0.5%，最高 70%）".into(),
         ),
         ("c5069", 1) if line.starts_with("固定额外伤害：") => (
             Some("固定伤害".into()),
@@ -59,9 +62,16 @@ fn extra_damage_rows(
 ) -> &'static [(&'static str, &'static str)] {
     if (hero_id, slot) == ("c5050", 2) {
         return if title == "洗牌倍率" {
-            &[("额外伤害", "目标挑衅/指定挑衅时按目标最大生命")]
+            &[("额外伤害", "目标挑衅/指定挑衅时按目标最大生命值")]
         } else {
             &[]
+        };
+    }
+    if (hero_id, slot) == ("c4158", 3) {
+        return match index {
+            0 => &[("额外伤害", "60% 自身攻击（全体）")],
+            1 => &[("额外伤害", "80% 自身攻击（全体）")],
+            _ => &[],
         };
     }
     if index != 0 {
@@ -76,9 +86,9 @@ fn extra_damage_rows(
         ("c1147", 3) => &[("固定伤害", "每点专注 2000")],
         ("c1162", 2) => {
             if option == 2 {
-                &[("额外伤害", "20% 自身与前排最大生命")]
+                &[("额外伤害", "20% 自身与前排最大生命值")]
             } else {
-                &[("额外伤害", "15% 自身与前排最大生命")]
+                &[("额外伤害", "15% 自身与前排最大生命值")]
             }
         }
         ("c1168", 3) => &[("固定伤害", "7000")],
@@ -89,12 +99,11 @@ fn extra_damage_rows(
         ("c2101", 3) => &[("额外伤害", "满专注时目标伤口 60%")],
         ("c2165", 1) => &[("额外伤害", "魄力时目标伤口 50%")],
         ("c2165", 3) => &[("额外伤害", "魄力时目标伤口 100%")],
-        ("c3073", 3) => &[("额外伤害", "目标睡眠时 20% 目标最大生命")],
+        ("c3073", 3) => &[("额外伤害", "目标睡眠时 20% 目标最大生命值")],
         ("c3135", 1 | 3) => &[("固定伤害", "500（S2 每次反击 +1500，最多 5 层）")],
         ("c3157", 1) => &[("固定伤害", "目标每带 1 弱化 1000")],
         ("c3157", 3) => &[("固定伤害", "目标每带 1 弱化 1500")],
-        ("c4073", 3) => &[("额外伤害", "目标睡眠时 30% 目标最大生命")],
-        ("c4158", 3) => &[("额外伤害", "按自身攻击对全体造成")],
+        ("c4073", 3) => &[("额外伤害", "目标睡眠时 30% 目标最大生命值")],
         ("c5070", 1) => &[("额外伤害", "90% 自身防御")],
         ("c5112", 1) => &[("固定伤害", "1000")],
         ("c5112", 3) => &[("固定伤害", "3000")],
@@ -231,6 +240,7 @@ fn resource_note(source: &str) -> Option<(usize, usize, usize, iced::Color)> {
     Some((open.len_utf8(), end, close.len_utf8(), color))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn hint<'a>(
     content: impl Into<Element<'a, Message>>,
     hero: &Hero,
@@ -239,6 +249,7 @@ pub(super) fn hint<'a>(
     alternate: Option<bool>,
     applied: [u8; 3],
     equipped: Option<gear::skills::Exclusive>,
+    preview_stats: Option<gear::Stats>,
 ) -> Element<'a, Message> {
     let delay = HINT_DELAY * 3 / 2;
     let selected = match alternate {
@@ -288,7 +299,9 @@ pub(super) fn hint<'a>(
                 .align_y(Center),
         );
         let effect = match (hero.id.as_str(), alt) {
-            ("c2181", true) => Some("能力值翻倍，决斗圣域内忽略强化与弱化"),
+            ("c2181", true) => {
+                Some("斗神使自身所有能力值翻倍，决斗圣域内所有英雄不应用强化效果和弱化效果")
+            }
             ("c2188", true) => Some("暴击率 100% · 暴击伤害 350%"),
             ("c2185", true) => Some("暴击伤害提高自身速度的 30%"),
             ("c1067", _) => Some(skill.description.as_str()),
@@ -312,7 +325,7 @@ pub(super) fn hint<'a>(
     }
     let note = match (hero.id.as_str(), slot) {
         ("c1179", 1) => Some("仅计算直接伤害，不含烧伤激爆"),
-        ("c1189", 1) => Some("烧魂改为全体攻击 · 仅显示单个目标的直接伤害"),
+        ("c1189", 1) => Some("灵魂燃烧改为全体攻击 · 仅显示单个目标的直接伤害"),
         ("c1189", 3) => Some("全体攻击 · 不触发暴击或强击"),
         ("c1066", 1) if !formula.is_some_and(|f| f.burned()) => Some("按 20% / 60% / 20% 加权"),
         ("c1113" | "c3093", 1) | ("c3093", 2) => Some("两种攻击各占 50%"),
@@ -321,8 +334,12 @@ pub(super) fn hint<'a>(
         ("c1004", 2) => Some("专注达到 2 点 · 连发射击（替换 S1）"),
         ("c1106", 2) => Some("受到非暴击攻击时反伤"),
         ("c1038", 2) => Some("目标生命低于 30% 时触发蚕食"),
-        ("c2148", 1) => Some("烧魂必定追加扭曲一击"),
+        ("c2148", 1) => Some("灵魂燃烧必定追加扭曲一击"),
         ("c5149", 2) => Some("征兆达到 3 层后触发深渊呼唤"),
+        ("c1094", 3) => Some("必定被回避，仅计算回避伤害"),
+        (id, slot) if gear::battle::ignores_damage_reduction(id, slot) => {
+            Some("对英雄无视伤害降低与伤害分配")
+        }
         _ => None,
     };
     if let Some(note) = note {
@@ -353,17 +370,24 @@ pub(super) fn hint<'a>(
             }
             tip = tip.push(sets);
         }
-        if f.before_hit_effects().next().is_some() {
-            let mut buffs = row![text("出手前已计入").size(12).color(epic::BLUE)]
-                .spacing(4)
-                .align_y(Center);
-            for index in f.before_hit_effects() {
-                let (name, key) = range::effect_info(index);
-                buffs = buffs
-                    .extend(artwork(key, 17).map(Into::into))
-                    .push(text(name).size(12).color(epic::BLUE));
+        let before_hit: Vec<usize> = match preview_stats {
+            Some(stats) => f.before_hit_effects_for(stats),
+            None => f.before_hit_effects().collect(),
+        };
+        if !before_hit.is_empty() {
+            let mut buffs = row![text("出手前已计入").size(12).color(epic::BLUE)].spacing(6);
+            for index in before_hit {
+                let (_, key) = range::effect_info(index);
+                let name = range::effect_full_name(index);
+                buffs = buffs.push(
+                    row![]
+                        .extend(artwork(key, 16).map(Into::into))
+                        .push(text(name).size(12).color(epic::BLUE))
+                        .spacing(3)
+                        .align_y(Center),
+                );
             }
-            tip = tip.push(buffs);
+            tip = tip.push(buffs.wrap().vertical_spacing(3));
         }
     }
     if let Some((_, index, note)) = gear::skills::active_note(hero, slot, equipped) {
@@ -387,7 +411,7 @@ pub(super) fn burn_text(skill: &'static Skill, size: u32) -> iced::widget::Text<
 
 pub(super) fn effect_icon(effect: &Effect) -> Option<Element<'static, Message>> {
     if effect.icon.is_empty() {
-        return form_effect_icon(effect.name.split('（').next()?).map(Into::into);
+        return form_effect_icon(effect.short_name()).map(Into::into);
     }
     artwork(&format!("effect/{}", effect.icon), 18).map(Into::into)
 }
@@ -463,7 +487,7 @@ fn note_terms(
         .chain(extra.iter().copied())
     {
         let innate = effect.name.contains("（固有效果）");
-        let name = effect.name.split('（').next().unwrap_or_default();
+        let name = effect.short_name();
         if name.is_empty()
             || (!innate
                 && !extra.iter().any(|e| e.name == effect.name)
@@ -816,12 +840,35 @@ fn description_colors_preserve_text_and_longest_terms() {
     );
     for hero in db.heroes.values() {
         for skill in (1..=3).filter_map(|n| gear::skills::get(hero, n)) {
+            assert!(
+                !skill.description.contains("追加回合") && !skill.cooldown.contains("追加回合"),
+                "{} {} 残留追加回合",
+                hero.id,
+                skill.name
+            );
             let parts = fragments(&skill.description, &terms(hero, skill), epic::TEXT);
             assert_eq!(
                 parts.iter().map(|p| p.0).collect::<String>(),
                 skill.description
             );
         }
+    }
+    let ravi = &db.heroes["c5019"];
+    for slot in [2, 3] {
+        let skill = gear::skills::get(ravi, slot).unwrap();
+        assert!(
+            skill.effects.iter().any(|e| {
+                e.name == "额外回合"
+                    && e.kind == "common"
+                    && e.description == "令目标可以再行动一次。"
+            }),
+            "c5019 S{slot} 缺少额外回合词条卡"
+        );
+        assert!(
+            fragments(&skill.description, &terms(ravi, skill), epic::TEXT)
+                .contains(&("额外回合", MECHANIC)),
+            "c5019 S{slot} 额外回合未高亮"
+        );
     }
 }
 
@@ -915,7 +962,7 @@ fn equipped_notes_resources_and_enhanced_souls() {
         ),
         (
             Some("额外伤害".into()),
-            "20% 自身最大生命（每点斗志 +0.5%，最高 70%）".into()
+            "20% 自身最大生命值（每点斗志 +0.5%，最高 70%）".into()
         )
     );
     assert_eq!(
@@ -939,12 +986,12 @@ fn equipped_notes_resources_and_enhanced_souls() {
     );
     assert_eq!(
         extra_damage_rows("c1162", 2, 2, 0, "技能倍率"),
-        &[("额外伤害", "20% 自身与前排最大生命")]
+        &[("额外伤害", "20% 自身与前排最大生命值")]
     );
     assert!(extra_damage_rows("c5050", 2, 0, 0, "技能倍率").is_empty());
     assert_eq!(
         extra_damage_rows("c5050", 2, 0, 1, "洗牌倍率"),
-        &[("额外伤害", "目标挑衅/指定挑衅时按目标最大生命")]
+        &[("额外伤害", "目标挑衅/指定挑衅时按目标最大生命值")]
     );
 
     // 全图鉴校验：比例类统一为「额外伤害」，固定数值类统一为「固定伤害」，且不残留「固定额外伤害」或默认「70% 穿透」。

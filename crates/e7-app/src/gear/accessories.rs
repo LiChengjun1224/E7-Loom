@@ -162,6 +162,9 @@ pub struct Accessories {
     pub level: Option<u8>,
     pub exclusive_value: Option<u8>,
     pub imported: bool,
+    /// 从已保存的完整方案载入时，空专属表示当时未穿戴。普通草稿留空则继承当前穿戴。
+    #[serde(skip)]
+    pub(crate) without_exclusive: bool,
 }
 
 impl Accessories {
@@ -197,6 +200,7 @@ impl Accessories {
                 .filter(|record| record.exclusive.is_some_and(|item| item.fits(hero)))
                 .and_then(|record| record.exclusive_value),
             imported: false,
+            without_exclusive: false,
         });
         // 方案用空字符串表达明确卸下，旧穿戴档中的同一值也应还原为无神器。
         if result.artifact.as_deref() == Some("") {
@@ -221,7 +225,9 @@ impl Accessories {
         {
             return Err("请先选择神器，强化等级为 0 至 30".into());
         }
-        result.exclusive_value = self.exclusive_value.or(result.exclusive_value);
+        if self.without_exclusive || self.exclusive_value.is_some() {
+            result.exclusive_value = self.exclusive_value;
+        }
         if let Some(value) = result.exclusive_value {
             let range = Self::exclusive(hero, inventory)
                 .and_then(|item| item.range)
@@ -960,8 +966,8 @@ mod tests {
             return;
         };
         let art = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).unwrap();
-        assert_eq!(artifacts().count(), 285);
-        assert_eq!(library().len(), 285 + 153);
+        assert_eq!(artifacts().count(), 286);
+        assert_eq!(library().len(), 286 + 153);
         let catalog = Catalog::embedded().unwrap();
         for item in library() {
             assert!(art.index_for_name(&item.icon).is_some(), "{}", item.icon);

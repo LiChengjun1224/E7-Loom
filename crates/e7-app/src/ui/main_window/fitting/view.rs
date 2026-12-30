@@ -327,8 +327,9 @@ impl ShopBotApp {
         let in_refine = !allow_damage;
         let refine_hero = in_refine.then_some(state.hero.as_str());
         // 直接读取求解使用的值。只显示共同条件，不把其他继承字段写入个人偏好。
-        let effective = refine_hero.map(|id| state.batch_effective_goal(id));
-        let strict = effective.as_ref().map_or(state.strict, |g| g.strict);
+        let effective =
+            refine_hero.map_or_else(|| state.goal(), |id| state.batch_effective_goal(id));
+        let strict = effective.strict;
         let style = state.tag_trigger();
         let choose_set = |mode: SetPicker| {
             let excluded = mode == SetPicker::Excluded && state.excluded.contains(&true);
@@ -582,7 +583,7 @@ impl ShopBotApp {
             caption("上限").width(Length::FillPortion(2)),
             container(tip(
                 caption("权重"),
-                "先比较配装目标，再按每项有效属性的强化次数乘权重比较。全为 0 时使用综合分，同分优先成套。".to_owned(),
+                "先比较配装目标，再按每项有效属性的强化次数乘权重比较。全为 0 时使用综合分，同分时优先成套。".to_owned(),
                 tooltip::Position::Top,
             )).width(Length::FillPortion(3)),
         ]
@@ -732,9 +733,7 @@ impl ShopBotApp {
         let controls = row![
             option_toggle(
                 "借装",
-                effective
-                    .as_ref()
-                    .map_or(state.include_equipped, |g| g.include_equipped),
+                effective.include_equipped,
                 batch::OverrideField::Borrow,
                 batch::TIP_BORROW,
                 6,
@@ -742,9 +741,7 @@ impl ShopBotApp {
             ),
             option_toggle(
                 "重铸",
-                effective
-                    .as_ref()
-                    .map_or(state.assume_reforge.0, |g| g.assume_reforge),
+                effective.assume_reforge,
                 batch::OverrideField::Reforge,
                 batch::TIP_REFORGE,
                 6,
@@ -752,7 +749,7 @@ impl ShopBotApp {
             ),
             option_toggle(
                 "套装",
-                effective.as_ref().map_or(state.full_sets, |g| g.full_sets),
+                effective.full_sets,
                 batch::OverrideField::FullSets,
                 batch::TIP_FULL_SETS,
                 5,
@@ -905,7 +902,7 @@ impl ShopBotApp {
                         .color(epic::MUTED)
                         .wrapping(text::Wrapping::WordOrGlyph),
                 )
-                .max_width(260),
+                .max_width(400),
             )
         } else {
             capture_btn.into()

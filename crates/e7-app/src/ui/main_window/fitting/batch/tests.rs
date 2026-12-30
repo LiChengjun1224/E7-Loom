@@ -594,7 +594,7 @@ fn sort_filter_and_drag_reorder_preserve_consistency() {
         accessories: Default::default(),
         imprint: None,
         score: 88.,
-        score_detail: String::new(),
+        score_detail: Default::default(),
         sets: vec!["速度".into()],
         pieces: vec![],
         approximate: false,

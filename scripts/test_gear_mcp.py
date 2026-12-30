@@ -101,6 +101,19 @@ class GearMcp(unittest.TestCase):
                 self.assertEqual(bad_req['id'], 99)
                 self.assertEqual(bad_req['error']['code'], -32600)
                 call('gear_recommend', token=plans[-1]['token'], note='测试推荐')
+                # 闭锁高速度的六件后，旧推荐过期，单人求解仅余一套，批量仍可分配两套。
+                vault = root / 'gear-vault'
+                vault.mkdir(exist_ok=True)
+                locked = {
+                    'hero': 'c1001',
+                    'pieces': [f'#{i}' for i in range(7, 13)],
+                    'goal': None,
+                    'borrow_locked': True,
+                }
+                (vault / f'{share["key"]}.plans').write_text(json.dumps({'plans': [locked]}))
+                call('gear_recommend', error=True, token=plans[-1]['token'], note='闭锁后复核')
+                self.assertEqual(len(call('gear_solve', hero='c1002')['plans']), 1)
+                self.assertGreater(len(call('gear_solve', hero='c1001')['plans']), 1)
                 result = call('gear_roster', priority=['c1002'])
                 self.assertEqual([entry['id'] for entry in result['assigned']], ['c1002', 'c1001'])
                 total = call('gear_context', section='catalog')['total']

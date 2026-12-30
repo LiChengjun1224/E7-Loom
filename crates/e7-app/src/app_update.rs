@@ -445,7 +445,7 @@ fn fetch_latest_tag() -> Result<String, String> {
             curl_command()?
         };
         route.configure(&mut command);
-        let mut child = command
+        let mut child = match command
             .args([
                 "-sS",
                 "-I",
@@ -463,7 +463,28 @@ fn fetch_latest_tag() -> Result<String, String> {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| "系统 curl 不可用")?;
+        {
+            Ok(child) => child,
+            Err(_) => {
+                #[cfg(windows)]
+                {
+                    let location = crate::gear::cloud::winhttp::head_location(
+                        RELEASES_PAGE,
+                        15,
+                        &ua,
+                        "GitHub 更新源",
+                    )?;
+                    return location
+                        .as_deref()
+                        .and_then(|loc| {
+                            parse_latest_tag_from_headers(&format!("location: {loc}\r\n"))
+                        })
+                        .ok_or_else(|| "暂未查询到已发布的版本".into());
+                }
+                #[cfg(not(windows))]
+                return Err("系统 curl 不可用，请前往发布页手动更新".into());
+            }
+        };
         let mut bytes = Vec::new();
         if let Some(out) = child.stdout.take() {
             out.take(MAX_HEADER_BYTES + 1)
@@ -473,25 +494,58 @@ fn fetch_latest_tag() -> Result<String, String> {
         let status = child.wait().map_err(|_| "检查更新超时或网络不可用")?;
         if !status.success() {
             let code = status.code();
-            if !skip_revoke && code == Some(35) && crate::gear::capture::can_retry_without_revoke()
+            #[cfg(windows)]
+            if matches!(code, Some(2 | 4 | 43 | 48)) {
+                let location = crate::gear::cloud::winhttp::head_location(
+                    RELEASES_PAGE,
+                    15,
+                    &ua,
+                    "GitHub 更新源",
+                )?;
+                return location
+                    .as_deref()
+                    .and_then(|loc| parse_latest_tag_from_headers(&format!("location: {loc}\r\n")))
+                    .ok_or_else(|| "暂未查询到已发布的版本".into());
+            }
+            if !skip_revoke
+                && matches!(code, Some(35 | 43 | 48))
+                && crate::gear::capture::can_retry_without_revoke()
             {
                 skip_revoke = true;
                 continue;
             }
             if matches!(route, crate::gear::cloud::Route::Direct)
-                && matches!(code, Some(6 | 7 | 28 | 35))
+                && matches!(code, Some(6 | 7 | 28 | 35 | 56 | 60 | 77))
                 && let Some(proxy) = crate::gear::cloud::proxy_for_url(RELEASES_PAGE)
             {
                 route = proxy;
                 skip_revoke = false;
                 continue;
             }
+            #[cfg(windows)]
+            if matches!(code, Some(35 | 60 | 77)) {
+                let location = crate::gear::cloud::winhttp::head_location(
+                    RELEASES_PAGE,
+                    15,
+                    &ua,
+                    "GitHub 更新源",
+                )?;
+                return location
+                    .as_deref()
+                    .and_then(|loc| parse_latest_tag_from_headers(&format!("location: {loc}\r\n")))
+                    .ok_or_else(|| "暂未查询到已发布的版本".into());
+            }
             if !skip_revoke && code == Some(28) && crate::gear::capture::can_retry_without_revoke()
             {
                 skip_revoke = true;
                 continue;
             }
-            return Err("连接 GitHub 失败或请求超时".into());
+            return Err(crate::gear::cloud::describe_curl_error(
+                code,
+                &route,
+                bytes.is_empty(),
+                "GitHub 更新源",
+            ));
         }
         if bytes.len() as u64 > MAX_HEADER_BYTES {
             return Err("响应头体积超过安全上限".into());
@@ -528,7 +582,7 @@ fn fetch_bytes(url: &str, max_bytes: u64, timeout_secs: u64) -> Result<Vec<u8>, 
             curl_command()?
         };
         route.configure(&mut command);
-        let mut child = command
+        let mut child = match command
             .args([
                 "-fsSL",
                 "--proto",
@@ -553,7 +607,24 @@ fn fetch_bytes(url: &str, max_bytes: u64, timeout_secs: u64) -> Result<Vec<u8>, 
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| "系统 curl 不可用")?;
+        {
+            Ok(child) => child,
+            Err(_) => {
+                #[cfg(windows)]
+                {
+                    return crate::gear::cloud::winhttp::fetch_get(
+                        url,
+                        max_bytes,
+                        timeout_secs,
+                        &ua,
+                        true,
+                        "更新服务器",
+                    );
+                }
+                #[cfg(not(windows))]
+                return Err("系统 curl 不可用，请前往发布页手动下载".into());
+            }
+        };
         let mut bytes = Vec::new();
         if let Some(out) = child.stdout.take() {
             out.take(max_bytes + 1)
@@ -563,25 +634,54 @@ fn fetch_bytes(url: &str, max_bytes: u64, timeout_secs: u64) -> Result<Vec<u8>, 
         let status = child.wait().map_err(|_| "请求超时或网络不可用")?;
         if !status.success() {
             let code = status.code();
-            if !skip_revoke && code == Some(35) && crate::gear::capture::can_retry_without_revoke()
+            #[cfg(windows)]
+            if matches!(code, Some(2 | 4 | 43 | 48)) {
+                return crate::gear::cloud::winhttp::fetch_get(
+                    url,
+                    max_bytes,
+                    timeout_secs,
+                    &ua,
+                    true,
+                    "更新服务器",
+                );
+            }
+            if !skip_revoke
+                && matches!(code, Some(35 | 43 | 48))
+                && crate::gear::capture::can_retry_without_revoke()
             {
                 skip_revoke = true;
                 continue;
             }
             if matches!(route, crate::gear::cloud::Route::Direct)
-                && matches!(code, Some(6 | 7 | 28 | 35))
+                && matches!(code, Some(6 | 7 | 28 | 35 | 56 | 60 | 77))
                 && let Some(proxy) = crate::gear::cloud::proxy_for_url(url)
             {
                 route = proxy;
                 skip_revoke = false;
                 continue;
             }
+            #[cfg(windows)]
+            if matches!(code, Some(35 | 60 | 77)) {
+                return crate::gear::cloud::winhttp::fetch_get(
+                    url,
+                    max_bytes,
+                    timeout_secs,
+                    &ua,
+                    true,
+                    "更新服务器",
+                );
+            }
             if !skip_revoke && code == Some(28) && crate::gear::capture::can_retry_without_revoke()
             {
                 skip_revoke = true;
                 continue;
             }
-            return Err("连接 GitHub 失败或文件暂不可用".into());
+            return Err(crate::gear::cloud::describe_curl_error(
+                code,
+                &route,
+                bytes.is_empty(),
+                "更新服务器",
+            ));
         }
         if bytes.len() as u64 > max_bytes {
             return Err("响应体积超过安全上限".into());
@@ -595,6 +695,60 @@ enum AttemptOutcome {
     RangeError,
     Cancelled,
     Failed(String),
+}
+
+#[cfg(windows)]
+fn download_via_winhttp(
+    url: &str,
+    part: &Path,
+    progress: &Arc<DownloadProgress>,
+) -> AttemptOutcome {
+    let ua = user_agent();
+    let mut last_bytes = 0u64;
+    let mut last_tick = Instant::now();
+    let mut smoothed_bps: f64 = 0.0;
+    progress.set_phase(PHASE_CONNECTING);
+    match crate::gear::cloud::winhttp::download_to_file(
+        url,
+        part,
+        MAX_INSTALLER_BYTES,
+        600,
+        &ua,
+        "更新安装包",
+        |downloaded, total| {
+            if progress.is_cancelled() {
+                return false;
+            }
+            if total > 0 {
+                progress.total.store(total, Ordering::Relaxed);
+            }
+            if downloaded > 0 {
+                progress.set_phase(PHASE_DOWNLOADING);
+            }
+            let elapsed = last_tick.elapsed().as_secs_f64();
+            if elapsed >= 0.45 {
+                let instant = downloaded.saturating_sub(last_bytes) as f64 / elapsed;
+                smoothed_bps = if smoothed_bps <= 0.0 {
+                    instant
+                } else {
+                    smoothed_bps * 0.65 + instant * 0.35
+                };
+                progress
+                    .speed_bps
+                    .store(smoothed_bps.round() as u64, Ordering::Relaxed);
+                last_bytes = downloaded;
+                last_tick = Instant::now();
+            }
+            progress.downloaded.store(downloaded, Ordering::Relaxed);
+            true
+        },
+    ) {
+        _ if progress.is_cancelled() => AttemptOutcome::Cancelled,
+        Ok(crate::gear::cloud::winhttp::StreamOutcome::RangeError) => AttemptOutcome::RangeError,
+        Ok(crate::gear::cloud::winhttp::StreamOutcome::Done) => AttemptOutcome::Done,
+        Ok(crate::gear::cloud::winhttp::StreamOutcome::Cancelled) => AttemptOutcome::Cancelled,
+        Err(err) => AttemptOutcome::Failed(err),
+    }
 }
 
 fn download_attempt(
@@ -618,20 +772,28 @@ fn download_attempt(
         ) {
             Ok(outcome) => return outcome,
             Err(code) => {
+                #[cfg(windows)]
+                if matches!(code, Some(2 | 4 | 43 | 48)) {
+                    return download_via_winhttp(url, part, progress);
+                }
                 if !skip_revoke
-                    && code == Some(35)
+                    && matches!(code, Some(35 | 43 | 48))
                     && crate::gear::capture::can_retry_without_revoke()
                 {
                     skip_revoke = true;
                     continue;
                 }
                 if matches!(route, crate::gear::cloud::Route::Direct)
-                    && matches!(code, Some(6 | 7 | 28 | 35))
+                    && matches!(code, Some(6 | 7 | 28 | 35 | 56 | 60 | 77))
                     && let Some(proxy) = crate::gear::cloud::proxy_for_url(url)
                 {
                     route = proxy;
                     skip_revoke = false;
                     continue;
+                }
+                #[cfg(windows)]
+                if matches!(code, Some(35 | 60 | 77)) {
+                    return download_via_winhttp(url, part, progress);
                 }
                 if !skip_revoke
                     && code == Some(28)
@@ -640,11 +802,12 @@ fn download_attempt(
                     skip_revoke = true;
                     continue;
                 }
-                return if code == Some(28) {
-                    AttemptOutcome::Failed("连接超时或下载速度过低（已中断）".into())
-                } else {
-                    AttemptOutcome::Failed("直连下载失败或连接中断".into())
-                };
+                return AttemptOutcome::Failed(crate::gear::cloud::describe_curl_error(
+                    code,
+                    &route,
+                    false,
+                    "更新安装包",
+                ));
             }
         }
     }
@@ -716,6 +879,9 @@ fn download_attempt_once(
         .stderr(Stdio::null())
         .spawn()
     else {
+        #[cfg(windows)]
+        return Ok(download_via_winhttp(url, part, progress));
+        #[cfg(not(windows))]
         return Ok(AttemptOutcome::Failed("系统 curl 不可用".into()));
     };
 
@@ -792,7 +958,8 @@ fn download_attempt_once(
         Ok(AttemptOutcome::Done)
     } else if status.code() == Some(33) {
         Ok(AttemptOutcome::RangeError)
-    } else if final_size == initial_size && matches!(status.code(), Some(6 | 7 | 28 | 35)) {
+    } else if final_size == initial_size {
+        // 无下载进度时统一交由 download_attempt 决定是否切换线路或传输方式。
         Err(status.code())
     } else if status.code() == Some(28) {
         Ok(AttemptOutcome::Failed(
@@ -927,6 +1094,9 @@ pub fn download_and_verify(
 
     // 若上次已完整下载且校验通过，直接复用，避免重复下载。
     if part.is_file() && sha256_file(&part).is_ok_and(|hash| hash == expected_hash) {
+        if progress.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
         let _ = fs::remove_file(&headers_path);
         if final_path.exists() {
             let _ = fs::remove_file(&final_path);
@@ -984,6 +1154,9 @@ pub fn download_and_verify(
         }
     }
     let _ = fs::remove_file(&headers_path);
+    if progress.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
     if !succeeded {
         return Err(DownloadError::Failed(format!(
             "{last_error}（已保留进度，再点一次可续传）"
@@ -1003,6 +1176,9 @@ pub fn download_and_verify(
         let _ = fs::remove_file(&part);
         DownloadError::Failed(err)
     })?;
+    if progress.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
     if actual_hash != expected_hash {
         let _ = fs::remove_file(&part);
         return Err(DownloadError::Failed(

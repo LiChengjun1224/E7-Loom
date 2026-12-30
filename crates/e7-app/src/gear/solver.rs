@@ -29,6 +29,53 @@ pub enum Style {
     BulkyAttack,
 }
 
+impl Hero {
+    // 命中套不是命中收益的必要条件。弱化套表已筛选关键弱化/驱散，转职新增效果另查技能树。
+    fn utility_hit(&self) -> bool {
+        !self.avoid_sets.iter().any(|s| s == "HitSet")
+            && (self.gear_sets.iter().any(|s| s == "WeakeningSet")
+                // 推荐表已排除不吃命中的技能；另纳入主流面板明确堆命中的英雄。
+                || (self.positioning.is_some() && self.reference(0, 6).is_some_and(|target| target >= 65.))
+                || specialty::info(&self.id).is_some_and(|sc| {
+                    sc.new_effects
+                        .iter()
+                        .flat_map(|effects| effects.iter())
+                        .any(|name| {
+                            skills::effect_by_name(name)
+                                .is_some_and(|effect| effect.kind == "debuff")
+                        })
+                }))
+    }
+
+    /// 技能机制、转职符文、自阵刻印或推荐方案与夹攻相关，且面板夹攻率未达上限。
+    pub(crate) fn utility_dual(&self) -> bool {
+        if self.base[8] + self.passive[8] >= DUAL_CAP
+            || self.avoid_sets.iter().any(|s| s == "UnitySet")
+        {
+            return false;
+        }
+        self.growth[8] > 0.
+            || self.gear_sets.iter().any(|s| s == "UnitySet")
+            || self.imprints.self_is_dual()
+            // 技能机制自身吃夹攻率或发动夹攻触发强收益：
+            // c3032 塔拉诺尔禁卫队员、c5009 暑假夏绿蒂、c1097 暴击型卡农、c1178 赫卡特。
+            || matches!(self.id.as_str(), "c3032" | "c5009" | "c1097" | "c1178")
+            // 转职技能树含夹攻率符文且未触顶（c4062 缪斯黎玛 +2%、c4103 自卫队队长格伦 +2%；
+            // c4035 指挥官萝里娜 +27% 已触顶 30% 上限，由上方上限检查拦截避免再堆溢出）。
+            || specialty::info(&self.id).is_some_and(|sc| sc.coop_bonus > 0.)
+    }
+
+    pub fn position_name(&self) -> &'static str {
+        match self.recommended() {
+            Style::Tank if self.utility_hit() => "承伤干扰",
+            Style::Support if self.utility_hit() => "高速辅助干扰",
+            Style::Resist if self.utility_hit() => "高抗辅助干扰",
+            Style::Defense if !self.crit_needed() => "防御输出",
+            style => style.name(),
+        }
+    }
+}
+
 impl Style {
     pub const ALL: [Self; 14] = [
         Self::Damage,
@@ -213,13 +260,7 @@ impl Goal {
         if !(useful[5] && hero.crit) {
             return None;
         }
-        let base = if hero.id == "c2181" {
-            175.
-        } else if self.battle.has(6) && hero.id != "c2128" {
-            280.
-        } else {
-            350.
-        };
+        let base = hero.crit_damage_score_cap(self.battle);
         Some(if twins { base - speed * 0.3 } else { base })
     }
 
@@ -297,17 +338,11 @@ impl Goal {
             cr_cap: hero.crit_rate_score_cap(),
             cd_limit: self.crit_damage_limit(hero, &useful, twins, hero.base[3]),
             twins,
-            cd_base: if hero.id == "c2181" {
-                175.
-            } else if self.battle.has(6) && hero.id != "c2128" {
-                280.
-            } else {
-                350.
-            },
+            cd_base: hero.crit_damage_score_cap(self.battle),
             needs_crit,
             minimum: self.minimum,
             maximum: self.maximum,
-            abyssal_yufine: hero.id == "c2016",
+            stat_threshold: hero.stat_threshold().map(|(idx, target, _)| (idx, target)),
         }
     }
 
@@ -316,17 +351,17 @@ impl Goal {
         let mut useful = self.useful.unwrap_or_else(|| {
             let mut mask = match style {
                 Style::Tank | Style::Support | Style::Resist => {
-                    [false, true, true, true, false, false, false, true, true]
+                    [false, true, true, true, false, false, false, true, false]
                 }
                 Style::Control | Style::Disruptor | Style::Opener => {
-                    [false, true, true, true, false, false, true, false, true]
+                    [false, true, true, true, false, false, true, false, false]
                 }
                 Style::Attack | Style::BulkyAttack => {
-                    [true, true, true, true, false, false, true, false, true]
+                    [true, true, true, true, false, false, true, false, false]
                 }
-                Style::Drain => [true, true, true, true, true, true, false, true, true],
+                Style::Drain => [true, true, true, true, true, true, false, true, false],
                 Style::Damage | Style::Fast | Style::Bruiser | Style::Defense | Style::Counter => {
-                    [true, true, true, true, true, true, false, false, true]
+                    [true, true, true, true, true, true, false, false, false]
                 }
             };
             if self.style.is_none()
@@ -358,7 +393,10 @@ impl Goal {
                 if hero.growth[0] >= 0.25 {
                     mask[0] = true;
                 }
-                if hero.growth[6] > 0. || hero.gear_sets.iter().any(|key| key == "HitSet") {
+                if hero.growth[6] > 0.
+                    || hero.gear_sets.iter().any(|key| key == "HitSet")
+                    || hero.utility_hit()
+                {
                     mask[6] = true;
                 }
                 if hero.growth[7] > 0. {
@@ -367,6 +405,9 @@ impl Goal {
             }
             if hero.id == "c2128" {
                 mask[7] = false;
+            }
+            if hero.utility_dual() {
+                mask[8] = true;
             }
             mask[6] &= !hero.avoid_sets.iter().any(|key| key == "HitSet");
             if !self.tags.is_empty() {
@@ -416,6 +457,8 @@ impl Goal {
         }
         useful[5] &= hero.crit;
         useful[6] |= self.sets.iter().any(|name| matches_set(5, name));
+        useful[8] |=
+            self.sets.iter().any(|name| matches_set(UNITY_SET, name)) || self.minimum[8] > 0.;
         useful
     }
 
@@ -444,6 +487,12 @@ impl Goal {
             core[index] = true;
         }
         if self.style.is_none() {
+            if style == Style::Tank && hero.utility_hit() {
+                core[3] = true;
+            }
+            if hero.positioning.is_some() && !hero.crit_needed() && hero.id != "c2181" {
+                core[4..6].fill(false);
+            }
             if hero.crit_damage_only && hero.id != "c2129" {
                 core[4] = false;
             }
@@ -451,6 +500,9 @@ impl Goal {
                 && matches!(style, Style::Control | Style::Opener | Style::Disruptor)
             {
                 core[0] = true;
+            }
+            if let Some((idx, _, _)) = hero.stat_threshold() {
+                core[idx] = true;
             }
         }
         core
@@ -473,6 +525,7 @@ impl Goal {
                 true
             }
             "HitSet" => !useful[6],
+            "UnitySet" => !useful[8],
             "CriticalSet" => {
                 hero.crit_rate_score_cap() == 0. || (hero.crit_damage_only && !useful[4])
             }
@@ -799,7 +852,7 @@ pub struct ConversionContext {
     pub needs_crit: bool,
     pub minimum: Stats,
     pub maximum: [Option<f64>; 9],
-    pub abyssal_yufine: bool,
+    pub stat_threshold: Option<(usize, f64)>,
 }
 
 impl ConversionContext {
@@ -1200,7 +1253,7 @@ pub struct Build {
     pub stats: Stats,
     pub overflow: Overflow,
     pub score: f64,
-    pub score_detail: String,
+    pub score_detail: score::ScoreDetail,
     pub sets: Vec<String>,
     pub pieces: Vec<Piece>,
     pub approximate: bool,
@@ -1326,8 +1379,12 @@ impl Build {
             let mut floor = ctx.minimum[attr];
             if attr == 4 && cr_target > floor {
                 floor = cr_target;
-            } else if attr == 2 && ctx.abyssal_yufine && ctx.useful[2] && floor < 2000. {
-                floor = 2000.;
+            } else if let Some((idx, target)) = ctx.stat_threshold
+                && attr == idx
+                && ctx.useful[idx]
+                && floor < target
+            {
+                floor = target;
             }
             floor
         };
@@ -1617,7 +1674,7 @@ impl Build {
             needs_crit: false,
             minimum: [0.; 9],
             maximum: [None; 9],
-            abyssal_yufine: false,
+            stat_threshold: None,
         };
         self.conversion_hints(&ctx).map(|hint| {
             hint.filter(|entry| entry.kind == ConversionKind::Purify)
@@ -1768,15 +1825,9 @@ impl Partial {
 
     // 中间剪枝只算受约束的属性，最后的面板和预览也走相同的套装与取整公式。
     #[inline]
-    fn attribute(
-        &self,
-        hero: &Hero,
-        attr: usize,
-        extra: &[f64; 11],
-        pieces: impl Fn(usize) -> u8,
-    ) -> f64 {
+    fn set_gain(attr: usize, pieces: impl Fn(usize) -> u8) -> f64 {
         let bonus = |set: usize| f64::from(pieces(set) / SETS[set].2);
-        let set_gain = match attr {
+        match attr {
             0 => bonus(2) * 45.,
             1 => bonus(0) * 20. + bonus(20) * 20. - bonus(17) * 10.,
             2 => bonus(1) * 20.,
@@ -1787,7 +1838,17 @@ impl Partial {
             7 => bonus(9) * 20.,
             8 => bonus(UNITY_SET) * UNITY_BONUS,
             _ => unreachable!(),
-        };
+        }
+    }
+
+    fn attribute(
+        &self,
+        hero: &Hero,
+        attr: usize,
+        extra: &[f64; 11],
+        pieces: impl Fn(usize) -> u8,
+    ) -> f64 {
+        let set_gain = Self::set_gain(attr, pieces);
         let flat = if attr == 8 {
             self.values[11]
         } else {
@@ -1866,6 +1927,8 @@ impl Goal {
     }
 }
 
+mod affinity;
+pub(crate) use affinity::Affinity;
 mod equipment_index;
 pub(crate) use equipment_index::EquipmentIndex;
 
@@ -1960,8 +2023,11 @@ mod tests;
 use score::score_parts;
 #[cfg(test)]
 use score::{CRIT_DEVIATION_RATIO, crit_deviation_burden, crit_deviation_factor, effective_scorer};
+#[cfg(test)]
+pub use search::analyze;
 pub(crate) use search::set_shortage;
-pub use search::{Analysis, Objective, analyze, solve};
+pub use search::{Analysis, Objective, solve};
 #[cfg(test)]
 use search::{Finalists, Frontier, full_search};
-pub(super) use search::{ReforgePreview, solve_available, solve_with_items};
+pub(super) use search::{ReforgePreview, solve_with_items};
+pub(crate) use search::{analyze_available, solve_available};

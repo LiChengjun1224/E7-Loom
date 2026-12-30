@@ -1,6 +1,8 @@
 use super::*;
 use iced::widget::column;
 
+mod score_hint;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Metric {
     Stat(usize),
@@ -264,7 +266,6 @@ fn plan_order_for(
                 }
                 // 多列综合排序时，暴击/暴伤按封顶有效值参与评分，避免 103% 溢出暴击压过 100% 满暴吞掉次列效果。
                 (Metric::Stat(i @ (4 | 5)), _) if multi => plan.stats[i],
-                (Metric::Stat(i), _) if state.applied_analysis.is_some() => plan.stats[i],
                 (Metric::Score, Some(skill)) => skill.estimate(plan),
                 _ => key.value(plan, hero, record),
             }
@@ -344,6 +345,39 @@ fn plan_order_for(
         }
     }
     order
+}
+
+const GAIN_COLOR: iced::Color = iced::Color::from_rgb8(89, 241, 140);
+const LOSS_COLOR: iced::Color = iced::Color::from_rgb8(255, 112, 114);
+
+fn diff_color(
+    metric: Metric,
+    effective: &Build,
+    base: &Build,
+    hero: &Hero,
+    record: Option<&Worn>,
+) -> iced::Color {
+    let delta = match metric {
+        // 涨跌色与左侧面板一致按封顶有效值比较，避免满暴/满暴伤纯溢出标绿或去溢出标红。
+        Metric::Stat(i) => panel_delta(i, base.stats[i], effective.stats[i]),
+        Metric::Mean => {
+            let value = metric.value(effective, hero, record);
+            let prior = metric.value(base, hero, record);
+            if metric.display(prior) == metric.display(value) {
+                0.
+            } else {
+                value - prior
+            }
+        }
+        Metric::Borrowed | Metric::Score => 0.,
+    };
+    if delta > 0. {
+        GAIN_COLOR
+    } else if delta < 0. {
+        LOSS_COLOR
+    } else {
+        epic::TEXT
+    }
 }
 
 fn metric_cell(metric: Metric, formatted: String, color: iced::Color) -> Element<'static, Message> {
@@ -472,20 +506,11 @@ pub(super) fn table(
         .style(epic::well_style)
         .into()
     } else {
-        let hint = if state.plans.is_empty() {
-            format!(
-                "保留方案上限（{}–{}），点击分母输入或长按 −/+ 每次 ±5",
-                gear::PLAN_LIMIT_MIN,
-                gear::PLAN_LIMIT_MAX
-            )
-        } else {
-            format!(
-                "当前共 {} 个方案 · 保留上限 {active_limit}（{}–{}），点击分母输入或长按 −/+ 每次 ±5",
-                state.plans.len(),
-                gear::PLAN_LIMIT_MIN,
-                gear::PLAN_LIMIT_MAX
-            )
-        };
+        let hint = format!(
+            "最多保留方案数（{}–{}），可点数字改或按 −/+ 调节",
+            gear::PLAN_LIMIT_MIN,
+            gear::PLAN_LIMIT_MAX
+        );
         tip(stepper, hint, tooltip::Position::Top)
     };
     let can_undo = inventory.is_some_and(Inventory::can_undo);
@@ -544,20 +569,25 @@ pub(super) fn table(
             let active = state.multi_sort;
             let hint = if active {
                 if active_keys.is_empty() {
-                    "点击下方表头依次选列（最多 3 列，权重 主4:次2:辅1），再点同列反向；再次点击退出多列".to_owned()
+                    "依次点表头选最多 3 列，再点同列切换升降序".to_owned()
                 } else {
                     let chain = active_keys
                         .iter()
                         .enumerate()
                         .map(|(i, (k, d))| {
-                            format!("{}.{}{}", i + 1, k.display_name(state), if *d { "↓" } else { "↑" })
+                            format!(
+                                "{}.{}{}",
+                                i + 1,
+                                k.display_name(state),
+                                if *d { "↓" } else { "↑" }
+                            )
                         })
                         .collect::<Vec<_>>()
                         .join(" → ");
-                    format!("多列综合排序：{chain}（权重 主4:次2:辅1，再次点击退出并恢复默认）")
+                    format!("当前排序：{chain}（再点此按钮恢复单列）")
                 }
             } else {
-                "开启多列综合排序：依次点击最多 3 个表头，按优先级综合排序（保留当前排序列）".to_owned()
+                "点表头依次选最多 3 列综合排序".to_owned()
             };
             let toggle = button(
                 row![
@@ -611,20 +641,22 @@ pub(super) fn table(
                             )
                             .padding([2, 5])
                             .on_press(action(Event::Sort(metric)))
-                            .style(move |_, status| iced::widget::button::Style {
-                                background: Some(
-                                    if matches!(status, iced::widget::button::Status::Hovered) {
-                                        epic::SURFACE_HI.into()
-                                    } else {
-                                        iced::Color::TRANSPARENT.into()
+                            .style(move |_, status| {
+                                iced::widget::button::Style {
+                                    background: Some(
+                                        if matches!(status, iced::widget::button::Status::Hovered) {
+                                            epic::SURFACE_HI.into()
+                                        } else {
+                                            iced::Color::TRANSPARENT.into()
+                                        },
+                                    ),
+                                    text_color: epic::TEXT,
+                                    border: iced::Border {
+                                        radius: 5.0.into(),
+                                        ..Default::default()
                                     },
-                                ),
-                                text_color: epic::TEXT,
-                                border: iced::Border {
-                                    radius: 5.0.into(),
                                     ..Default::default()
-                                },
-                                ..Default::default()
+                                }
                             }),
                             button(glyph('\u{e1b2}', 11.0))
                                 .padding([2, 3])
@@ -656,7 +688,29 @@ pub(super) fn table(
         .push(Space::new().width(Length::Fill))
         .extend((!state.plans.is_empty() && !state.running).then(|| {
             let dirty = state.changed();
+            let lock_on = state.borrow_lock_on_install;
+            let lock_btn = tooltip(
+                button(container(batch_lock_icon(lock_on, 22)).center(Length::Fill))
+                    .width(26)
+                    .height(26)
+                    .padding(0)
+                    .on_press(action(Event::TogglePlanLock))
+                    .style(|_, _| button::Style::default()),
+                text(if lock_on {
+                    "已锁定：保存为主配装后，方案内的装备不会被借装（不影响批量配装组内互借）"
+                } else {
+                    "未锁定：开启后保存为主配装，方案内的装备不会被借装（不影响批量配装组内互借）"
+                })
+                .size(12),
+                tooltip::Position::Top,
+            )
+            .delay(epic::TIP_HELP)
+            .padding(6)
+            .gap(4)
+            .snap_within_viewport(true)
+            .style(epic::well_style);
             row![
+                lock_btn,
                 bar_action(
                     "穿戴为主配装",
                     Some(if dirty {
@@ -677,6 +731,7 @@ pub(super) fn table(
                 ),
             ]
             .spacing(6)
+            .align_y(Center)
             .into()
         }))
         .extend((state.shared && !state.running).then(|| {
@@ -717,7 +772,7 @@ pub(super) fn table(
             .iter()
             .filter_map(|piece| {
                 let hint = hints[piece.slot].as_ref()?;
-                Some(conversion_short_text(piece, hint))
+                Some((piece, hint))
             })
             .collect();
         let number =
@@ -734,22 +789,16 @@ pub(super) fn table(
         let slot_cell: Element<'static, Message> = if conversions.is_empty() {
             container(number).width(48).into()
         } else {
-            let hint = format!(
-                "建议转换 {} 处副属性\n{}",
-                conversions.len(),
-                conversions.join("\n")
-            );
             container(
                 tooltip(
                     row![number, tinted_conversion_icon()]
                         .spacing(4)
                         .align_y(Center),
-                    container(text(hint).size(12).wrapping(text::Wrapping::WordOrGlyph))
-                        .max_width(300),
+                    hints::conversions(&conversions),
                     tooltip::Position::Top,
                 )
                 .delay(epic::TIP_ICON)
-                .padding(6)
+                .padding(0)
                 .gap(4)
                 .snap_within_viewport(true)
                 .style(epic::well_style),
@@ -769,10 +818,6 @@ pub(super) fn table(
             .height(23);
         for metric in Metric::columns() {
             let value = metric.value(effective, hero, record);
-            let value = match (analysis, metric) {
-                (Some(_), Metric::Stat(i)) => effective.stats[i],
-                _ => value,
-            };
             let formatted = if metric == Metric::Score
                 && let Some(a) = analysis
             {
@@ -789,35 +834,17 @@ pub(super) fn table(
             } else {
                 metric.display(value)
             };
-            let mut color = epic::TEXT;
-            if index.is_some()
-                && let Some(base) = effective_current.as_deref()
-                && !matches!(metric, Metric::Borrowed | Metric::Score)
-            {
-                let prior = match (analysis, metric) {
-                    (Some(_), Metric::Stat(i)) => base.stats[i],
-                    _ => metric.value(base, hero, record),
-                };
-                if metric.display(prior) != formatted {
-                    color = if value > prior {
-                        iced::Color::from_rgb8(89, 241, 140)
-                    } else {
-                        iced::Color::from_rgb8(255, 112, 114)
-                    };
-                }
-            }
-            if let Some(a) = analysis
-                && metric == Metric::Stat(a.axis)
-            {
-                color = epic::GOLD;
-            }
+            let color = match (index, effective_current.as_deref()) {
+                (Some(_), Some(base)) => diff_color(metric, effective, base, hero, record),
+                _ => epic::TEXT,
+            };
             let cell = metric_cell(metric, formatted, color);
             cells = cells.push(
                 if metric == Metric::Score
                     && damage.is_none()
                     && analysis.is_none_or(|a| a.target == Objective::Score)
                 {
-                    toolbar_hint(cell, "有效分明细", &effective.score_detail)
+                    hint_content(cell, score_hint::view(effective, hero))
                 } else {
                     cell
                 },
@@ -1060,7 +1087,7 @@ mod tests {
                     accessories: Accessories::default(),
                     imprint: None,
                     score: 0.,
-                    score_detail: String::new(),
+                    score_detail: Default::default(),
                     sets: vec![],
                     pieces: vec![],
                     approximate: false,
@@ -1084,8 +1111,8 @@ mod tests {
                 "速度",
                 "暴击",
                 "暴伤",
-                "命中",
-                "抗性",
+                "效命",
+                "效抗",
                 "夹攻率",
                 "均分",
                 "借用",
@@ -1152,7 +1179,7 @@ mod tests {
                 accessories: Accessories::default(),
                 imprint: None,
                 score: 0.,
-                score_detail: String::new(),
+                score_detail: Default::default(),
                 sets: vec![],
                 pieces: vec![],
                 approximate: false,
@@ -1186,5 +1213,74 @@ mod tests {
         let _ = app.gear_event(Event::Sort(crit));
         let _ = app.gear_event(Event::Sort(atk));
         assert_eq!(plan_order(&app.fitting, hero, None), [2, 1, 0]);
+
+        // 帕累托前沿模式与普通配装一致：单列排序按含溢出显示值，多列排序按有效值。
+        app.fitting.applied_analysis = Some(Analysis {
+            axis: 0,
+            target: Objective::Score,
+        });
+        let _ = app.gear_event(Event::ResetSort);
+        let _ = app.gear_event(Event::Sort(crit));
+        assert_eq!(plan_order(&app.fitting, hero, None), [0, 1, 2]);
+        let _ = app.gear_event(Event::MultiSort);
+        let _ = app.gear_event(Event::Sort(atk));
+        assert_eq!(plan_order(&app.fitting, hero, None), [2, 1, 0]);
+    }
+
+    #[test]
+    fn overflow_display_and_diff_color_match_panel_semantics() {
+        let catalog = Catalog::embedded().unwrap();
+        let hero = &catalog.heroes["c1001"];
+        let build = |atk: f64, crit: f64, crit_ov: f64| Build {
+            stats: [atk, 0., 0., 130., crit, 320., 0., 0., 3.],
+            overflow: gear::Overflow {
+                crit_rate: crit_ov,
+                ..Default::default()
+            },
+            accessories: Accessories::default(),
+            imprint: None,
+            score: 0.,
+            score_detail: Default::default(),
+            sets: vec![],
+            pieces: vec![],
+            approximate: false,
+        };
+        let base_exact = build(4132., 100., 0.);
+        let plan_over = build(4235., 100., 3.);
+        let plan_lower_atk = build(4000., 95., 0.);
+        let base_low_crit = build(4132., 96., 0.);
+
+        // 表格数值包含溢出，与面板 100% +3% 一致。
+        assert_eq!(
+            Metric::Stat(4).display(Metric::Stat(4).value(&plan_over, hero, None)),
+            "103%"
+        );
+        // 攻击轴列按正常红绿涨跌着色，不再强行覆盖为其他颜色。
+        assert_eq!(
+            diff_color(Metric::Stat(0), &plan_over, &base_exact, hero, None),
+            GAIN_COLOR
+        );
+        assert_eq!(
+            diff_color(Metric::Stat(0), &plan_lower_atk, &base_exact, hero, None),
+            LOSS_COLOR
+        );
+        // 暴击 100% → 103%（纯溢出）与 103% → 100%（去除溢出）有效值不变，不误标绿/红。
+        assert_eq!(
+            diff_color(Metric::Stat(4), &plan_over, &base_exact, hero, None),
+            epic::TEXT
+        );
+        assert_eq!(
+            diff_color(Metric::Stat(4), &base_exact, &plan_over, hero, None),
+            epic::TEXT
+        );
+        // 有效暴击真正上升（96% → 103%）或下降（100% → 95%）时正常标绿/红。
+        assert_eq!(
+            diff_color(Metric::Stat(4), &plan_over, &base_low_crit, hero, None),
+            GAIN_COLOR
+        );
+        assert_eq!(
+            diff_color(Metric::Stat(4), &plan_lower_atk, &base_exact, hero, None),
+            LOSS_COLOR
+        );
     }
 }

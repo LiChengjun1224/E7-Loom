@@ -7,9 +7,9 @@ mod plans;
 mod sources;
 use facets::*;
 pub(super) use facets::{
-    Facets, Selection, artifact_class_icon, artifact_role, hero_all_stored, hero_traits_for_filter,
-    matches_hero, matches_hero_status, storage_portrait, toggle_choice, unowned_portrait,
-    visible_rows,
+    BETA_COLOR, Facets, Selection, artifact_class_icon, artifact_role, beta_portrait,
+    hero_all_stored, hero_traits_for_filter, matches_hero, matches_hero_status, storage_portrait,
+    toggle_choice, unowned_portrait, visible_rows,
 };
 use gear::prefs::fribbels::{
     FieldStatus as PrefFieldStatus, Filter as PrefFilter, Policy as PrefPolicy,
@@ -109,7 +109,14 @@ fn tile(data: &Snapshot, catalog: &Catalog, tab: usize, index: usize) -> Element
         0
     };
     let portrait = record.image(78);
-    let portrait = if tab == 0 && index >= data.heroes.len()
+    let is_beta = tab == 0
+        && catalog
+            .heroes
+            .get(&data.atlas[index])
+            .is_some_and(|hero| hero.beta);
+    let portrait = if is_beta {
+        beta_portrait(portrait, false)
+    } else if tab == 0 && index >= data.heroes.len()
         || tab == 3 && !data.heroes.contains(&data.plans[index].hero)
     {
         unowned_portrait(portrait, false)
@@ -313,6 +320,7 @@ pub enum Command {
     SaveCopy,
     SwitchPrimary(usize),
     ReapplyPrimary(usize),
+    TogglePlanBorrowLock(usize),
     AskDeletePlan(Option<usize>),
     DeletePlan(usize),
     Instance(String, String),
@@ -889,6 +897,7 @@ impl ShopBotApp {
                 | Command::SaveCopy
                 | Command::SwitchPrimary(_)
                 | Command::ReapplyPrimary(_)
+                | Command::TogglePlanBorrowLock(_)
                 | Command::InstallRoster
                 | Command::AskDeletePlan(_)
                 | Command::DeletePlan(_)
@@ -1486,11 +1495,9 @@ impl ShopBotApp {
                             .flatten()
                     });
                 let goal = selected_plan.and_then(|plan| {
-                    plan.goal.clone().or_else(|| {
-                        let mut unit = catalog.heroes.get(&plan.hero)?.clone();
-                        unit.instance.clone_from(&instance);
-                        Some(Plan::imported_goal(&unit, &inventory))
-                    })
+                    let mut unit = catalog.heroes.get(&plan.hero)?.clone();
+                    unit.instance.clone_from(&instance);
+                    Some(plan.saved_goal(&unit, &inventory))
                 });
                 let restore = selected_plan.is_some_and(Plan::complete);
                 if state.inventory.as_ref().is_none_or(|current| {

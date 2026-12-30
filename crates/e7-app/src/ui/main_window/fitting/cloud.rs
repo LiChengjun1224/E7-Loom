@@ -237,10 +237,10 @@ impl ShopBotApp {
                             .size(13)
                             .color(epic::TEXT),
                         column![
-                            text("• 覆盖本地主配装与装备归属，不会修改百里云端数据。")
+                            text("• 主配装与装备归属按云端更新，不会修改百里云端数据。")
                                 .size(12)
                                 .color(epic::MUTED),
-                            text("• 保留手动方案，缺失的装备会标记失效。")
+                            text("• 与云端不同的本地主配装自动转为备选；已有备选保留，缺失装备标记失效。")
                                 .size(12)
                                 .color(epic::MUTED),
                             text("• 持有英雄和装备以本次采集为准。")

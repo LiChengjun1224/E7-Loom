@@ -15,6 +15,7 @@ mod cards;
 mod cloud;
 mod comparison;
 mod events;
+mod hints;
 mod hotspot;
 mod library;
 mod notice;
@@ -38,29 +39,19 @@ use popup::Popup;
 // 三页共用常用目标的内容高度，末行下方保留与左右一致的 18 px。
 pub(super) const TAG_PANEL_HEIGHT: u32 = 538;
 const STAT_ORDER: [usize; LABELS.len()] = [0, 2, 1, 3, 4, 5, 6, 7, 8];
+use gear::STAT_NAMES;
 const MAIN_NAMES: [&str; 11] = [
-    "攻击",
-    "生命",
-    "防御",
-    "速度",
-    "暴击率",
-    "暴击伤害",
-    "效果命中",
-    "效果抗性",
+    LABELS[0],
+    LABELS[1],
+    LABELS[2],
+    LABELS[3],
+    STAT_NAMES[4],
+    STAT_NAMES[5],
+    STAT_NAMES[6],
+    STAT_NAMES[7],
     "攻击 %",
     "生命 %",
     "防御 %",
-];
-const STAT_NAMES: [&str; LABELS.len()] = [
-    "攻击力",
-    "生命值",
-    "防御力",
-    "速度",
-    "暴击率",
-    "暴击伤害",
-    "效果命中",
-    "效果抗性",
-    "夹攻率",
 ];
 const AMBER: iced::Color = iced::Color::from_rgb8(245, 195, 111);
 
@@ -181,6 +172,7 @@ pub enum Event {
     Solve,
     Solved(u64, Result<Arc<Vec<Build>>, String>),
     Select(usize),
+    TogglePlanLock,
     Sort(Metric),
     RemoveSort(Metric),
     ResetSort,
@@ -274,6 +266,7 @@ pub(super) struct Fitting {
     revision: u64,
     plans: Arc<Vec<Build>>,
     selected: usize,
+    borrow_lock_on_install: bool,
     sort: Option<(Metric, bool)>,
     multi_sort: bool,
     secondary: Vec<(Metric, bool)>,
@@ -510,15 +503,26 @@ impl Fitting {
         }
         self.refresh_counts();
     }
-    fn refresh_candidates(&mut self) {
+    fn refresh_candidates(&mut self) -> Vec<bool> {
         let mut counts = [0; 6];
         let mut slots = [0u8; SETS.len()];
         let mut exclusions = std::array::from_fn(|_| std::collections::BTreeMap::new());
+        let mut reserved = Vec::new();
         if let (Some(inventory), Some(hero)) = (&self.inventory, self.current()) {
+            if let Some(data) = &self.library.active
+                && data.entry.key == inventory.key()
+                && !self.batch.active
+            {
+                reserved = gear::vault::borrow_reserved(&data.plans, inventory, hero);
+            }
             let goal = self.goal();
             let record = Worn::for_hero(&inventory.worn, hero);
             let rejection = goal.piece_filter(hero, record);
-            for piece in &inventory.items {
+            for (index, piece) in inventory.items.iter().enumerate() {
+                if reserved.get(index) == Some(&true) {
+                    *exclusions[piece.slot].entry("主配装锁定").or_default() += 1;
+                    continue;
+                }
                 let effective = if goal.assume_reforge {
                     piece.reforged_preview()
                 } else {
@@ -536,6 +540,7 @@ impl Fitting {
         self.available = counts;
         self.exclusions = exclusions;
         self.set_problem = range::set_conflict(self.sets, slots);
+        reserved
     }
     fn refresh_counts(&mut self) {
         self.refresh_candidates();
@@ -604,7 +609,7 @@ impl Fitting {
             self.notify(Notice::Warning, "先选择要配装的英雄");
             return Task::none();
         };
-        self.refresh_candidates();
+        let reserved = self.refresh_candidates();
         if let Some(message) = self.range_problem() {
             self.notify(Notice::Warning, message);
             return Task::none();
@@ -626,8 +631,10 @@ impl Fitting {
             Event::Solved(
                 revision,
                 match analysis {
-                    Some(options) => gear::analyze(&inventory, &hero, &goal, options),
-                    None => gear::solve(&inventory, &hero, &goal),
+                    Some(options) => {
+                        gear::analyze_available(&inventory, &hero, &goal, &reserved, options)
+                    }
+                    None => gear::solve_available(&inventory, &hero, &goal, &reserved),
                 }
                 .map(Arc::new),
             )

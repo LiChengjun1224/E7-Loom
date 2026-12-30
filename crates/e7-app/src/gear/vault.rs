@@ -39,6 +39,8 @@ pub struct Plan {
     pub goal: Option<Goal>,
     #[serde(default)]
     pub role: PlanRole,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub borrow_locked: bool,
 }
 
 impl Plan {
@@ -82,6 +84,17 @@ impl Plan {
                 })
             })
     }
+    pub(crate) fn saved_goal(&self, hero: &Hero, data: &Inventory) -> Goal {
+        let Some(mut goal) = self.goal.clone() else {
+            return Self::imported_goal(hero, data);
+        };
+        let accessories = &mut goal.accessories;
+        accessories.without_exclusive = !accessories.imported
+            && accessories.artifact.is_some()
+            && accessories.exclusive_value.is_none();
+        goal
+    }
+
     pub(crate) fn imported_goal(hero: &Hero, data: &Inventory) -> Goal {
         Goal {
             accessories: Accessories {
@@ -340,6 +353,9 @@ impl Snapshot {
             .collect();
         for (plan, role) in self.plans.iter_mut().zip(roles) {
             plan.role = role;
+            if role == PlanRole::Copy {
+                plan.borrow_locked = false;
+            }
         }
     }
 
@@ -637,6 +653,7 @@ impl Snapshot {
                 overflow,
                 goal: None,
                 role: PlanRole::Primary,
+                borrow_locked: false,
             });
             Some(())
         };
@@ -763,6 +780,7 @@ impl Snapshot {
                     overflow: panel.map(|p| p.1).unwrap_or_default(),
                     goal: None,
                     role: PlanRole::Primary,
+                    borrow_locked: false,
                 });
             }
         }
@@ -917,6 +935,7 @@ fn assign_roles(plans: &mut [Plan]) {
     for plan in plans {
         if plan.role == PlanRole::Primary && !primaries.insert((&plan.hero, &plan.instance)) {
             plan.role = PlanRole::Copy;
+            plan.borrow_locked = false;
         }
     }
 }
@@ -1031,6 +1050,43 @@ fn collect(
     Ok(plans)
 }
 
+/// 返回单人借装时需排除的装备索引掩码（来自其他英雄已闭锁的主配装）。
+/// 批量配装的批内互借不读取此掩码，保持批内自由分配。
+pub(crate) fn borrow_reserved(plans: &[Plan], inventory: &Inventory, hero: &Hero) -> Vec<bool> {
+    let mut reserved = vec![false; inventory.items.len()];
+    let mut indices: Option<HashMap<&str, usize>> = None;
+    // 单实例英雄在界面和 MCP 中通常只提供英雄 ID，存档则使用穿戴记录的实例 ID。
+    let instance = hero.instance.as_ref().or_else(|| {
+        Worn::for_hero(&inventory.worn, hero).and_then(|record| record.instance.as_ref())
+    });
+    for plan in plans {
+        if plan.role != PlanRole::Primary || !plan.borrow_locked {
+            continue;
+        }
+        if plan.hero == hero.id
+            && (plan.instance == hero.instance || plan.instance.as_ref() == instance)
+        {
+            continue;
+        }
+        let map = indices.get_or_insert_with(|| {
+            inventory
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.id.as_str(), i))
+                .collect()
+        });
+        for (slot, id) in plan.pieces.iter().enumerate() {
+            if let Some(&idx) = map.get(id.as_str())
+                && inventory.items[idx].slot == slot
+            {
+                reserved[idx] = true;
+            }
+        }
+    }
+    reserved
+}
+
 fn plans_path(dir: &Path, key: &str) -> Result<PathBuf, String> {
     if !valid_key(key) || !dir.join(format!("{key}.json")).is_file() {
         return Err("库内副本已移除，请重新导入".into());
@@ -1106,6 +1162,7 @@ pub(crate) fn save_copy(
     mut plan: Plan,
 ) -> Result<Vec<Plan>, String> {
     plan.role = PlanRole::Copy;
+    plan.borrow_locked = false;
     plans.push(plan);
     write_saved(dir, key, &plans)?;
     Ok(plans)
@@ -1119,6 +1176,7 @@ pub fn save_copy_checked(
     mut plan: Plan,
 ) -> Result<Vec<Plan>, String> {
     plan.role = PlanRole::Copy;
+    plan.borrow_locked = false;
     plans.push(plan);
     write_saved_checked(dir, key, expected, &plans)?;
     Ok(plans)
@@ -1224,10 +1282,7 @@ fn resolved_plan_config(
 ) -> Option<(Accessories, Option<ImprintChoice>)> {
     let mut hero = catalog.heroes.get(&plan.hero)?.clone();
     hero.instance.clone_from(&plan.instance);
-    let goal = plan
-        .goal
-        .clone()
-        .unwrap_or_else(|| Plan::imported_goal(&hero, inventory));
+    let goal = plan.saved_goal(&hero, inventory);
     let accessories = goal.accessories.resolve(&hero, Some(inventory)).ok()?;
     let imprint = goal
         .selected_imprint(&hero, Some(inventory))
@@ -1313,7 +1368,7 @@ fn replace_inventory(
             )
         })
         .collect();
-    let previous = previous.filter(|prev| {
+    let same_account = |prev: &Snapshot| {
         // 老数据源没有云端账号标识，仅在实例相交时迁移手动方案。
         if prev.entry.key == new_key {
             return true;
@@ -1333,11 +1388,42 @@ fn replace_inventory(
                         old.instance.clone(),
                     ))
             })
-    });
+    };
+    let checked_key = previous.map(|prev| prev.entry.key.clone());
+    let previous = previous.filter(|prev| same_account(prev));
+    // 同步前若用户临时切到其他离线导出或另一账号，仍需找回本账号原有 `cloud.json` 以迁移方案并淘汰旧副本。
+    let fallback_cloud =
+        if cloud_path.is_some() && previous.is_none_or(|prev| prev.entry.name != "cloud.json") {
+            let mut found = None;
+            for entry in &index {
+                if entry.name != "cloud.json"
+                    || checked_key.as_deref() == Some(entry.key.as_str())
+                    || entry.key == new_key
+                {
+                    continue;
+                }
+                if let Ok(candidate) = Snapshot::open_locked(vault_dir, entry.clone(), catalog)
+                    && same_account(&candidate)
+                {
+                    found = Some(candidate);
+                    break;
+                }
+            }
+            found
+        } else {
+            None
+        };
+    let (previous, extra_cloud) = match (previous, fallback_cloud.as_ref()) {
+        (Some(prev), extra) => (Some(prev), extra),
+        (None, Some(prior)) => (Some(prior), None),
+        (None, None) => (None, None),
+    };
 
     // 仅对同一来源的云同步做归零检查。手动导入允许只包含部分库。
-    if cloud_path.is_some()
-        && let Some(old) = previous
+    for old in previous
+        .into_iter()
+        .chain(extra_cloud)
+        .filter(|_| cloud_path.is_some())
     {
         let missing = [
             ("英雄", !old.heroes.is_empty() && cloud.heroes.is_empty()),
@@ -1381,10 +1467,6 @@ fn replace_inventory(
     let mut merged = std::mem::take(&mut cloud.plans);
     let pending = merged.split_off(cloud.imported_plans);
     assign_roles(&mut merged);
-    let cloud_signatures: HashMap<_, _> = merged
-        .iter()
-        .map(|p| ((&p.hero, &p.instance, &p.pieces), p))
-        .collect();
     let mut copies = Vec::new();
     // 同一文件重新入库时，数据源可能已从索引移除，但手动保存的方案仍属于该文件。
     let (mut prev_plans, _) = saved(vault_dir, &new_key)?;
@@ -1392,6 +1474,12 @@ fn replace_inventory(
     if let Some(prev) = previous {
         if prev.entry.key != new_key {
             prev_plans.extend(saved(vault_dir, &prev.entry.key)?.0);
+        }
+        if let Some(prior) = extra_cloud
+            && prior.entry.key != new_key
+            && prior.entry.key != prev.entry.key
+        {
+            prev_plans.extend(saved(vault_dir, &prior.entry.key)?.0);
         }
         if let Some(prev_inv) = prev.inventory.as_deref() {
             let mut removed_records = Vec::new();
@@ -1424,12 +1512,32 @@ fn replace_inventory(
             }
         }
     }
+    // 仅保留同一实例、同一组装备的主配装闭锁。跨文件的临时编号不能用来认领装备。
+    let locked: HashSet<_> = prev_plans
+        .iter()
+        .enumerate()
+        .filter(|(index, plan)| {
+            plan.role == PlanRole::Primary
+                && plan.borrow_locked
+                && (*index < same_file_count || !plan.pieces.iter().any(|id| id.starts_with('#')))
+        })
+        .map(|(_, plan)| (&plan.hero, &plan.instance, &plan.pieces))
+        .collect();
+    for plan in &mut merged {
+        plan.borrow_locked = plan.role == PlanRole::Primary
+            && locked.contains(&(&plan.hero, &plan.instance, &plan.pieces));
+    }
+    let cloud_signatures: HashMap<_, _> = merged
+        .iter()
+        .map(|p| ((&p.hero, &p.instance, &p.pieces), p))
+        .collect();
     // 只继承用户方案。穿戴、持有、装备及其属性都来自本次快照。
     for (index, mut plan) in prev_plans.into_iter().enumerate() {
         if plan.role != PlanRole::Copy && plan.goal.is_none() {
             continue;
         }
         plan.role = PlanRole::Copy;
+        plan.borrow_locked = false;
         if plan.instance.is_some()
             && !cloud_units.contains(&(plan.hero.clone(), plan.instance.clone()))
         {
@@ -1460,10 +1568,7 @@ fn replace_inventory(
             && let Some(mut hero) = catalog.heroes.get(&plan.hero).cloned()
         {
             hero.instance.clone_from(&plan.instance);
-            let goal = plan
-                .goal
-                .clone()
-                .unwrap_or_else(|| Plan::imported_goal(&hero, inv));
+            let goal = plan.saved_goal(&hero, inv);
             if let Ok((stats, overflow)) = goal.preview_panel(
                 &hero,
                 Some(inv),
@@ -1514,7 +1619,7 @@ fn replace_inventory(
         .transpose()
         .map_err(|e| e.to_string())?
         .flatten();
-    let retired = previous.filter(|prev| {
+    let retired = extra_cloud.or(previous).filter(|prev| {
         cloud_path.is_some()
             && prev.entry.key != new_key
             && prev.entry.name == "cloud.json"
@@ -1675,6 +1780,7 @@ pub fn promote_plan(mut plans: Vec<Plan>, mut chosen: Plan) -> Result<(Vec<Plan>
     plans.insert(anchor.min(plans.len()), chosen.clone());
     if let Some(mut old) = previous {
         old.role = PlanRole::Copy;
+        old.borrow_locked = false;
         let last = plans
             .iter()
             .rposition(|plan| plan.same_unit(&chosen))
@@ -1710,6 +1816,7 @@ mod tests {
             overflow: Overflow::default(),
             goal: None,
             role: PlanRole::Primary,
+            borrow_locked: false,
         };
         let first = save_primary(&root, &key, Vec::new(), plan("a", "c1001")).unwrap();
         assert_eq!(first[0].role, PlanRole::Primary);
@@ -2096,6 +2203,7 @@ mod tests {
             overflow: Default::default(),
             goal: Some(Goal::default()),
             role: PlanRole::Copy,
+            borrow_locked: false,
         };
         let mut first = replace_inventory(&vault, &loadouts, first, None, &catalog, None)
             .unwrap()
@@ -2215,6 +2323,7 @@ mod tests {
             overflow: Overflow::default(),
             goal: Some(Goal::default()),
             role: PlanRole::Copy,
+            borrow_locked: false,
         });
         prev_plans.push(Plan {
             hero: "c1001".into(),
@@ -2224,6 +2333,7 @@ mod tests {
             overflow: Overflow::default(),
             goal: Some(Goal::default()),
             role: PlanRole::Copy,
+            borrow_locked: false,
         });
         prev_plans.push(Plan {
             hero: "c1123".into(),
@@ -2233,6 +2343,7 @@ mod tests {
             overflow: Overflow::default(),
             goal: Some(Goal::default()),
             role: PlanRole::Copy,
+            borrow_locked: false,
         });
         prev_plans.push(Plan {
             hero: "c1130".into(),
@@ -2242,6 +2353,7 @@ mod tests {
             overflow: Overflow::default(),
             goal: Some(Goal::default()),
             role: PlanRole::Copy,
+            borrow_locked: false,
         });
         write_saved(&vault_dir, &old_key, &prev_plans).unwrap();
         remember_source(&vault_dir, &prev_snap.entry).unwrap();
@@ -2532,6 +2644,7 @@ mod tests {
             overflow: Default::default(),
             goal: None,
             role: PlanRole::Copy,
+            borrow_locked: false,
         });
         write_saved(&vault_dir, &stale_vault.entry.key, &modified).unwrap();
         let second_cloud = Snapshot::from_bytes(
@@ -2615,7 +2728,7 @@ mod tests {
                 artifact: Some("ef101".into()),
                 level: Some(30),
                 exclusive_value: Some(14),
-                imported: false,
+                ..Default::default()
             },
             imprint: Some(ImprintChoice {
                 team: false,
@@ -2628,7 +2741,7 @@ mod tests {
                 artifact: Some(String::new()),
                 level: None,
                 exclusive_value: Some(14),
-                imported: false,
+                ..Default::default()
             },
             imprint: Some(ImprintChoice {
                 team: false,
@@ -2662,6 +2775,7 @@ mod tests {
                 overflow: first.plans[0].overflow,
                 goal: Some(identical_goal.clone()),
                 role: PlanRole::Primary,
+                borrow_locked: true,
             },
             Plan {
                 hero: "c1002".into(),
@@ -2671,6 +2785,7 @@ mod tests {
                 overflow: first.plans[0].overflow,
                 goal: Some(identical_goal),
                 role: PlanRole::Copy,
+                borrow_locked: false,
             },
             Plan {
                 hero: "c1002".into(),
@@ -2680,6 +2795,7 @@ mod tests {
                 overflow: Overflow::default(),
                 goal: Some(different_artifact_goal),
                 role: PlanRole::Copy,
+                borrow_locked: false,
             },
             Plan {
                 hero: "c1002".into(),
@@ -2689,6 +2805,7 @@ mod tests {
                 overflow: Overflow::default(),
                 goal: Some(different_imprint_goal),
                 role: PlanRole::Copy,
+                borrow_locked: false,
             },
             Plan {
                 hero: "c1002".into(),
@@ -2698,6 +2815,7 @@ mod tests {
                 overflow: Overflow::default(),
                 goal: Some(different_exclusive_goal),
                 role: PlanRole::Copy,
+                borrow_locked: false,
             },
         ];
         write_saved(&vault_dir, &first.entry.key, &saved_plans).unwrap();
@@ -2715,6 +2833,12 @@ mod tests {
         .unwrap();
         assert_eq!(resynced.kept_copies, 3);
         assert_eq!(resynced.snapshot.plans.len(), 4);
+        assert!(resynced.snapshot.plans[0].borrow_locked);
+        assert!(
+            resynced.snapshot.plans[1..]
+                .iter()
+                .all(|p| !p.borrow_locked)
+        );
         assert_eq!(
             resynced
                 .snapshot
@@ -2746,7 +2870,7 @@ mod tests {
                     artifact: Some("ef101".into()),
                     level: Some(30),
                     exclusive_value: Some(14),
-                    imported: false,
+                    ..Default::default()
                 },
                 imprint: Some(ImprintChoice {
                     team: false,
@@ -2755,6 +2879,7 @@ mod tests {
                 ..Default::default()
             }),
             role: PlanRole::Primary,
+            borrow_locked: true,
         }];
         write_saved(&vault_dir, &resynced.snapshot.entry.key, &only_identical).unwrap();
         let mut active2 = resynced.snapshot;
@@ -2782,7 +2907,427 @@ mod tests {
         assert_eq!(updated.kept_copies, 0);
         assert_eq!(updated.snapshot.plans.len(), 1);
         assert_eq!(updated.snapshot.plans[0].role, PlanRole::Primary);
+        assert!(updated.snapshot.plans[0].borrow_locked);
+        // 导入的主配装没有手动目标，再同步也须保留闭锁。
+        assert!(updated.snapshot.plans[0].goal.is_none());
+        let repeated = sync_from_cloud(
+            &vault_dir,
+            &loadouts_dir,
+            &cloud_path,
+            Some(&updated.snapshot),
+            &catalog,
+        )
+        .unwrap();
+        assert!(repeated.snapshot.plans[0].borrow_locked);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cloud_sync_demotes_different_local_primary_keeps_no_exclusive_plan_and_recovers_after_source_switch()
+     {
+        let catalog = Catalog::embedded().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "e7-cloud-sync-edge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vault_dir = root.join("vault");
+        let loadouts_dir = root.join("loadouts");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::create_dir_all(&loadouts_dir).unwrap();
+
+        let make_set = |tag: &str, owner: Option<&str>| -> Vec<Value> {
+            SLOT_KEYS
+                .iter()
+                .map(|slot| {
+                    let mut item = json!({
+                        "id": format!("{tag}-{slot}"),
+                        "gear": slot,
+                        "level": 90,
+                        "enhance": 15,
+                        "set": "HealthSet",
+                        "main": {"type": "HealthPercent", "value": 65},
+                        "substats": [{"type": "Speed", "value": 8}]
+                    });
+                    if let Some(o) = owner {
+                        item["equippedById"] = json!(o);
+                    }
+                    item
+                })
+                .collect()
+        };
+
+        let mut items = make_set("cloud", Some("unit-1"));
+        items.extend(make_set("local", None));
+        let base_doc = |exclusive: Option<u8>, extra_item: bool| {
+            let mut all = items.clone();
+            if extra_item {
+                all.push(json!({
+                    "id": "extra-ring",
+                    "gear": "Ring",
+                    "level": 90,
+                    "enhance": 15,
+                    "set": "HealthSet",
+                    "main": {"type": "HealthPercent", "value": 65},
+                    "substats": []
+                }));
+            }
+            let mut hero = json!({
+                "code": "c1002",
+                "id": "unit-1",
+                "artifact": "ef101",
+                "artifactLevel": 30,
+                "imprint": {"mode": "self", "grade": "SSS"}
+            });
+            if let Some(val) = exclusive {
+                hero["exclusiveEquipment"] = json!("exc100201");
+                hero["exclusiveValue"] = json!(val);
+            }
+            json!({
+                "cloudAccount": "acct-main",
+                "heroes": [hero],
+                "items": all
+            })
+        };
+
+        let cloud_path = root.join("cloud.json");
+        save_json(&cloud_path, &base_doc(None, false)).unwrap();
+        let first = sync_from_cloud(&vault_dir, &loadouts_dir, &cloud_path, None, &catalog)
+            .unwrap()
+            .snapshot;
+        let first_cloud_key = first.entry.key.clone();
+
+        // 本地穿戴了一套不同装备作为主配装，并存了一套“同 6 件但无专属”的备选方案。
+        let local_primary = Plan {
+            hero: "c1002".into(),
+            instance: Some("unit-1".into()),
+            pieces: SLOT_KEYS.map(|s| format!("local-{s}")),
+            stats: None,
+            overflow: Overflow::default(),
+            goal: Some(Goal {
+                accessories: Accessories {
+                    artifact: Some("ef101".into()),
+                    level: Some(30),
+                    exclusive_value: None,
+                    ..Default::default()
+                },
+                imprint: Some(ImprintChoice {
+                    team: false,
+                    grade: 7,
+                }),
+                ..Default::default()
+            }),
+            role: PlanRole::Primary,
+            borrow_locked: true,
+        };
+        let no_exclusive_copy = Plan {
+            hero: "c1002".into(),
+            instance: Some("unit-1".into()),
+            pieces: SLOT_KEYS.map(|s| format!("cloud-{s}")),
+            stats: None,
+            overflow: Overflow::default(),
+            goal: local_primary.goal.clone(),
+            role: PlanRole::Copy,
+            borrow_locked: false,
+        };
+        let saved_plans = vec![local_primary, no_exclusive_copy];
+        write_saved(&vault_dir, &first_cloud_key, &saved_plans).unwrap();
+
+        // 同步前临时切到另一个无关的离线数据源，模拟用户在数据源管理切走后再点云同步。
+        let other_path = root.join("offline-other.json");
+        let other_doc = json!({
+            "cloudAccount": "acct-other",
+            "heroes": [{"code": "c1001", "id": "other-u1"}],
+            "items": [{
+                "id": "other-w",
+                "gear": "Weapon",
+                "level": 90,
+                "enhance": 15,
+                "set": "SpeedSet",
+                "main": {"type": "Attack", "value": 525},
+                "substats": [],
+                "equippedById": "other-u1"
+            }]
+        });
+        save_json(&other_path, &other_doc).unwrap();
+        let other_snap = Snapshot::read(&other_path, &catalog).unwrap();
+        let other_key = other_snap.entry.key.clone();
+        other_snap.store(&vault_dir).unwrap();
+        remember_source(&vault_dir, &other_snap.entry).unwrap();
+        let active_other = Snapshot::open(&vault_dir, other_snap.entry.clone(), &catalog).unwrap();
+
+        // 同账号的离线库只有装备时，旧云库仍须参与英雄归零检查。
+        let mut partial = active_other.clone();
+        partial.cloud_account = Some("acct-main".into());
+        partial.heroes.clear();
+        let mut incomplete = base_doc(None, true);
+        incomplete["heroes"] = json!([]);
+        for item in incomplete["items"].as_array_mut().unwrap() {
+            item.as_object_mut().unwrap().remove("equippedById");
+        }
+        save_json(&cloud_path, &incomplete).unwrap();
+        let error = sync_from_cloud(
+            &vault_dir,
+            &loadouts_dir,
+            &cloud_path,
+            Some(&partial),
+            &catalog,
+        )
+        .err()
+        .expect("不应覆盖旧云库");
+        assert!(error.contains("英雄"), "{error}");
+        assert!(
+            entries(&vault_dir)
+                .unwrap()
+                .iter()
+                .any(|e| e.key == first_cloud_key)
+        );
+
+        // 云端此时给 c1002 装上了专属（+14）并新增一件闲置戒指，再执行云同步。
+        save_json(&cloud_path, &base_doc(Some(14), true)).unwrap();
+        let synced = sync_from_cloud(
+            &vault_dir,
+            &loadouts_dir,
+            &cloud_path,
+            Some(&active_other),
+            &catalog,
+        )
+        .unwrap();
+
+        // 1. 切走数据源后仍能找回原 cloud.json：本地不同主配装降级为备选，无专属备选未被误去重。
+        assert_eq!(synced.kept_copies, 2);
+        assert!(synced.snapshot.plans.iter().all(|p| !p.borrow_locked));
+        assert_eq!(
+            synced
+                .snapshot
+                .plans
+                .iter()
+                .filter(|p| p.role == PlanRole::Primary)
+                .count(),
+            1
+        );
+        assert!(
+            synced
+                .snapshot
+                .plans
+                .iter()
+                .any(|p| { p.role == PlanRole::Copy && p.pieces[0] == "local-Weapon" })
+        );
+        let copy = synced
+            .snapshot
+            .plans
+            .iter()
+            .find(|p| p.role == PlanRole::Copy && p.pieces[0] == "cloud-Weapon")
+            .unwrap();
+        assert!(
+            copy.goal
+                .as_ref()
+                .unwrap()
+                .accessories
+                .exclusive_value
+                .is_none()
+        );
+        let primary = &synced.snapshot.plans[0];
+        assert_eq!(primary.pieces, copy.pieces);
+        assert_ne!(primary.stats.unwrap(), copy.stats.unwrap());
+        let mut hero = catalog.heroes["c1002"].clone();
+        hero.instance.clone_from(&copy.instance);
+        let mut inventory = synced.snapshot.inventory.as_deref().unwrap().clone();
+        inventory.install_plan(&hero, copy).unwrap();
+        assert_eq!(
+            inventory.local_accessories(&hero).unwrap().exclusive_value,
+            None
+        );
+        // 2. 旧 cloud.json 已被正常淘汰，而离线数据源保留在索引中未被破坏。
+        assert!(!synced.entries.iter().any(|e| e.key == first_cloud_key));
+        assert!(synced.entries.iter().any(|e| e.key == other_key));
+        assert!(
+            synced
+                .entries
+                .iter()
+                .any(|e| e.key == synced.snapshot.entry.key)
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn borrow_reserved_excludes_only_other_heroes_locked_primary() {
+        let doc = serde_json::json!([
+            {"gear":"Weapon","id":"p1","set":"SpeedSet","level":85,"enhance":15,"main":{"type":"Attack","value":500},"substats":[]},
+            {"gear":"Helmet","id":"p2","set":"SpeedSet","level":85,"enhance":15,"main":{"type":"Health","value":2700},"substats":[]},
+            {"gear":"Armor","id":"p3","set":"SpeedSet","level":85,"enhance":15,"main":{"type":"Defense","value":300},"substats":[]}
+        ]);
+        let inv = Inventory::from_export(
+            Path::new("lock.json"),
+            &serde_json::to_vec(&doc).unwrap(),
+            &doc,
+        )
+        .unwrap()
+        .unwrap();
+        let catalog = Catalog::embedded().unwrap();
+        let h_a = &catalog.heroes["c1001"];
+        let h_b = &catalog.heroes["c1002"];
+        let empty = [""; 6].map(String::from);
+        let mut locked = empty.clone();
+        locked[0] = "p1".into();
+        let mut unlocked = empty.clone();
+        unlocked[1] = "p2".into();
+        let mut copy = empty;
+        copy[2] = "p3".into();
+        let plans = vec![
+            Plan {
+                hero: h_a.id.clone(),
+                instance: None,
+                pieces: locked,
+                stats: None,
+                overflow: Overflow::default(),
+                goal: None,
+                role: PlanRole::Primary,
+                borrow_locked: true,
+            },
+            Plan {
+                hero: h_a.id.clone(),
+                instance: None,
+                pieces: unlocked,
+                stats: None,
+                overflow: Overflow::default(),
+                goal: None,
+                role: PlanRole::Primary,
+                borrow_locked: false,
+            },
+            Plan {
+                hero: h_a.id.clone(),
+                instance: None,
+                pieces: copy,
+                stats: None,
+                overflow: Overflow::default(),
+                goal: None,
+                role: PlanRole::Copy,
+                borrow_locked: true,
+            },
+        ];
+        // 其他英雄排除 p1（已闭锁主配装），不排除 p2（未闭锁）和 p3（备选）
+        let for_b = borrow_reserved(&plans, &inv, h_b);
+        assert_eq!(for_b, vec![true, false, false]);
+        // 本人不排除自己的主配装
+        let for_a = borrow_reserved(&plans, &inv, h_a);
+        assert_eq!(for_a, vec![false, false, false]);
+        // 旧 JSON 缺少 borrow_locked 字段默认反序列化为 false
+        let legacy: Plan =
+            serde_json::from_str(r#"{"hero":"c1001","pieces":["","","","","",""],"goal":null}"#)
+                .unwrap();
+        assert!(!legacy.borrow_locked);
+    }
+
+    #[test]
+    fn borrow_locked_edge_cases_and_role_transitions() {
+        let doc = serde_json::json!([
+            {"gear":"Weapon","id":"w1","set":"SpeedSet","level":85,"enhance":15,"main":{"type":"Attack","value":500},"substats":[{"type":"Speed","value":10}]},
+            {"gear":"Helmet","id":"h1","set":"SpeedSet","level":85,"enhance":15,"main":{"type":"Health","value":2700},"substats":[{"type":"Speed","value":10}]},
+            {"gear":"Armor","id":"a1","set":"SpeedSet","level":85,"enhance":15,"main":{"type":"Defense","value":300},"substats":[{"type":"Speed","value":10}]},
+            {"gear":"Necklace","id":"n1","set":"SpeedSet","level":85,"enhance":15,"main":{"type":"CriticalHitDamagePercent","value":65},"substats":[{"type":"Speed","value":10}]},
+            {"gear":"Ring","id":"r1","set":"HealthSet","level":85,"enhance":15,"main":{"type":"AttackPercent","value":60},"substats":[{"type":"Speed","value":10}]},
+            {"gear":"Boots","id":"b1","set":"HealthSet","level":85,"enhance":15,"main":{"type":"Speed","value":40},"substats":[]}
+        ]);
+        let inv = Inventory::from_export(
+            Path::new("edge.json"),
+            &serde_json::to_vec(&doc).unwrap(),
+            &doc,
+        )
+        .unwrap()
+        .unwrap();
+        let catalog = Catalog::embedded().unwrap();
+        let mut unit1 = catalog.heroes["c1001"].clone();
+        unit1.instance = Some("unit-1".into());
+        let mut unit2 = catalog.heroes["c1001"].clone();
+        unit2.instance = Some("unit-2".into());
+
+        // 同英雄不同实例：unit-1 闭锁排除 unit-2，不排除 unit-1；槽位不符或不存在的 ID 安全跳过
+        let mut pieces = ["w1", "h1", "a1", "n1", "r1", "b1"].map(String::from);
+        pieces[1] = "w1".into(); // 槽位不符（Weapon 放 Helmet 槽）
+        pieces[2] = "missing".into(); // 已不存在的 ID
+        let mut locked_unit1 = Plan {
+            hero: "c1001".into(),
+            instance: Some("unit-1".into()),
+            pieces: ["w1", "h1", "a1", "n1", "r1", "b1"].map(String::from),
+            stats: None,
+            overflow: Overflow::default(),
+            goal: None,
+            role: PlanRole::Primary,
+            borrow_locked: true,
+        };
+        assert_eq!(
+            borrow_reserved(std::slice::from_ref(&locked_unit1), &inv, &unit2),
+            vec![true; 6]
+        );
+        assert_eq!(
+            borrow_reserved(std::slice::from_ref(&locked_unit1), &inv, &unit1),
+            vec![false; 6]
+        );
+        let stale = Plan {
+            pieces,
+            ..locked_unit1.clone()
+        };
+        assert_eq!(
+            borrow_reserved(&[stale], &inv, &unit2),
+            vec![true, false, false, true, true, true]
+        );
+
+        // assign_roles：重复主配装降级为副本时清除 borrow_locked
+        let mut dup = vec![locked_unit1.clone(), locked_unit1.clone()];
+        assign_roles(&mut dup);
+        assert!(dup[0].borrow_locked);
+        assert_eq!(dup[1].role, PlanRole::Copy);
+        assert!(!dup[1].borrow_locked);
+
+        // promote_plan / promote_copy：旧主配装降级为副本时清除 borrow_locked
+        let copy = Plan {
+            pieces: [""; 6].map(String::from),
+            role: PlanRole::Copy,
+            borrow_locked: false,
+            ..locked_unit1.clone()
+        };
+        let (promoted, _) = promote_copy(vec![locked_unit1.clone(), copy], 1).unwrap();
+        let demoted = promoted.iter().find(|p| p.role == PlanRole::Copy).unwrap();
+        assert!(!demoted.borrow_locked);
+
+        // 序列化往返：true 写入，false 省略；save_copy_checked 强制清除 borrow_locked
+        let true_json = serde_json::to_string(&locked_unit1).unwrap();
+        assert!(true_json.contains("\"borrow_locked\":true"));
+        locked_unit1.borrow_locked = false;
+        let false_json = serde_json::to_string(&locked_unit1).unwrap();
+        assert!(!false_json.contains("borrow_locked"));
+
+        let root = std::env::temp_dir().join(format!(
+            "e7-borrow-lock-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let key = "0".repeat(64);
+        let key = key.as_str();
+        fs::write(root.join(format!("{key}.json")), b"[]").unwrap();
+        let saved = save_copy_checked(
+            &root,
+            key,
+            None,
+            Vec::new(),
+            Plan {
+                borrow_locked: true,
+                role: PlanRole::Primary,
+                ..locked_unit1
+            },
+        )
+        .unwrap();
+        assert_eq!(saved[0].role, PlanRole::Copy);
+        assert!(!saved[0].borrow_locked);
         let _ = fs::remove_dir_all(root);
     }
 }

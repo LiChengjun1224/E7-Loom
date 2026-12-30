@@ -31,6 +31,11 @@ pub(super) fn responsive<'a, Message: 'a>(
 }
 
 impl<Message> Responsive<'_, Message> {
+    pub(super) fn width(mut self, width: impl Into<Length>) -> Self {
+        self.width = width.into();
+        self
+    }
+
     pub(super) fn height(mut self, height: impl Into<Length>) -> Self {
         self.height = height.into();
         self
@@ -184,7 +189,7 @@ pub(super) fn tip<'a>(
                 .size(12)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
         )
-        .max_width(340),
+        .max_width(420),
         position,
         epic::TIP_HELP,
     )

@@ -160,7 +160,7 @@ pub enum Mechanic {
         threshold: u8,
         pen: f64,
     },
-    /// 目标拥有护盾 → 增伤（亚露嘉 S3 / 操作员赛珂兰特 S2）或穿透（小春 S3）。
+    /// 目标拥有防护罩 → 增伤（亚露嘉 S3 / 操作员赛珂兰特 S2）或穿透（小春 S3）。
     TargetShield {
         bonus: f64,
         pen: f64,
@@ -193,19 +193,22 @@ pub enum Mechanic {
         max_inc: f64,
         label: &'static str,
     },
+    /// 回合开始消耗当前生命 40%，按耗血量阶梯触发至多 5 项强化（青血的演舞萝菲 S2 冰封之血）。
+    BlueBloodConsume,
 }
 
 mod mechanics;
 #[cfg(test)]
 mod tests;
 
-use mechanics::{apply_mechanics, apply_stat_buffs};
+use mechanics::{apply_blue_blood_flags, apply_mechanics, apply_stat_buffs};
 pub use mechanics::{
-    debuff_pen, default_debuff_count, effective_stats, mechanics, uses_current_hp,
+    blue_blood_before_hit, blue_blood_state, debuff_pen, default_debuff_count, effective_stats,
+    mechanics, uses_current_hp,
 };
 
-// 索引 12–14 留给技能前置状态，不改变旧配置的 flags 位含义。
-pub const EFFECT_COUNT: usize = 27;
+// 索引 12–14、27–28 留给技能/被动前置状态展示，不改变旧配置的 flags 位含义。
+pub const EFFECT_COUNT: usize = 29;
 pub const SELF_EFFECTS: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 15, 16, 17, 18];
 pub const TARGET_EFFECTS: [usize; 12] = [8, 9, 10, 11, 19, 20, 21, 22, 23, 24, 25, 26];
 fn read_flags<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
@@ -214,11 +217,17 @@ fn read_flags<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
 }
 impl Battle {
     // 各穿透来源独立受抗穿影响，再相乘计算剩余防御。
+    #[cfg(test)]
     fn armor_factor(self, skill: f64, set: bool, single: bool) -> f64 {
+        self.armor_factor_with(skill, set, single, false)
+    }
+    fn armor_factor_with(self, skill: f64, set: bool, single: bool, greater_pen: bool) -> f64 {
         let resist =
             (f64::from(self.pen_resist) + 50. * f64::from(self.penetration_resist_up)).min(100.);
         let retained = 1. - resist / 100.;
-        let buff = if !self.penetration_up {
+        let buff = if greater_pen {
+            if single { 0.7 } else { 0.35 }
+        } else if !self.penetration_up {
             0.
         } else if single {
             0.5
@@ -229,9 +238,17 @@ impl Battle {
             * (1. - if set && single { 0.15 * retained } else { 0. })
             * (1. - buff * retained)
     }
-    fn miss_chance(self) -> f64 {
-        let evasion = f64::from(self.evasion_up && !self.sleeping) * 0.5;
-        (evasion + 0.5 * f64::from(self.blind) - 0.5 * f64::from(self.hit_up)).clamp(0., 1.)
+    fn miss_chance(self, hero_id: &str, hit_bonus: f64) -> f64 {
+        // 标靶、睡眠和杰诺的被动降低目标回避，不解除攻击方的命中降低。
+        let evasion = if !self.evasion_up || self.sleeping || self.has(10) {
+            0.
+        } else if hero_id == "c1083" {
+            if self.base { 0.20 } else { 0. }
+        } else {
+            0.50
+        };
+        (evasion + 0.5 * f64::from(self.blind) - 0.5 * f64::from(self.hit_up) - hit_bonus)
+            .clamp(0., 1.)
     }
     pub fn has_self_buff(self) -> bool {
         [0, 1, 3, 4, 5, 6].iter().any(|&i| self.has(i))
@@ -452,6 +469,7 @@ enum BeforeHit {
     Madness = 12,
     UnleashedAura = 13,
     OverloadAura = 14,
+    HitUp = 17,
 }
 impl BeforeHit {
     fn for_skill(id: &str, slot: u8, burn: bool, quick_sword: bool) -> &'static [Self] {
@@ -476,6 +494,10 @@ impl BeforeHit {
     }
     fn apply(self, battle: &mut Battle) {
         match self {
+            Self::HitUp => {
+                battle.hit_up = true;
+                return;
+            }
             Self::Attack if battle.has(1) => return,
             Self::GreaterAttack => battle.flags &= !1,
             _ => (),
@@ -491,6 +513,7 @@ struct Entry {
     quick_sword: [Option<Hit>; 2],
     branches: [Vec<(f64, Hit)>; 2],
     burned: [Option<Hit>; 2],
+    burn_replaces_attack: bool,
     vs_debuff: [[Option<Hit>; 2]; 2],
     vs_buff: [[Option<Hit>; 2]; 2],
     passive: bool,
@@ -502,7 +525,7 @@ fn entry(hero: &Hero, n: u8) -> Option<&'static Entry> {
     DATA.get_or_init(|| {
         let db = catalog::inflate(include_bytes!("../../../../assets/heroes.json.gz"))
             .expect("英雄技能库");
-        db["heroSkills"]
+        let map: HashMap<String, Vec<Entry>> = db["heroSkills"]
             .as_object()
             .unwrap()
             .iter()
@@ -572,7 +595,7 @@ fn entry(hero: &Hero, n: u8) -> Option<&'static Entry> {
                                 .flatten()
                                 .filter_map(|t| match t.as_str()? {
                                     "normal" => Some("常规"),
-                                    "soulburn" => Some("烧魂"),
+                                    "soulburn" => Some("灵魂燃烧"),
                                     "counter" => Some("反击"),
                                     "conditional" => Some("条件"),
                                     "random_result" => Some("随机"),
@@ -587,7 +610,9 @@ fn entry(hero: &Hero, n: u8) -> Option<&'static Entry> {
                                 let mut scale = hit.bonus;
                                 scale.0[0] += hit.rate;
                                 terms.push(format!("{}，威力 ×{}", scale.label(), hit.power));
-                                if hit.pen > 0. {
+                                if matches!((id.as_str(), i), ("c2129" | "c2069", 3)) {
+                                    terms.push("每层穿透 35%，最多 70%".to_owned());
+                                } else if hit.pen > 0. {
                                     terms.push(format!("穿透 {:.0}%", hit.pen * 100.));
                                 }
                                 if hit.increase.0.iter().any(|v| *v != 0.) {
@@ -675,6 +700,14 @@ fn entry(hero: &Hero, n: u8) -> Option<&'static Entry> {
                             vs_buff: ["normal", "soulburn"].map(|tag| variant(tag, "buff")),
                             vs_debuff: ["normal", "soulburn"].map(|tag| variant(tag, "debuff")),
                             burned: variant("soulburn", ""),
+                            // 只有明确的非伤害替代技才禁用普通攻击，不能把缺失倍率或条件分支当成治疗。
+                            burn_replaces_attack: variants.iter().any(|v| {
+                                v["status"] == "not_damage"
+                                    && v["tags"].as_array().is_some_and(|tags| {
+                                        tags.len() == 1 && tags[0] == "soulburn"
+                                    })
+                                    && v["conditions"].as_array().is_some_and(Vec::is_empty)
+                            }),
                             passive: !variants.is_empty()
                                 && variants.iter().all(|v| v["status"] == "not_damage"),
                         }
@@ -682,13 +715,14 @@ fn entry(hero: &Hero, n: u8) -> Option<&'static Entry> {
                     .collect();
                 (id.clone(), entries)
             })
-            .collect()
+            .collect();
+        map
     })
     .get(&hero.id)?
     .get(n.checked_sub(1)? as usize)
 }
 pub fn stars(hero: &Hero) -> u8 {
-    entry(hero, 1).map_or(0, |e| e.stars)
+    entry(hero, 1).map_or_else(|| catalog::beta_stars(&hero.id).unwrap_or(0), |e| e.stars)
 }
 pub fn tooltip(hero: &Hero, n: u8) -> String {
     let Some(e) = entry(hero, n) else {
@@ -704,6 +738,10 @@ pub fn tooltip(hero: &Hero, n: u8) -> String {
     }
     e.details.clone()
 }
+pub fn non_attack_burn(hero: &Hero, n: u8, b: Battle) -> bool {
+    b.soulburn && entry(hero, n).is_some_and(|source| source.burn_replaces_attack)
+}
+
 pub fn caption(hero: &Hero, n: u8) -> (&'static str, &'static str) {
     entry(hero, n).map_or(("", "无资料"), |e| {
         (
@@ -712,7 +750,11 @@ pub fn caption(hero: &Hero, n: u8) -> (&'static str, &'static str) {
                 "需填写我军攻击力"
             } else if hero.id == "c1067" && n == 2 {
                 "治疗"
-            } else if matches!(hero.id.as_str(), "c2188" | "c2181") && n == 2 {
+            } else if matches!(
+                hero.id.as_str(),
+                "c2188" | "c2181" | super::mechanics::BLUE_BLOOD_RAVI
+            ) && n == 2
+            {
                 "被动"
             } else if form(hero, 1).is_some() && n == 3 && hero.id != "c2185" {
                 "变身"
@@ -733,7 +775,43 @@ pub struct Formula<'a> {
     effects: &'static [BeforeHit],
     b: Battle,
     defense: u32,
+    hit_bonus: f64,
 }
+
+// 技能与被动的固有命中，不是效果命中，也不占用「命中提升」状态。
+fn innate_hit_bonus(id: &str, slot: u8, battle: Battle, exclusive: u8) -> f64 {
+    let base = battle.base;
+    match (id, slot) {
+        ("c2188", 2) if battle.alternate && battle.soulburn => 0.50,
+        ("c1095", 3) => 0.20,
+        ("c1119", 1 | 3) | ("c1177" | "c3103" | "c4103" | "c6011", 2) => 0.50,
+        ("c1157", 3) => 1.,
+        ("c2020", 3) => {
+            if exclusive == 3 {
+                1.
+            } else {
+                0.50
+            }
+        }
+        ("c4065", 1 | 3) => 0.70,
+        ("c1142", _) => 0.50,
+        ("c2024", _) => {
+            if base {
+                0.35
+            } else {
+                0.50
+            }
+        }
+        ("c6024", _) => (if base { 0.50 } else { 0.70 }) + 0.30 * f64::from(exclusive == 1),
+        _ => 0.,
+    }
+}
+
+// 与青血萝菲相同，试算目标按英雄处理。「只无视伤害分配」不属于此处。
+pub fn ignores_damage_reduction(id: &str, slot: u8) -> bool {
+    slot == 3 && matches!(id, "c2128" | "c5089" | super::mechanics::BLUE_BLOOD_RAVI)
+}
+
 // 只列直接伤害增幅，激爆、恢复量和概率词条不可套用。深渊呼唤单列在 S2。
 fn exclusive_damage(hero: &str, slot: u8, index: u8) -> f64 {
     match (hero, slot, index) {
@@ -775,6 +853,7 @@ impl Goal {
             effects: &[],
             reference: Some(data.verified(hero, data.current_build(hero).as_ref(), n)?),
             b: self.battle,
+            hit_bonus: 0.,
             defense: self.target_defense.unwrap_or(1500),
         })
     }
@@ -797,7 +876,14 @@ impl Goal {
             ..self.battle
         };
         b.sanitize_effects(&hero.id);
+        // 手动弱化数只在决斗圣域的本次结算中忽略，不改用户保存的试算条件。
+        if hero.id == "c2181" && b.alternate {
+            b.target_debuffs = None;
+        }
         let source = entry(hero, n)?;
+        if b.soulburn && source.burn_replaces_attack {
+            return None;
+        }
         let slot = b.base as usize;
         let burn = usize::from(b.soulburn && source.burned[slot].is_some());
         let normal = if burn == 1 {
@@ -860,6 +946,8 @@ impl Goal {
         hit.power *= 1. + exclusive_damage(&hero.id, n, index);
         let effects: &[BeforeHit] = if (hero.id.as_str(), n, index) == ("c1007", 3, 3) {
             &[BeforeHit::CritDamage]
+        } else if (hero.id.as_str(), n, index) == ("c5128", 2, 1) {
+            &[BeforeHit::Attack, BeforeHit::HitUp]
         } else if hero.id == "c2185" && b.alternate && n <= 2 {
             &[BeforeHit::Attack]
         } else {
@@ -874,6 +962,7 @@ impl Goal {
             hit: Some(hit),
             effects,
             reference: None,
+            hit_bonus: innate_hit_bonus(&hero.id, n, b, index),
             b,
             defense: self.target_defense.unwrap_or(1500),
         })
@@ -903,7 +992,7 @@ impl Formula<'_> {
         }
         for mechanic in mechanics(&self.hero.id, self.n, self.b) {
             match mechanic {
-                Mechanic::SelfLostHpFlat { .. } => mask[1] = true,
+                Mechanic::SelfLostHpFlat { .. } | Mechanic::BlueBloodConsume => mask[1] = true,
                 Mechanic::StatDiff { stat, .. } if stat < mask.len() => mask[stat] = true,
                 _ => {}
             }
@@ -927,6 +1016,19 @@ impl Formula<'_> {
 
     pub fn before_hit_effects(self) -> impl Iterator<Item = usize> {
         self.effects.iter().map(|&effect| effect as usize)
+    }
+
+    pub fn before_hit_effects_for(self, stats: Stats) -> Vec<usize> {
+        let mut out: Vec<usize> = self.before_hit_effects().collect();
+        if self.hero.id == super::mechanics::BLUE_BLOOD_RAVI && matches!(self.n, 1 | 3) {
+            let state = blue_blood_state(stats[1], self.b);
+            for &index in blue_blood_before_hit(state.tiers) {
+                if !out.contains(&index) {
+                    out.push(index);
+                }
+            }
+        }
+        out
     }
     pub fn target_max_hp_ratio(&self) -> f64 {
         self.hit.map_or(0., |h| h.target_bonus.0[1])
@@ -960,9 +1062,13 @@ impl Formula<'_> {
                 || entry(self.hero, self.n)
                     .is_some_and(|e| e.burned[self.b.base as usize].is_some()))
     }
+    fn always_misses(&self) -> bool {
+        self.b.template && self.hero.id == "c1094" && self.n == 3
+    }
     pub fn hit_label(&self) -> &'static str {
         match self.b.hit {
-            4 => "闪避",
+            1..=4 if self.always_misses() => "回避",
+            4 => "回避",
             3 if self.supports(3) => "强击",
             3 => "普通",
             0 if self.b.template => "期望",
@@ -971,12 +1077,16 @@ impl Formula<'_> {
         }
     }
     pub fn crit(&self) -> bool {
-        self.hero.skill_crit_chance(self.n, 100.) > 0.
+        !self.always_misses()
+            && self.hero.skill_crit_chance(self.n, 100.) > 0.
             && self
                 .hit
                 .map_or_else(|| self.reference.is_some_and(|r| r.crit), |h| h.crit)
     }
     fn supports(&self, hit: u8) -> bool {
+        if self.always_misses() {
+            return matches!(hit, 0 | 4);
+        }
         if let Some(h) = self.hit
             && h.rate == 0.
             && h.bonus.0.iter().all(|&x| x == 0.)
@@ -992,6 +1102,9 @@ impl Formula<'_> {
     }
     pub fn unsupported_hit(&self) -> Option<String> {
         (self.b.template && !self.supports(self.b.hit)).then(|| {
+            if self.always_misses() {
+                return "S3 必定被回避，请选择期望或回避".to_owned();
+            }
             let kind = if self.b.hit == 1 { "暴击" } else { "强击" };
             format!("S{} 无法{kind}，请选择其他伤害类型", self.n)
         })
@@ -1067,7 +1180,9 @@ impl Formula<'_> {
                             hit.crush &= parent.crush;
                         }
                         branch.hit = Some(hit);
-                        if self.hero.id == "c3093" && hit.rate == 1. && self.b.hit != 4 {
+                        // 会心一击是命中后必暴；期望模式仍须对这一段结算回避。
+                        if self.hero.id == "c3093" && hit.rate == 1. && matches!(self.b.hit, 2 | 3)
+                        {
                             branch.b.hit = 1;
                         }
                         let weight = if self.hero.id == "c2148" && self.b.soulburn {
@@ -1090,7 +1205,12 @@ impl Formula<'_> {
                 .unwrap()
                 .damage(s, self.defense, penetrate, torrents);
         };
-        let b = self.b;
+        let mut b = self.b;
+        let blue_blood =
+            (self.hero.id == super::mechanics::BLUE_BLOOD_RAVI).then(|| blue_blood_state(s[1], b));
+        if let Some(state) = blue_blood {
+            apply_blue_blood_flags(state.tiers, &mut b);
+        }
         if let Some((source, 0, ratio)) = self.hero.conversion(false) {
             s[0] += s[source] * ratio;
         }
@@ -1119,14 +1239,22 @@ impl Formula<'_> {
         if b.template {
             apply_mechanics(&self.hero.id, self.n, b, s, &mut h);
         }
+        let greater_pen = blue_blood.is_some_and(|st| st.tiers >= 5);
+        let weakness = blue_blood.is_some_and(|st| st.tiers >= 3);
         let defense = self.defense as f64 * (1. - 0.7 * on(8) + 0.6 * on(9) + 0.3 * on(11));
-        let armor = defense * b.armor_factor(h.pen, penetrate, h.single);
+        let armor = defense * b.armor_factor_with(h.pen, penetrate, h.single, greater_pen);
         let debuff = b.target_debuffs.unwrap_or_else(|| default_debuff_count(b)) > 0;
-        let amp = 1. + 0.1 * torrents as f64 + if rage && debuff { 0.3 } else { 0. };
-        let reduction = b
-            .reduction
-            .max(if b.stealth && !h.single { 50 } else { 0 })
-            .min(100);
+        let amp = 1.
+            + 0.1 * torrents as f64
+            + if rage && debuff { 0.3 } else { 0. }
+            + if weakness { 0.2 } else { 0. };
+        let reduction = if ignores_damage_reduction(&self.hero.id, self.n) {
+            0
+        } else {
+            b.reduction
+                .max(if b.stealth && !h.single { 50 } else { 0 })
+                .min(100)
+        };
         let raw = (s[0] * h.rate + h.bonus.apply(s))
             * 1.871
             * h.power
@@ -1137,7 +1265,7 @@ impl Formula<'_> {
             * (1. - f64::from(reduction) / 100.)
             / (1. + armor / 300.);
         // 伤害计算面板不计入额外伤害/固定伤害；公式与提升条件在悬停「技能倍率」中说明。
-        if b.hit == 4 {
+        if b.hit == 4 || self.always_misses() {
             return (raw * 0.75).round();
         }
         let normal = raw.round();
@@ -1162,7 +1290,9 @@ impl Formula<'_> {
         // 显式命中结果不受概率折算；仅期望先判未命中，再判暴击和强击。
         let chance = if !critical {
             0.
-        } else if self.hero.skill_crit_chance(self.n, 0.) >= 100. {
+        } else if self.hero.skill_crit_chance(self.n, 0.) >= 100.
+            || (self.hero.id == "c3093" && matches!(self.n, 1 | 2) && h.rate == 1.)
+        {
             1.
         } else {
             let resist = 50. * f64::from(b.crit_resist_up) - 100. * f64::from(b.sleeping);
@@ -1174,6 +1304,7 @@ impl Formula<'_> {
                 / 100.
         };
         let landed = noncrit + (crit - noncrit) * chance;
-        (landed + ((raw * 0.75).round() - landed) * b.miss_chance()).round()
+        (landed + ((raw * 0.75).round() - landed) * b.miss_chance(&self.hero.id, self.hit_bonus))
+            .round()
     }
 }

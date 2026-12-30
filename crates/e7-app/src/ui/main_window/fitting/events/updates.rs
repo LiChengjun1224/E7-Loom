@@ -57,6 +57,7 @@ impl ShopBotApp {
                 let saved_limit = Source::load_plan_limit();
                 state.plan_limit = saved_limit;
                 state.plan_limit_input = saved_limit.to_string();
+                state.borrow_lock_on_install = Source::load_borrow_lock_on_install();
                 state.library.invalidate_matches();
                 state.focus_imported_hero();
                 state.load_pref_for_current();
@@ -189,7 +190,14 @@ impl ShopBotApp {
         result: Result<PathBuf, crate::app_update::DownloadError>,
     ) -> Task<Message> {
         let state = &mut self.fitting;
-        state.update_progress = None;
+        let Some(progress) = state.update_progress.take() else {
+            return Task::none();
+        };
+        let result = if progress.is_cancelled() {
+            Err(crate::app_update::DownloadError::Cancelled)
+        } else {
+            result
+        };
         let path = match result {
             Ok(path) => path,
             Err(crate::app_update::DownloadError::Cancelled) => {

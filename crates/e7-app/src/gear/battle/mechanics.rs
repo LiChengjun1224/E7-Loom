@@ -147,6 +147,7 @@ pub fn mechanics(hero_id: &str, slot: u8, b: Battle) -> Vec<Mechanic> {
                 pen: 0.,
                 atk: 0.15,
             }),
+            super::super::mechanics::BLUE_BLOOD_RAVI => out.push(Mechanic::BlueBloodConsume),
             _ => {}
         }
     }
@@ -181,7 +182,7 @@ pub fn mechanics(hero_id: &str, slot: u8, b: Battle) -> Vec<Mechanic> {
                 "c1141" => ("非自身回合", "倍率 1.0"),
                 "c1183" => ("非自身回合", "伤害 ×2"),
                 "c5110" => ("非自身回合", "单体 ×1.1"),
-                _ => ("非自身回合", "单体攻击"),
+                _ => ("非自身回合", "单一攻击"),
             };
             out.push(Mechanic::AlternateAttack { label, effect });
         }
@@ -233,7 +234,7 @@ pub fn mechanics(hero_id: &str, slot: u8, b: Battle) -> Vec<Mechanic> {
         ("c2069", 3) => out.push(Mechanic::StacksPen {
             per: 0.35,
             max: 2,
-            label: "烧魂叠层",
+            label: "灵魂燃烧叠层",
         }),
         ("c2129", 3) => out.push(Mechanic::StacksPen {
             per: 0.35,
@@ -461,7 +462,7 @@ pub fn mechanics(hero_id: &str, slot: u8, b: Battle) -> Vec<Mechanic> {
             max_pen: 0.,
             inc_per: 0.0001,
             max_inc: 0.70,
-            label: "目标最大生命",
+            label: "目标最大生命值",
         }),
         ("c1158", 3) => out.push(Mechanic::StatDiff {
             stat: 1,
@@ -471,7 +472,7 @@ pub fn mechanics(hero_id: &str, slot: u8, b: Battle) -> Vec<Mechanic> {
             max_pen: 0.,
             inc_per: 0.00005,
             max_inc: 0.70,
-            label: "目标最大生命",
+            label: "目标最大生命值",
         }),
         ("c5089", 3) => out.push(Mechanic::StatDiff {
             stat: 1,
@@ -481,7 +482,7 @@ pub fn mechanics(hero_id: &str, slot: u8, b: Battle) -> Vec<Mechanic> {
             max_pen: 1.0,
             inc_per: 0.,
             max_inc: 0.,
-            label: "目标最大生命",
+            label: "目标最大生命值",
         }),
         ("c2082", 3) => out.push(Mechanic::StatDiff {
             stat: 3,
@@ -580,9 +581,79 @@ pub(super) fn apply_stat_buffs(hero_id: &str, slot: u8, b: Battle, s: &mut Stats
     s[3] *= spd_mul.max(0.);
 }
 
+/// 青血的演舞萝菲 S2 冰封之血回合开始耗血状态：
+/// 消耗当前生命力的 40%，按 2000 / 4000 / 6000 / 8000 / 10000 阶梯触发 5 项强化。
+#[derive(Clone, Copy, Debug)]
+pub struct BlueBloodState {
+    #[cfg(test)]
+    pub current_hp_pct: u8,
+    pub consumed_hp: f64,
+    pub tiers: u8,
+    pub self_buffs: u8,
+}
+
+const BLUE_BLOOD_BEFORE_HIT: [usize; 5] = [15, 6, 27, 1, 28];
+
+pub fn blue_blood_before_hit(tiers: u8) -> &'static [usize] {
+    &BLUE_BLOOD_BEFORE_HIT[..usize::from(tiers.min(5))]
+}
+
+pub(super) fn apply_blue_blood_flags(tiers: u8, b: &mut Battle) {
+    if tiers >= 1 {
+        b.crit_up = true;
+    }
+    if tiers >= 2 {
+        b.flags |= 1 << 6;
+    }
+    if tiers >= 4 {
+        b.flags &= !1;
+        b.flags |= 1 << 1;
+    }
+}
+
+pub fn blue_blood_state(max_hp: f64, b: Battle) -> BlueBloodState {
+    let current_hp_pct = 100u8.saturating_sub(b.self_lost_hp.unwrap_or(0).min(100));
+    let consumed_hp = max_hp * f64::from(current_hp_pct) / 100. * 0.40;
+    let tiers = if consumed_hp + 1e-6 >= 10000. {
+        5
+    } else if consumed_hp + 1e-6 >= 8000. {
+        4
+    } else if consumed_hp + 1e-6 >= 6000. {
+        3
+    } else if consumed_hp + 1e-6 >= 4000. {
+        2
+    } else if consumed_hp + 1e-6 >= 2000. {
+        1
+    } else {
+        0
+    };
+    let mut effective = b;
+    apply_blue_blood_flags(tiers, &mut effective);
+    let self_buffs = u8::from(effective.has(0) || effective.has(1))
+        + u8::from(effective.has(3))
+        + u8::from(effective.has(4))
+        + u8::from(effective.has(5))
+        + u8::from(effective.has(6))
+        + u8::from(effective.crit_up)
+        + u8::from(effective.penetration_up || tiers >= 5)
+        + u8::from(effective.hit_up)
+        + u8::from(tiers >= 3);
+    BlueBloodState {
+        #[cfg(test)]
+        current_hp_pct,
+        consumed_hp,
+        tiers,
+        self_buffs,
+    }
+}
+
 /// 供界面实时预览与公式共享：返回计入出手前增益、开战转化、变身形态、固有叠层及毒雾固定攻击后的战斗面板。
 pub fn effective_stats(hero: &Hero, slot: u8, mut s: Stats, mut b: Battle) -> Stats {
     b.sanitize_effects(&hero.id);
+    if hero.id == super::super::mechanics::BLUE_BLOOD_RAVI {
+        let state = blue_blood_state(s[1], b);
+        apply_blue_blood_flags(state.tiers, &mut b);
+    }
     let effects: &[BeforeHit] = if hero.id == "c2185" && b.alternate && slot <= 2 {
         &[BeforeHit::Attack]
     } else {
@@ -627,6 +698,10 @@ pub(super) fn apply_mechanics(hero_id: &str, slot: u8, b: Battle, s: Stats, h: &
     }
     if hero_id == "c1009" && b.has_self_buff() {
         h.increase.0[4] += 0.50;
+        // 夏绿蒂自身回合的双刀在强化时改为全体攻击。
+        if slot == 1 {
+            h.single = false;
+        }
     }
     if hero_id == "c1092" && slot == 1 && b.has_target_buff() {
         // heroes.json.gz 的索尔 S1 默认已含目标无强化 +20%。
@@ -718,9 +793,16 @@ pub(super) fn apply_mechanics(hero_id: &str, slot: u8, b: Battle, s: Stats, h: &
             }
             Mechanic::StacksPen { per, max, .. } => {
                 let count = b.stacks.unwrap_or(0).min(max);
-                h.pen = (h.pen + per * f64::from(count)).clamp(0., 1.);
+                // 层数是这次攻击已生效的总层数。图鉴的 35% 是每层值，不是独立基础穿透。
+                h.pen = (per * f64::from(count)).clamp(0., 1.);
             }
             Mechanic::StackStats { .. } | Mechanic::Passion { .. } => {}
+            Mechanic::BlueBloodConsume => {
+                if slot == 1 {
+                    let state = blue_blood_state(s[1], b);
+                    h.increase.0[4] += 0.07 * f64::from(state.self_buffs);
+                }
+            }
             Mechanic::TargetCurrentHpRate { factor } => {
                 let current = 100u8.saturating_sub(b.lost_hp.unwrap_or(0).min(100));
                 h.increase.0[4] = factor * f64::from(current) / 100.;

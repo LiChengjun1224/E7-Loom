@@ -1,22 +1,50 @@
 use super::*;
 
-pub(super) struct Score {
-    pub(super) total: f64,
-    pub(super) target: f64,
-    pub(super) weighted: f64,
-    manual_weights: bool,
-    growth: f64,
-    growth_mask: [bool; 9],
-    conversion: Option<(usize, usize, f64, f64)>,
-    threshold: f64,
-    turn: f64,
-    crit_shortfall: f64,
-    excess_crit: [f64; 2],
-    dual_overflow: f64,
-    cap: f64,
+/// 界面复用求解时的分项；CLI 和 MCP 仍输出原来的明细字符串。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(transparent)]
+pub struct ScoreDetail {
+    text: String,
+    #[serde(skip)]
+    pub(crate) parts: Score,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Score {
+    pub(crate) total: f64,
+    pub(crate) target: f64,
+    pub(crate) weighted: f64,
+    pub(crate) manual_weights: bool,
+    pub(crate) growth: f64,
+    pub(crate) growth_mask: [bool; 9],
+    pub(crate) useful: [bool; 9],
+    pub(crate) damage_cap: f64,
+    pub(crate) conversion: Option<(usize, usize, f64, f64)>,
+    pub(crate) threshold: f64,
+    pub(crate) turn: f64,
+    pub(crate) crit_shortfall: f64,
+    pub(crate) excess_crit: [f64; 2],
+    pub(crate) dual_overflow: f64,
+    pub(crate) cap: f64,
 }
 
 impl Score {
+    pub(super) fn into_detail(self, hero: &Hero) -> ScoreDetail {
+        ScoreDetail {
+            text: self.detail(hero),
+            parts: self,
+        }
+    }
+
+    pub(crate) fn shortfall_penalty(&self) -> f64 {
+        100. * (1. - crit_deviation_factor(self.crit_shortfall, 0., 0.))
+    }
+
+    pub(crate) fn overflow_penalty(&self) -> f64 {
+        let [rate, damage] = self.excess_crit;
+        100. * (1. - crit_deviation_factor(0., rate, damage))
+    }
+
     pub(super) fn detail(&self, hero: &Hero) -> String {
         let mut lines = vec![format!(
             "总计 {:.1} 分（按装备带来的属性提升评分）",
@@ -26,7 +54,7 @@ impl Score {
             lines.push(format!("配装目标收益 {:.2}，优先于属性权重", self.target));
         }
         if self.manual_weights {
-            lines.push(format!("权重收益 {:.2}，同分优先成套", self.weighted));
+            lines.push(format!("权重收益 {:.2}，同分时优先成套", self.weighted));
         }
         if self.growth > 0. {
             let attrs = (0..9)
@@ -48,19 +76,24 @@ impl Score {
             lines.push("暴击率达标（触发额外回合）+3".into());
         }
         if self.threshold != 0. {
-            lines.push(format!("防御达到 2000，加分 +{:.1}", self.threshold));
-        } else if hero.id == "c2016" {
-            lines.push("防御不足 2000，扣 5%".into());
+            if let Some((_, target, label)) = hero.stat_threshold() {
+                lines.push(format!(
+                    "{label}达到 {target:.0}，加分 +{:.1}",
+                    self.threshold
+                ));
+            }
+        } else if let Some((_, target, label)) = hero.stat_threshold() {
+            lines.push(format!("{label}不足 {target:.0}，扣 5%"));
         }
         if self.cap < 100. && self.cap > 0. && self.crit_shortfall == 0. {
-            lines.push(format!("本英雄暴击率满标为 {}%", self.cap));
+            lines.push(format!("本英雄暴击率计分上限为 {}%", self.cap));
         }
         if self.crit_shortfall > 0. {
             lines.push(format!(
                 "暴击率不满 {}%（差 {:.1}%），扣 {:.2}%",
                 self.cap,
                 self.crit_shortfall,
-                100. * (1. - crit_deviation_factor(self.crit_shortfall, 0., 0.))
+                self.shortfall_penalty()
             ));
         }
         let [rate, damage] = self.excess_crit;
@@ -70,12 +103,12 @@ impl Score {
                 parts.push(format!("暴击率溢出 {rate:.1}%"));
             }
             if damage > 0. {
-                parts.push(format!("暴伤溢出 {damage:.1}%"));
+                parts.push(format!("暴击伤害溢出 {damage:.1}%"));
             }
             lines.push(format!(
                 "{}，扣 {:.2}%",
                 parts.join("、"),
-                100. * (1. - crit_deviation_factor(0., rate, damage))
+                self.overflow_penalty()
             ));
         }
         if self.dual_overflow < 1. {
@@ -189,7 +222,7 @@ pub(super) fn score_parts<'a>(
             }
             let formula = goal.equipped_formula(hero, n, inventory)?.expected();
             needs_crit |= formula.crit() && hero.skill_crit_chance(n, 0.) < 100.;
-            let initial = formula.score(base, false, 0, false);
+            let initial = formula.score(starting, false, 0, false);
             let idx = usize::from(n - 1);
             let unit = initial.max(1000.);
             starts[idx] = Some(initial / unit);
@@ -242,9 +275,11 @@ pub(super) fn score_parts<'a>(
         // 不需要暴击的角色/方案同样要惩罚超出 100% 硬上限的无效暴击溢出。
         Some(CRIT_CAPS[0])
     };
-    let cd_limit: f64 = if hero.id == "c2181" {
+    let cd_limit: f64 = if useful[5] {
+        hero.crit_damage_score_cap(goal.battle)
+    } else if hero.id == "c2181" {
         175.
-    } else if goal.battle.has(6) && hero.id != "c2128" && useful[5] {
+    } else if hero.id == mechanics::BLUE_BLOOD_RAVI {
         280.
     } else {
         350.
@@ -255,15 +290,21 @@ pub(super) fn score_parts<'a>(
     let rule = hero.conversion(twins).filter(|&(source, dest, _)| {
         useful[source] && (auto_fit || useful[dest]) && !(selected_skill && matches!(dest, 0 | 5))
     });
-    let trigger = hero.growth[4] > 0. && auto_fit && useful[4];
+    // 青血萝菲的暴击成长只表示配装偏好，S3 额外回合由消灭目标触发。
+    let trigger =
+        hero.id != mechanics::BLUE_BLOOD_RAVI && hero.growth[4] > 0. && auto_fit && useful[4];
     let growth_mask = growth.map(|weight| weight != 0.);
     // 只比装备给本英雄带来的增益。裸面板、刻印和神器不抬高分母。
     // 传入未封顶合计值：先拆出生效面板和溢出，双暴偏离标准点按指数级扣分；
     // 排除项既不进乘区也不加权。
     move |raw: Stats, counts: &[u8; 24], complete| {
-        let (mut stats, overflow) = split_stats(raw);
+        let (panel, overflow) = split_stats(raw);
+        let mut stats = panel;
         let dual_overflow = 1. / (1. + overflow.dual_attack.max(0.) * 0.01);
-        let threshold = if hero.id == "c2016" && stats[2] >= 2000. {
+        let threshold = if hero
+            .stat_threshold()
+            .is_some_and(|(idx, target, _)| stats[idx] >= target)
+        {
             3.
         } else {
             0.
@@ -282,7 +323,7 @@ pub(super) fn score_parts<'a>(
         let crit_shortfall = rate_target
             .filter(|&target| complete && needs_crit && raw[4] < target && raw[4] > starting[4])
             .map_or(0., |target| target - raw[4]);
-        let multiplier = hero.score_multiplier(stats[2])
+        let multiplier = hero.score_multiplier(stats)
             * dual_overflow
             * crit_deviation_factor(crit_shortfall, excess_crit[0], excess_crit[1]);
         // 套装面板已计入 raw，战斗效果由技能公式处理。偏好只参与同分排序。
@@ -309,8 +350,21 @@ pub(super) fn score_parts<'a>(
         }
         let mut skill_gain = 0.;
         let mut values = [None; 3];
+        let mut skill_stats = stats;
+        // 计分上限不等于战斗上限。形态、血量、暴击抗性和技能各自的增益由公式处理。
+        // 排除的属性仍取起始面板，不能因偏好封顶而降低裸装技能伤害。
+        if !skills.is_empty() {
+            for i in [4, 5] {
+                skill_stats[i] = if useful[i] { panel[i] } else { starting[i] };
+            }
+        }
         for &(idx, formula, start, unit, standalone) in &skills {
-            let damage = formula.score(stats, counts[13] >= 2, counts[17] / 2, counts[11] >= 4);
+            let damage = formula.score(
+                skill_stats,
+                counts[13] >= 2,
+                counts[17] / 2,
+                counts[11] >= 4,
+            );
             values[idx] = Some(damage / unit);
             if standalone {
                 skill_gain += 40. * (damage - start) / unit;
@@ -345,6 +399,12 @@ pub(super) fn score_parts<'a>(
             total,
             growth,
             growth_mask,
+            useful,
+            damage_cap: if useful[5] {
+                cd_target.unwrap_or_default()
+            } else {
+                0.
+            },
             conversion,
             threshold,
             turn,

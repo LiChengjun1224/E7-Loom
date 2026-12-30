@@ -345,16 +345,9 @@ pub(super) fn batch_stat_width(attr: usize) -> Length {
     })
 }
 
-fn short_stat_name(attr: usize) -> &'static str {
-    match attr {
-        8 => "夹攻",
-        _ => LABELS[attr],
-    }
-}
-
 impl SharedConditions {
     fn stat_label(&self, i: usize) -> Option<String> {
-        let name = short_stat_name(i);
+        let name = LABELS[i];
         Some(match (self.stat_min[i], self.stat_max[i]) {
             (Some(min), Some(max)) => {
                 format!("{name} {}–{}", stat_amount(i, min), stat_amount(i, max))
@@ -1980,14 +1973,10 @@ impl ShopBotApp {
             let mut inner = row![].spacing(5).align_y(Center);
             if let Some((attr, desc)) = current_sort {
                 inner = inner.push(stat_icon(attr, 14)).push(
-                    text(format!(
-                        "{} {}",
-                        short_stat_name(attr),
-                        if desc { "↓" } else { "↑" }
-                    ))
-                    .size(12)
-                    .color(epic::GOLD)
-                    .wrapping(text::Wrapping::None),
+                    text(format!("{} {}", LABELS[attr], if desc { "↓" } else { "↑" }))
+                        .size(12)
+                        .color(epic::GOLD)
+                        .wrapping(text::Wrapping::None),
                 );
             } else {
                 inner = inner.push(
@@ -2047,13 +2036,11 @@ impl ShopBotApp {
                 let arrow = selected.map(|(_, desc)| if desc { "↓" } else { "↑" });
                 let mut line = row![
                     stat_icon(attr, 14),
-                    text(short_stat_name(attr))
-                        .size(12)
-                        .color(if selected.is_some() {
-                            epic::GOLD
-                        } else {
-                            epic::TEXT
-                        }),
+                    text(LABELS[attr]).size(12).color(if selected.is_some() {
+                        epic::GOLD
+                    } else {
+                        epic::TEXT
+                    }),
                     Space::new().width(Length::Fill),
                 ]
                 .spacing(6)
@@ -2258,7 +2245,7 @@ impl ShopBotApp {
             let label = container(
                 row![
                     stat_icon(attr, 14),
-                    text(format!("{}{arrow}", short_stat_name(attr)))
+                    text(format!("{}{arrow}", LABELS[attr]))
                         .size(12)
                         .wrapping(text::Wrapping::None)
                         .color(if sorted.is_some() {

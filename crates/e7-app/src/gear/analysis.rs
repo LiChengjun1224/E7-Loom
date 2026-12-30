@@ -443,7 +443,7 @@ impl Piece {
         }
         for (i, stat) in self.subs.iter().enumerate() {
             if self.mods & (1 << i) != 0 {
-                lines.push(format!("已改造 · {stat}"));
+                lines.push(format!("已转换 · {stat}"));
             }
         }
         lines.join("\n")
@@ -721,7 +721,7 @@ mod tests {
         assert_eq!(inventory.audit.invalid_main, 1);
         assert_eq!(inventory.audit.reforges, 1);
         assert_eq!(inventory.items[0].values[3], 8.);
-        assert!(inventory.items[0].potential().contains("已改造"));
+        assert!(inventory.items[0].potential().contains("已转换"));
         assert_eq!(inventory.items[0].values[3], 8.);
         let mut other = inventory.clone();
         other.items[0].level = 90;

@@ -1049,6 +1049,8 @@ fn curl_command_inner(skip_revoke: bool) -> Result<std::process::Command, String
         let exe = resolve_curl_path();
         let mut cmd = std::process::Command::new(&exe);
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
+        // 避免外部环境变量强行切换 TLS 后端导致 Schannel 参数触发 curl 43。
+        cmd.env_remove("CURL_SSL_BACKEND");
         // -q 必须作为首个参数，确保忽略用户环境中的 _curlrc。
         cmd.arg("-q");
         match (detect_schannel_revoke(&exe), skip_revoke) {
@@ -1091,6 +1093,39 @@ pub(crate) fn can_retry_without_revoke() -> bool {
     }
 }
 
+fn local_capture_endpoint(endpoint: &str) -> bool {
+    let Some(rest) = endpoint.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    ["localhost", "127.0.0.1", "[::1]"].iter().any(|host| {
+        authority == *host
+            || authority
+                .strip_prefix(*host)
+                .and_then(|tail| tail.strip_prefix(':'))
+                .is_some_and(|port| {
+                    port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+                })
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn plaintext_capture_requires_exact_loopback_host() {
+    for host in ["127.0.0.1", "localhost:8080", "[::1]:9090"] {
+        assert!(local_capture_endpoint(&format!("http://{host}/captures")));
+    }
+    for host in [
+        "localhost.example.invalid",
+        "127.0.0.1@remote",
+        "[::1]@remote",
+        "localhost:99999",
+        "localhost:{80,81}",
+    ] {
+        assert!(!local_capture_endpoint(&format!("http://{host}/captures")));
+    }
+}
+
 pub fn upload_pcap(path: &Path, interface: &str) -> Result<Value, String> {
     let mut file = fs::File::open(path).map_err(|_| "无法读取抓包文件")?;
     let metadata = file.metadata().map_err(|_| "无法读取抓包文件")?;
@@ -1113,10 +1148,7 @@ pub fn upload_pcap(path: &Path, interface: &str) -> Result<Value, String> {
         .unwrap_or_else(|| CAPTURE_ENDPOINT.to_string());
     let proto = if endpoint.starts_with("https://") {
         "=https"
-    } else if endpoint.starts_with("http://127.0.0.1")
-        || endpoint.starts_with("http://localhost")
-        || endpoint.starts_with("http://[::1]")
-    {
+    } else if local_capture_endpoint(&endpoint) {
         "=http"
     } else {
         return Err("抓包上传地址仅允许 https://（或本机测试地址）".into());
@@ -1131,8 +1163,28 @@ pub fn upload_pcap(path: &Path, interface: &str) -> Result<Value, String> {
         .to_string()
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
-    let args = [
+    let sha256_hex = format!("{:x}", hash.finalize());
+    let os_value = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let form_fields: Vec<(&str, String)> = vec![
+        ("client_version", env!("CARGO_PKG_VERSION").to_owned()),
+        ("os", os_value),
+        ("arch", std::env::consts::ARCH.to_owned()),
+        ("interface", interface.to_owned()),
+        ("filter", FILTER.to_owned()),
+        (
+            "capture_categories",
+            "clan_war,heroes,equipment,lota".to_owned(),
+        ),
+        ("started_at", stamp.to_string()),
+        ("stopped_at", stamp.to_string()),
+        ("sha256", sha256_hex),
+        ("file_size", size.to_string()),
+    ];
+    let mut args = vec![
         "-sS".to_string(),
+        "--globoff".to_string(),
+        "-w".to_string(),
+        super::cloud::TRAILER.to_string(),
         "-f".to_string(),
         "--connect-timeout".to_string(),
         "10".to_string(),
@@ -1140,32 +1192,39 @@ pub fn upload_pcap(path: &Path, interface: &str) -> Result<Value, String> {
         proto.to_string(),
         "--max-time".to_string(),
         "180".to_string(),
-        "--form-string".to_string(),
-        format!("client_version={}", env!("CARGO_PKG_VERSION")),
-        "--form-string".to_string(),
-        format!("os={}-{}", std::env::consts::OS, std::env::consts::ARCH),
-        "--form-string".to_string(),
-        format!("arch={}", std::env::consts::ARCH),
-        "--form-string".to_string(),
-        format!("interface={interface}"),
-        "--form-string".to_string(),
-        format!("filter={FILTER}"),
-        "--form-string".to_string(),
-        "capture_categories=clan_war,heroes,equipment,lota".to_string(),
-        "--form-string".to_string(),
-        format!("started_at={stamp}"),
-        "--form-string".to_string(),
-        format!("stopped_at={stamp}"),
-        "--form-string".to_string(),
-        format!("sha256={:x}", hash.finalize()),
-        "--form-string".to_string(),
-        format!("file_size={size}"),
+    ];
+    for (name, value) in &form_fields {
+        args.push("--form-string".to_string());
+        args.push(format!("{name}={value}"));
+    }
+    args.extend([
         "-F".to_string(),
         format!(r#"file=@"{escaped_path}";type=application/vnd.tcpdump.pcap"#),
         "--".to_string(),
         endpoint.clone(),
-    ];
+    ]);
     const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
+    #[cfg(windows)]
+    let upload_via_winhttp = || -> Result<Value, String> {
+        let bytes = fs::read(path).map_err(|_| "无法读取抓包文件")?;
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("capture.pcap");
+        let resp = super::cloud::winhttp::post_multipart(
+            &endpoint,
+            &form_fields,
+            "file",
+            file_name,
+            "application/vnd.tcpdump.pcap",
+            &bytes,
+            MAX_RESPONSE_BYTES,
+            180,
+            "百里解析服务",
+        )?;
+        serde_json::from_slice(&resp)
+            .map_err(|_| "云端返回无法识别，请检查网络或代理设置后重试".to_string())
+    };
     use std::io::Read;
     let mut route = super::cloud::Route::Direct;
     let mut skip_revoke = false;
@@ -1177,53 +1236,73 @@ pub fn upload_pcap(path: &Path, interface: &str) -> Result<Value, String> {
             curl_command()?
         };
         route.configure(&mut command);
-        let mut child = command
+        let mut child = match command
             .args(&args)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            // curl 原始错误可能包含证书路径、代理地址等本机信息。
+            .stderr(std::process::Stdio::null())
             .spawn()
-            .map_err(|_| "系统 curl 不可用")?;
-        // 并发排空 stderr，避免 stdout/stderr 双向管道缓冲写满导致死锁。
-        let stderr_reader = child.stderr.take().map(|err| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = err.take(64 * 1024).read_to_end(&mut buf);
-                buf
-            })
-        });
+        {
+            Ok(child) => child,
+            Err(_) => {
+                #[cfg(windows)]
+                return upload_via_winhttp();
+                #[cfg(not(windows))]
+                return Err("系统 curl 不可用".into());
+            }
+        };
         let mut stdout = Vec::new();
         if let Some(out) = child.stdout.take() {
-            out.take(MAX_RESPONSE_BYTES + 1)
+            out.take(MAX_RESPONSE_BYTES + 257)
                 .read_to_end(&mut stdout)
                 .map_err(|_| "读取上传响应失败")?;
         }
-        let stderr = stderr_reader
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default();
         let status = child.wait().map_err(|_| "等待上传进程失败")?;
-        if stdout.len() as u64 > MAX_RESPONSE_BYTES {
+        if stdout.len() as u64 > MAX_RESPONSE_BYTES + 256 {
             return Err("云端返回内容过大，已中止解析".into());
         }
+        let output = std::str::from_utf8(&stdout).map_err(|_| "上传响应编码无效")?;
         if status.success() {
-            return serde_json::from_slice(&stdout).map_err(|_| "云端返回无法识别".to_string());
+            let body = super::cloud::upload_response(output)?;
+            if body.len() as u64 > MAX_RESPONSE_BYTES {
+                return Err("云端返回内容过大，已中止解析".into());
+            }
+            return serde_json::from_str(body).map_err(|_| "云端返回无法识别".to_string());
         }
         let code = status.code();
-        // 明确 TLS 失败（curl 35）优先降级在线吊销检查；直连连通性/超时失败先切代理，无代理时再降级重试。
+        // 包含验证码和解析请求在内，未能确认发包前失败时不得切换线路重放。
+        if !super::cloud::upload_can_retry(output, code) {
+            return Err(super::cloud::describe_curl_error(
+                code,
+                &route,
+                false,
+                "百里解析服务",
+            ));
+        }
+        #[cfg(windows)]
+        if matches!(code, Some(2 | 4 | 43 | 48)) {
+            return upload_via_winhttp();
+        }
+        // 明确 TLS 失败（curl 35）或参数异常（curl 43）优先降级吊销参数重试；直连连通性/超时失败先切代理，无代理时再降级重试。
         if !skip_revoke
             && endpoint.starts_with("https://")
-            && code == Some(35)
+            && matches!(code, Some(35 | 43 | 48))
             && can_retry_without_revoke()
         {
             skip_revoke = true;
             continue;
         }
         if matches!(route, super::cloud::Route::Direct)
-            && matches!(code, Some(6 | 7 | 28 | 35))
+            && matches!(code, Some(6 | 7 | 28 | 35 | 56 | 60 | 77))
             && let Some(proxy) = super::cloud::proxy_for_url(&endpoint)
         {
             route = proxy;
             skip_revoke = false;
             continue;
+        }
+        #[cfg(windows)]
+        if matches!(code, Some(35 | 60 | 77)) {
+            return upload_via_winhttp();
         }
         if !skip_revoke
             && endpoint.starts_with("https://")
@@ -1238,10 +1317,11 @@ pub fn upload_pcap(path: &Path, interface: &str) -> Result<Value, String> {
             std::thread::sleep(std::time::Duration::from_secs(1));
             continue;
         }
-        return Err(format!(
-            "上传解析失败（curl {}）：{}",
-            status,
-            String::from_utf8_lossy(&stderr).trim()
+        return Err(super::cloud::describe_curl_error(
+            code,
+            &route,
+            true,
+            "百里解析服务",
         ));
     }
 }

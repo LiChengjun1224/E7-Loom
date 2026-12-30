@@ -50,15 +50,15 @@ impl Default for Link {
 
 impl Link {
     pub const NAMES: [&'static str; 16] = [
-        "攻击",
-        "生命",
-        "防御",
-        "速度",
-        "暴击",
-        "暴伤",
-        "命中",
-        "抗性",
-        "夹攻",
+        LABELS[0],
+        LABELS[1],
+        LABELS[2],
+        LABELS[3],
+        LABELS[4],
+        LABELS[5],
+        LABELS[6],
+        LABELS[7],
+        LABELS[8],
         "有效生命",
         "暴击收益",
         "攻击期望",
@@ -205,6 +205,28 @@ pub struct RankedBuild {
     pub name: String,
     pub sets: String,
     stats: [Option<f64>; 8],
+    #[serde(skip)]
+    set_counts: OnceLock<[u8; SETS.len()]>,
+}
+
+impl RankedBuild {
+    pub(crate) fn target(&self, index: usize) -> Option<f64> {
+        self.stats.get(index).copied().flatten()
+    }
+
+    // 内置参考表只解析一次；“生命×2”是四件而非两件，散件没有套装加成。
+    pub(super) fn set_counts(&self) -> &[u8; SETS.len()] {
+        self.set_counts.get_or_init(|| {
+            let mut counts = [0; SETS.len()];
+            for part in self.sets.split('＋') {
+                let (label, times) = part.split_once('×').unwrap_or((part, "1"));
+                if let Some(i) = SETS.iter().position(|set| set.1 == label) {
+                    counts[i] = SETS[i].2 * times.parse::<u8>().unwrap_or(1);
+                }
+            }
+            counts
+        })
+    }
 }
 
 impl Hero {
@@ -218,19 +240,26 @@ impl Hero {
             serde_json::from_str(include_str!("../../../../assets/hero-sources.json"))
                 .expect("内置社区面板")
         });
-        sources.rankings.get(&self.id).map_or(&[], Vec::as_slice)
+        sources
+            .rankings
+            .get(&self.id)
+            .map(Vec::as_slice)
+            .or_else(|| {
+                catalog::beta_entries()
+                    .iter()
+                    .find(|entry| entry.id == self.id)
+                    .map(|entry| entry.builds.as_slice())
+            })
+            .unwrap_or(&[])
     }
 
     pub fn reference(&self, build: usize, index: usize) -> Option<f64> {
-        let target = self
-            .ranked_builds()
-            .get(build)?
-            .stats
-            .get(index)
-            .copied()
-            .flatten()?;
-        let minimum = self.base[index] + if index >= 4 { self.passive[index] } else { 0. };
-        (target > minimum).then_some(target)
+        let target = self.ranked_builds().get(build)?.target(index)?;
+        (target > self.reference_base(index)).then_some(target)
+    }
+
+    pub(super) fn reference_base(&self, index: usize) -> f64 {
+        self.base[index] + if index >= 4 { self.passive[index] } else { 0. }
     }
 
     /// 仅采用明确写出施放者属性的恢复/护盾，不把目标血量、固定值或伤害转治疗算到自己身上。

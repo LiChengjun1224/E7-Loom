@@ -312,7 +312,6 @@ pub(super) fn hero_stats<'a>(
     (panel, overflow): (gear::Stats, gear::Overflow),
     compact: bool,
 ) -> Element<'a, Message> {
-    let style = state.style.unwrap_or_else(|| hero.recommended());
     let instances = picker::instance_buttons(state, hero);
     let traits = if instances.is_some() {
         let (element, label) = element_info(&hero.element);
@@ -354,7 +353,9 @@ pub(super) fn hero_stats<'a>(
                     )
                     .clip(true)
                 ]
-                .extend(if unowned {
+                .extend(if hero.beta {
+                    Some(pill("Beta", library::BETA_COLOR))
+                } else if unowned {
                     Some(pill("未拥有", epic::MUTED))
                 } else if stored {
                     Some(pill("库存", epic::BLUE))
@@ -409,37 +410,38 @@ pub(super) fn hero_stats<'a>(
         choose,
         separator(),
         row![
-            text(if compact { "Lv. 60" } else { "Lv. Max / 60" })
+            text("Lv. 60")
                 .font(title_font())
                 .color(AMBER)
-                .size(14),
-            stars(6, true),
+                .size(13)
+                .wrapping(iced::widget::text::Wrapping::None),
+            star_row(6, "symbol/star_j", if compact { 12 } else { 14 }),
             Space::new().width(Length::Fill),
             tooltip(
                 text(if !state.tags.is_empty() {
                     format!("自选 · {} 项", state.tags.len())
-                } else if state.style.is_some() {
+                } else if let Some(style) = state.style {
                     format!("自选·{}", style.name())
                 } else {
-                    style.name().to_owned()
+                    hero.position_name().to_owned()
                 })
                 .color(epic::GOLD)
                 .size(12)
                 .wrapping(iced::widget::text::Wrapping::None),
-                text(if state.tags.is_empty() {
-                    recommendation_hint(hero)
+                if state.tags.is_empty() {
+                    recommendation_hint_view(hero)
                 } else {
-                    state.tag_summary()
-                })
-                .size(12),
+                    hints::goals(state, &state.goal())
+                },
                 tooltip::Position::Bottom
             )
             .delay(epic::TIP_DETAIL)
-            .padding(6)
+            .snap_within_viewport(true)
+            .padding(0)
             .style(epic::well_style)
         ]
         .align_y(Center)
-        .spacing(6)
+        .spacing(4)
         .height(27),
         row![
             text(if plan.is_some() && !state.changed() {
@@ -884,16 +886,13 @@ pub(super) fn set_line(
     line.into()
 }
 
+#[cfg(test)]
 fn conversion_target_label(key: usize) -> &'static str {
     match key {
         0 => "固定攻击",
         1 => "固定生命",
         2 => "固定防御",
-        3 => "速度",
-        4 => "暴击",
-        5 => "暴伤",
-        6 => "命中",
-        7 => "抗性",
+        3..=7 => LABELS[key],
         8 => "攻击%",
         9 => "生命%",
         10 => "防御%",
@@ -901,13 +900,13 @@ fn conversion_target_label(key: usize) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn conversion_target_brief(target: &gear::ConversionTarget) -> String {
     let name = conversion_target_label(target.key);
-    let unit = if target.key >= 4 { "%" } else { "" };
-    format!("{name} {}-{}{unit}", target.range.0, target.range.1)
+    format!("{name} {}", hints::target_amount(target))
 }
 
-fn conversion_loss_label(loss: gear::ConversionLoss, score_delta: f64) -> &'static str {
+pub(super) fn conversion_loss_label(loss: gear::ConversionLoss, score_delta: f64) -> &'static str {
     match loss {
         gear::ConversionLoss::None if score_delta >= 0.5 => "无损",
         gear::ConversionLoss::None => "基本无损",
@@ -917,6 +916,15 @@ fn conversion_loss_label(loss: gear::ConversionLoss, score_delta: f64) -> &'stat
     }
 }
 
+pub(super) fn conversion_loss_color(loss: gear::ConversionLoss) -> iced::Color {
+    match loss {
+        gear::ConversionLoss::None => epic::GREEN,
+        gear::ConversionLoss::Low => AMBER,
+        gear::ConversionLoss::Medium | gear::ConversionLoss::High => epic::RED,
+    }
+}
+
+#[cfg(test)]
 pub(super) fn conversion_hint_text(hint: &gear::ConversionHint, already_modded: bool) -> String {
     let roll_suffix = hint
         .enhances
@@ -925,7 +933,7 @@ pub(super) fn conversion_hint_text(hint: &gear::ConversionHint, already_modded: 
     match hint.kind {
         gear::ConversionKind::Purify => {
             let head = if already_modded {
-                "已转换可重洗"
+                "已转换，可再次转换"
             } else {
                 "净化转换"
             };
@@ -940,7 +948,11 @@ pub(super) fn conversion_hint_text(hint: &gear::ConversionHint, already_modded: 
             }
         }
         gear::ConversionKind::Overflow { attr } => {
-            let prefix = if already_modded { "重洗 · " } else { "" };
+            let prefix = if already_modded {
+                "可再次转换 · "
+            } else {
+                ""
+            };
             if hint.remaining <= 1e-4 {
                 lines.push(format!(
                     "{prefix}{}溢出 {} → 消除{roll_suffix}",
@@ -957,7 +969,11 @@ pub(super) fn conversion_hint_text(hint: &gear::ConversionHint, already_modded: 
             }
         }
         gear::ConversionKind::Repair { attr } => {
-            let prefix = if already_modded { "重洗 · " } else { "" };
+            let prefix = if already_modded {
+                "可再次转换 · "
+            } else {
+                ""
+            };
             lines.push(format!(
                 "{prefix}{}缺 {} · 转{}达标{roll_suffix}",
                 LABELS[attr],
@@ -988,49 +1004,6 @@ pub(super) fn conversion_hint_text(hint: &gear::ConversionHint, already_modded: 
     lines.join("\n")
 }
 
-pub(super) fn conversion_short_text(piece: &gear::Piece, hint: &gear::ConversionHint) -> String {
-    let stat_name = piece
-        .subs
-        .get(hint.sub)
-        .map_or("副属性", |stat| STAT_NAMES[stat.index]);
-    let rec = if hint.targets.is_empty() {
-        String::new()
-    } else {
-        let names: Vec<_> = hint
-            .targets
-            .iter()
-            .take(2)
-            .map(|t| conversion_target_label(t.key))
-            .collect();
-        format!(
-            "，转{}，{}",
-            names.join("/"),
-            conversion_loss_label(hint.loss, hint.score_delta)
-        )
-    };
-    let reason = match hint.kind {
-        gear::ConversionKind::Purify => match hint.suggest {
-            Some((attr, _)) => format!("净化补{}{rec}", LABELS[attr]),
-            None => format!("净化{rec}"),
-        },
-        gear::ConversionKind::Overflow { attr } => {
-            format!(
-                "{}溢出 {}{rec}",
-                LABELS[attr],
-                stat_amount(attr, hint.delta)
-            )
-        }
-        gear::ConversionKind::Repair { attr } => {
-            format!(
-                "转{}补足 {}{rec}",
-                LABELS[attr],
-                stat_amount(attr, hint.delta)
-            )
-        }
-    };
-    format!("{}：{stat_name}（{reason}）", SLOTS[piece.slot])
-}
-
 pub(super) const PIECE_FACE_WIDTH: u32 = 66;
 
 pub(super) fn reforge_score(
@@ -1047,18 +1020,18 @@ pub(super) fn reforge_score(
     let header = row![
         text("重铸预测").size(13).font(title_font()).color(AMBER),
         text("点击预览")
-            .size(12)
+            .size(11)
             .font(iced::Font {
                 style: iced::font::Style::Italic,
                 ..iced::Font::DEFAULT
             })
-            .color(epic::MUTED)
+            .color(epic::SUBTLE)
             .width(iced::Fill)
             .align_x(iced::Right),
     ]
-    .width(144)
+    .width(Length::Fill)
     .align_y(Center);
-    let mut body = column![header].spacing(3);
+    let mut body = column![header, separator()].spacing(5).width(174);
     let before = std::iter::once(&piece.main).chain(&piece.subs);
     let after = std::iter::once(&projected.main).chain(&projected.subs);
     for (old, new) in before.zip(after) {
@@ -1066,27 +1039,45 @@ pub(super) fn reforge_score(
             continue;
         }
         let unit = if old.percent { "%" } else { "" };
-        let value = |amount: f64| {
-            text(format!("{amount}{unit}"))
-                .size(13)
-                .width(38)
-                .align_x(Center)
-        };
-        body = body.push(row![
-            text(LABELS[old.index])
-                .size(13)
-                .width(48)
-                .color(epic::MUTED),
-            value(old.amount),
-            text("→")
-                .size(13)
-                .width(20)
-                .align_x(Center)
-                .color(epic::MUTED),
-            value(new.amount),
-        ]);
+        body = body.push(
+            row![
+                row![
+                    stat_icon(old.index, 14),
+                    text(LABELS[old.index]).size(12).color(epic::MUTED),
+                ]
+                .spacing(5)
+                .width(60)
+                .align_y(Center),
+                text(format!("{}{unit}", old.amount))
+                    .size(12)
+                    .width(42)
+                    .align_x(iced::Right)
+                    .color(epic::TEXT),
+                container(glyph('\u{e04d}', 13.0).color(epic::SUBTLE))
+                    .width(28)
+                    .align_x(Center)
+                    .align_y(Center),
+                text(format!("{}{unit}", new.amount))
+                    .size(12)
+                    .font(title_font())
+                    .width(44)
+                    .align_x(iced::Left)
+                    .color(epic::GREEN),
+            ]
+            .align_y(Center),
+        );
     }
-    tip_element_delayed(content, body, tooltip::Position::Top, epic::TIP_PREVIEW)
+    tooltip(
+        content,
+        container(body).padding([9, 12]),
+        tooltip::Position::Top,
+    )
+    .delay(epic::TIP_PREVIEW)
+    .padding(0)
+    .gap(4)
+    .snap_within_viewport(true)
+    .style(epic::well_style)
+    .into()
 }
 
 pub(super) fn piece_details_width(compact: bool) -> u32 {
@@ -1223,17 +1214,33 @@ pub(super) fn draw_piece_card(
     )
 }
 
-pub(super) fn piece_face(
+pub(super) fn piece_background(grade: u8, size: u32) -> Element<'static, Message> {
+    let grades = art!(
+        "_itembg_equip_1",
+        "_itembg_equip_2",
+        "_itembg_equip_3",
+        "_itembg_equip_4",
+        "_itembg_equip_5"
+    );
+    match grade {
+        1..=5 => image(grades[usize::from(grade - 1)]().clone())
+            .width(size)
+            .height(size)
+            .into(),
+        _ => container(Space::new())
+            .center(size)
+            .style(epic::well_style)
+            .into(),
+    }
+}
+
+/// 装备底框 + 专属图 + 三角角标（左上等级、右上强化、右下套装）。
+pub(super) fn piece_thumbnail(
     piece: &gear::Piece,
-    inventory: Option<&Inventory>,
-    catalog: &Catalog,
-    known: Option<&Hero>,
-    projected: Option<&gear::Piece>,
-    toggle_reforge: Option<Message>,
+    shown_piece: &gear::Piece,
+    previewing: bool,
     picture_for: fn(&str, u32) -> Option<iced::widget::Image>,
-) -> Element<'static, Message> {
-    let shown_piece = projected.unwrap_or(piece);
-    let previewing = projected.is_some();
+) -> iced::widget::Stack<'static, Message> {
     // 已配置的装备用该件专属图标区分；图集缺图时用同部位装备图标兜底，
     // 白色扁平图标只用于未配置的槽位。
     let picture = piece
@@ -1264,24 +1271,8 @@ pub(super) fn piece_face(
             ..Default::default()
         })
     ];
-    let grades = art!(
-        "_itembg_equip_1",
-        "_itembg_equip_2",
-        "_itembg_equip_3",
-        "_itembg_equip_4",
-        "_itembg_equip_5"
-    );
-    let background: Element<'_, Message> = match piece.grade {
-        1..=5 => image(grades[usize::from(piece.grade - 1)]().clone())
-            .width(PIECE_FACE_WIDTH)
-            .height(PIECE_FACE_WIDTH)
-            .into(),
-        _ => container(Space::new())
-            .center(PIECE_FACE_WIDTH)
-            .style(epic::well_style)
-            .into(),
-    };
-    let mut picture = stack![
+    let background = piece_background(piece.grade, PIECE_FACE_WIDTH);
+    stack![
         background,
         container(picture).center(PIECE_FACE_WIDTH),
         badges,
@@ -1290,7 +1281,21 @@ pub(super) fn piece_face(
             .align_bottom(Length::Fill)
     ]
     .width(PIECE_FACE_WIDTH)
-    .height(PIECE_FACE_WIDTH);
+    .height(PIECE_FACE_WIDTH)
+}
+
+pub(super) fn piece_face(
+    piece: &gear::Piece,
+    inventory: Option<&Inventory>,
+    catalog: &Catalog,
+    known: Option<&Hero>,
+    projected: Option<&gear::Piece>,
+    toggle_reforge: Option<Message>,
+    picture_for: fn(&str, u32) -> Option<iced::widget::Image>,
+) -> Element<'static, Message> {
+    let shown_piece = projected.unwrap_or(piece);
+    let previewing = projected.is_some();
+    let mut picture = piece_thumbnail(piece, shown_piece, previewing, picture_for);
     if !piece.owner.is_empty() {
         let owner = inventory
             .and_then(|data| Worn::wearer(&data.worn, catalog, piece))
@@ -1450,16 +1455,14 @@ pub(super) fn draw_piece_card_with_reforge(
         let active_hint = convertible.filter(|hint| index == hint.sub + 1);
         let already_modded = (1..=4).contains(&index) && piece.mods & (1 << (index - 1)) != 0;
         let badge: Option<Element<'static, Message>> = if let Some(hint) = active_hint {
-            let note = conversion_hint_text(hint, already_modded);
             Some(
                 tooltip(
                     tinted_conversion_icon(),
-                    container(text(note).size(12).wrapping(text::Wrapping::WordOrGlyph))
-                        .max_width(280),
+                    hints::single_conversion(shown_piece, hint, already_modded),
                     tooltip::Position::Top,
                 )
                 .delay(epic::TIP_ICON)
-                .padding(8)
+                .padding(0)
                 .gap(4)
                 .snap_within_viewport(true)
                 .style(epic::well_style)
